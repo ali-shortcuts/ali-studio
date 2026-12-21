@@ -1,0 +1,24 @@
+[package]
+name = "ali-studio-ui"
+version.workspace = true
+edition = "2021"
+description = "Ali Studio — native Rust GUI (egui/eframe), dark cinematic editor"
+# eframe 0.32 itself declares rust-version 1.85; a FRESH transitive
+# resolve pulls crates needing up to rustc 1.89 (icu/uuid/image).
+# The workspace .cargo/config.toml MSRV-fallback resolver + the
+# committed workspace Cargo.lock pin a 1.85.1-compatible set
+# (measured: cargo check -p ali-studio-ui exit 0 on rustc 1.85.1).
+# Core MSRV is not raised for the GUI.
+rust-version = "1.85"
+license.workspace = true
+
+[dependencies]
+ali-studio = { path = "../ali-studio" }
+eframe = "0.32"
+egui = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+rfd = "0.15"
+arabic_reshaper = "0.4"
+unicode-bidi = "0.3"

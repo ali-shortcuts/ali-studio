@@ -1,0 +1,34 @@
+[package]
+name = "ali-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ali Studio — unified native video tool core"
+
+[lib]
+name = "ali_studio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ali-studio"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# Minimal tokio: only the multi-thread runtime + macros. The skeleton's
+# "full" pulled parking_lot/lock_api, which are NOT in the offline
+# registry cache (2026-12-02) — "full" broke the offline build.
+# spawn_blocking + #[tokio::main] need only rt-multi-thread + macros.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+# Native vector/text renderer (vector-motion round): glyph outlines
+# for the bundled Vazirmatn (OFL) + Persian shaping. All three are
+# already in the workspace lock via the UI crate (MIT/Apache).
+ab_glyph = "0.2"
+arabic_reshaper = "0.4"
+unicode-bidi = "0.3"
+# Sandboxed scripting (multi-round C): rhai is pure Rust
+# (MIT OR Apache-2.0, MSRV 1.66); mlua was rejected because
+# vendored Lua is C code and Ali Studio stays all-Rust.
+rhai = { version = "1.27", features = ["serde"] }

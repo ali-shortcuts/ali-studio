@@ -1,0 +1,14 @@
+[workspace]
+members = ["crates/ali-studio", "crates/ali-studio-ui"]
+# Core builds/tests by default on rustc 1.85.1; the egui UI is a
+# workspace member too (eframe 0.32 checks on 1.85.1 with the
+# MSRV-fallback resolver in .cargo/config.toml + committed lock —
+# see work/frontend-integration/REPORT.md). Build it explicitly:
+#   cargo build -p ali-studio-ui
+default-members = ["crates/ali-studio"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
