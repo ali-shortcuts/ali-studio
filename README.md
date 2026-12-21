@@ -11,7 +11,7 @@ defined in one place (`PRODUCT_NAME` / Cargo.toml).
 [راهنمای فارسی](docs/USER-GUIDE-FA.md) ·
 [Scripting](docs/SCRIPTING.md) · [CHANGELOG](CHANGELOG.md)
 
-## Current state (0.1.0, 2026-12-17)
+## Current state (v0.1, 2026-12-17)
 
 - 86 GUI tabs: Home dashboard + 85 inspector tabs in 7 categories
   (Edit/Color/Audio/Shapes/Social/Tools/Settings), tool search,
@@ -54,9 +54,9 @@ defined in one place (`PRODUCT_NAME` / Cargo.toml).
 ## Honest limits
 
 No transcription/TTS — no Whisper/Kokoro weights bundled or
-downloaded (owner decision pending). Distribution licence
-undecided. No AI video generation, no face detector (caller data
-only); approximations are labelled, refusals name their blocker.
+downloaded (owner decision pending). No AI video generation, no
+face detector (caller data only); approximations are labelled,
+refusals name their blocker.
 Full list: INDEX-EN "Honest limits".
 
 ## Layout
