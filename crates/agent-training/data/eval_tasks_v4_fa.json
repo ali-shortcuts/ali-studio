@@ -1,0 +1,102 @@
+[
+ {
+  "id": "eval4-video-fa-1",
+  "request": "برای افتتاحیه کارگاه خیاطی اول فیلم بگیر بعد تدوین کن و زیرنویس را پیش از نمایش اصلاح کن",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval4-code-fa-1",
+  "request": "مشتری‌ها می‌گویند مجموع‌های ایستگاه‌های هوای کوهستانی اشتباه است اول خطا را پیدا کن بعد اصلاح کن",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "reproduce",
+   "test",
+   "diff"
+  ]
+ },
+ {
+  "id": "eval4-news-fa-1",
+  "request": "پیش از جلسه خبرهای کلاس خوشنویسی را از منبع معتبر جمع کن و خبر تکراری را حذف کن",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "feeds",
+   "sources",
+   "dates"
+  ]
+ },
+ {
+  "id": "eval4-scanner-fa-1",
+  "request": "پیش از شریک کردن پوشه باغ‌های زیتون آن را برای کلید افشاشده بررسی کن",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "severity",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval4-telegram-fa-1",
+  "request": "برای گزارش ماهانه آمار رشد کانال تلگرام کارگاه خیاطی را با ماه قبل مقایسه کن",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "evidence",
+   "human"
+  ]
+ },
+ {
+  "id": "eval4-gateway-fa-1",
+  "request": "برای ترجمه اطلاعیه‌های ایستگاه‌های هوای کوهستانی مدل ارزان انتخاب کن و هزینه را اول نشان بده",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval4-media-fa-1",
+  "request": "شاگردان درس کلاس خوشنویسی را دنبال نمی‌توانند زیرنویس را اصلاح کن و صدا را برابر کن",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval4-website-fa-1",
+  "request": "در برگه باز از سایت درباره باغ‌های زیتون بپرس و اگر رد کرد دقیق گزارش بده",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "browser",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval4-orchestration-fa-1",
+  "request": "کار کارگاه خیاطی را مرحله‌ای پیش ببر و پیش از نشر از من تأیید بگیر",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "budget"
+  ]
+ },
+ {
+  "id": "eval4-core-fa-1",
+  "request": "پیش از شروع ایستگاه‌های هوای کوهستانی وضعیت کلی سیستم را گزارش بده",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ }
+]

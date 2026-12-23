@@ -1090,7 +1090,7 @@ mod tests {
     fn reading_speed_and_lang() {
         assert!((reading_speed_cps("hello world", 0, 1000) - 10.0).abs() < 0.01);
         assert!(reading_speed_cps("x", 1000, 1000).is_infinite());
-        assert_eq!(detect_caption_lang("سلام دنیا", "auto"), "fa");
+        assert_eq!(detect_caption_lang("\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}", "auto"), "fa");
         assert_eq!(detect_caption_lang("hello", "auto"), "en");
         assert_eq!(detect_caption_lang("hello", "fa"), "fa");
     }

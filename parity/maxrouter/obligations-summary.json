@@ -1,0 +1,732 @@
+{
+  "schema": "rust-anything/obligations-summary@1",
+  "language": "ts",
+  "shape": "server",
+  "families": [
+    {
+      "family": "export",
+      "completeness": "partial",
+      "count": 1165,
+      "reason": "13 sites could not be enumerated (first at integrations/deepseek-harness/index.ts:2)",
+      "detectors": [
+        "oxc-exports"
+      ],
+      "at": "/families/0"
+    },
+    {
+      "family": "command",
+      "completeness": "unknown",
+      "count": 0,
+      "reason": "27 sites could not be enumerated (first at bin/inspect-controls.mjs:152)",
+      "detectors": [
+        "oxc-surface"
+      ],
+      "at": "/families/1"
+    },
+    {
+      "family": "flag",
+      "completeness": "unknown",
+      "count": 0,
+      "reason": "27 sites could not be enumerated (first at bin/inspect-controls.mjs:152)",
+      "detectors": [
+        "oxc-surface"
+      ],
+      "at": "/families/2"
+    },
+    {
+      "family": "route",
+      "completeness": "unknown",
+      "count": 0,
+      "reason": "19 sites could not be enumerated (first at bin/multiverse-mcp.mjs:3)",
+      "detectors": [
+        "oxc-surface"
+      ],
+      "at": "/families/3"
+    },
+    {
+      "family": "env",
+      "completeness": "partial",
+      "count": 17,
+      "reason": "28 sites could not be enumerated (first at bin/multiverse-mcp.mjs:3)",
+      "detectors": [
+        "oxc-surface",
+        "process.env"
+      ],
+      "at": "/families/4"
+    },
+    {
+      "family": "error-path",
+      "completeness": "partial",
+      "count": 1549,
+      "reason": "13 sites could not be scanned, so error paths may be missing (first at integrations/deepseek-harness/index.ts:2)",
+      "detectors": [
+        "oxc-throw"
+      ],
+      "at": "/families/5"
+    }
+  ],
+  "obligations": [
+    {
+      "id": "export:bin/inspect-arena-menus.mjs#ARENA_ATTRIBUTE_PRESENCE",
+      "family": "export",
+      "name": "ARENA_ATTRIBUTE_PRESENCE",
+      "site": "bin/inspect-arena-menus.mjs:72",
+      "unit": "bin/",
+      "detail": "value",
+      "at": "/obligations/0"
+    },
+    {
+      "id": "export:bin/inspect-arena-menus.mjs#ARENA_MENU_ROLES",
+      "family": "export",
+      "name": "ARENA_MENU_ROLES",
+      "site": "bin/inspect-arena-menus.mjs:42",
+      "unit": "bin/",
+      "detail": "value",
+      "at": "/obligations/1"
+    },
+    {
+      "id": "export:bin/inspect-arena-menus.mjs#ARENA_MENU_SELECTOR",
+      "family": "export",
+      "name": "ARENA_MENU_SELECTOR",
+      "site": "bin/inspect-arena-menus.mjs:45",
+      "unit": "bin/",
+      "detail": "value",
+      "at": "/obligations/2"
+    },
+    {
+      "id": "export:bin/inspect-arena-menus.mjs#ARENA_OPTION_ROLES",
+      "family": "export",
+      "name": "ARENA_OPTION_ROLES",
+      "site": "bin/inspect-arena-menus.mjs:47",
+      "unit": "bin/",
+      "detail": "value",
+      "at": "/obligations/3"
+    },
+    {
+      "id": "export:bin/inspect-arena-menus.mjs#ARENA_OPTION_SELECTOR",
+      "family": "export",
+      "name": "ARENA_OPTION_SELECTOR",
+      "site": "bin/inspect-arena-menus.mjs:50",
+      "unit": "bin/",
+      "detail": "value",
+      "at": "/obligations/4"
+    },
+    {
+      "id": "export:bin/inspect-arena-menus.mjs#ARENA_PHASES",
+      "family": "export",
+      "name": "ARENA_PHASES",
+      "site": "bin/inspect-arena-menus.mjs:60",
+      "unit": "bin/",
+      "detail": "value",
+      "at": "/obligations/5"
+    },
+    {
+      "id": "export:bin/inspect-arena-menus.mjs#ARENA_PHASE_SELECTOR",
+      "family": "export",
+      "name": "ARENA_PHASE_SELECTOR",
+      "site": "bin/inspect-arena-menus.mjs:58",
+      "unit": "bin/",
+      "detail": "value",
+      "at": "/obligations/6"
+    },
+    {
+      "id": "export:bin/inspect-arena-menus.mjs#ARENA_REQUIRED_VIEWS",
+      "family": "export",
+      "name": "ARENA_REQUIRED_VIEWS",
+      "site": "bin/inspect-arena-menus.mjs:35",
+      "unit": "bin/",
+      "detail": "value",
+      "at": "/obligations/7"
+    },
+    {
+      "id": "export:bin/inspect-arena-menus.mjs#ARENA_ROUTE_TEMPLATES",
+      "family": "export",
+      "name": "ARENA_ROUTE_TEMPLATES",
+      "site": "bin/inspect-arena-menus.mjs:63",
+      "unit": "bin/",
+      "detail": "value",
+      "at": "/obligations/8"
+    },
+    {
+      "id": "export:bin/inspect-arena-menus.mjs#ARENA_STOP_CODES",
+      "family": "export",
+      "name": "ARENA_STOP_CODES",
+      "site": "bin/inspect-arena-menus.mjs:81",
+      "unit": "bin/",
+      "detail": "value",
+      "at": "/obligations/9"
+    },
+    {
+      "id": "env:CI",
+      "family": "env",
+      "name": "CI",
+      "site": "scripts/review-access-gates.mjs:50",
+      "unit": "scripts/",
+      "detail": null,
+      "at": "/obligations/1165"
+    },
+    {
+      "id": "env:GITHUB_RUN_ATTEMPT",
+      "family": "env",
+      "name": "GITHUB_RUN_ATTEMPT",
+      "site": "scripts/review-gemma-second-model.mjs:80",
+      "unit": "scripts/",
+      "detail": null,
+      "at": "/obligations/1166"
+    },
+    {
+      "id": "env:MAXROUTER_CONFIG_DIR",
+      "family": "env",
+      "name": "MAXROUTER_CONFIG_DIR",
+      "site": "scripts/dsh-acceptance.mjs:624",
+      "unit": "scripts/",
+      "detail": null,
+      "at": "/obligations/1167"
+    },
+    {
+      "id": "env:MAXROUTER_HOST_KIND",
+      "family": "env",
+      "name": "MAXROUTER_HOST_KIND",
+      "site": "src/browser/bug-monitor.mjs:122",
+      "unit": "src/browser/",
+      "detail": null,
+      "at": "/obligations/1168"
+    },
+    {
+      "id": "env:MULTIVERSE_ACCESS_GATE_REVIEW",
+      "family": "env",
+      "name": "MULTIVERSE_ACCESS_GATE_REVIEW",
+      "site": "scripts/review-access-gates.mjs:50",
+      "unit": "scripts/",
+      "detail": null,
+      "at": "/obligations/1169"
+    },
+    {
+      "id": "env:MULTIVERSE_ARENA_SURFACE_REVIEW",
+      "family": "env",
+      "name": "MULTIVERSE_ARENA_SURFACE_REVIEW",
+      "site": "scripts/review-public-ui.mjs:70",
+      "unit": "scripts/",
+      "detail": null,
+      "at": "/obligations/1170"
+    },
+    {
+      "id": "env:MULTIVERSE_CONFIG_DIR",
+      "family": "env",
+      "name": "MULTIVERSE_CONFIG_DIR",
+      "site": "scripts/dsh-acceptance.mjs:624",
+      "unit": "scripts/",
+      "detail": null,
+      "at": "/obligations/1171"
+    },
+    {
+      "id": "env:MULTIVERSE_DUCKAI_UI_REVIEW",
+      "family": "env",
+      "name": "MULTIVERSE_DUCKAI_UI_REVIEW",
+      "site": "scripts/review-duckai-ui.mjs:73",
+      "unit": "scripts/",
+      "detail": null,
+      "at": "/obligations/1172"
+    },
+    {
+      "id": "env:MULTIVERSE_DUCK_DIAGNOSTIC",
+      "family": "env",
+      "name": "MULTIVERSE_DUCK_DIAGNOSTIC",
+      "site": "scripts/review-duckai-diagnostic.mjs:107",
+      "unit": "scripts/",
+      "detail": null,
+      "at": "/obligations/1173"
+    },
+    {
+      "id": "env:MULTIVERSE_GEMMA_BRIDGE_REVIEW",
+      "family": "env",
+      "name": "MULTIVERSE_GEMMA_BRIDGE_REVIEW",
+      "site": "scripts/review-gemma-bridge.mjs:17",
+      "unit": "scripts/",
+      "detail": null,
+      "at": "/obligations/1174"
+    },
+    {
+      "id": "error:bin/inspect-arena-menus.mjs#captureArenaMenuSnapshot:throw error",
+      "family": "error-path",
+      "name": "captureArenaMenuSnapshot",
+      "site": "bin/inspect-arena-menus.mjs:1820",
+      "unit": "bin/",
+      "detail": "throw error",
+      "at": "/obligations/1182"
+    },
+    {
+      "id": "error:bin/inspect-arena-menus.mjs#captureArenaMenuSnapshot:throw new Error(\"BROWSER_ARENA_ORIGIN_REQUIRED\")",
+      "family": "error-path",
+      "name": "captureArenaMenuSnapshot",
+      "site": "bin/inspect-arena-menus.mjs:1810",
+      "unit": "bin/",
+      "detail": "throw new Error(\"BROWSER_ARENA_ORIGIN_REQUIRED\")",
+      "at": "/obligations/1183"
+    },
+    {
+      "id": "error:bin/inspect-controls.mjs#captureControls:throw new Error(\"BROWSER_LOGIN_REQUIRED\")",
+      "family": "error-path",
+      "name": "captureControls",
+      "site": "bin/inspect-controls.mjs:105",
+      "unit": "bin/",
+      "detail": "throw new Error(\"BROWSER_LOGIN_REQUIRED\")",
+      "at": "/obligations/1184"
+    },
+    {
+      "id": "error:bin/inspect-controls.mjs#captureControls:throw new Error(\"INVALID_CAPTURE_DELAY\")",
+      "family": "error-path",
+      "name": "captureControls",
+      "site": "bin/inspect-controls.mjs:102",
+      "unit": "bin/",
+      "detail": "throw new Error(\"INVALID_CAPTURE_DELAY\")",
+      "at": "/obligations/1185"
+    },
+    {
+      "id": "error:bin/inspect-controls.mjs#runInspection:throw error",
+      "family": "error-path",
+      "name": "runInspection",
+      "site": "bin/inspect-controls.mjs:135",
+      "unit": "bin/",
+      "detail": "throw error",
+      "at": "/obligations/1186"
+    },
+    {
+      "id": "error:bin/multiverse-mcp.mjs#(module):process.exit(1)",
+      "family": "error-path",
+      "name": "(module)",
+      "site": "bin/multiverse-mcp.mjs:9",
+      "unit": "bin/",
+      "detail": "process.exit(1)",
+      "at": "/obligations/1187"
+    },
+    {
+      "id": "error:index.mjs#accountSlotPlugin:throw new Error(\"BROWSER_ACCOUNT_INVALID: account slot expor",
+      "family": "error-path",
+      "name": "accountSlotPlugin",
+      "site": "index.mjs:418",
+      "unit": "index.mjs",
+      "detail": "throw new Error(\"BROWSER_ACCOUNT_INVALID: account slot export must be slot 2-5\")",
+      "at": "/obligations/1188"
+    },
+    {
+      "id": "error:index.mjs#hooks.provider.models:throw new Error(\"BROWSER_MAPPING_REQUIRED\")",
+      "family": "error-path",
+      "name": "hooks.provider.models",
+      "site": "index.mjs:358",
+      "unit": "index.mjs",
+      "detail": "throw new Error(\"BROWSER_MAPPING_REQUIRED\")",
+      "at": "/obligations/1189"
+    },
+    {
+      "id": "error:integrations/deepseek-harness/bridge.ts#browserChatRequest:throw new Error(\"BROWSER_ACCOUNT_INVALID\")",
+      "family": "error-path",
+      "name": "browserChatRequest",
+      "site": "integrations/deepseek-harness/bridge.ts:208",
+      "unit": "integrations/deepseek-harness/",
+      "detail": "throw new Error(\"BROWSER_ACCOUNT_INVALID\")",
+      "at": "/obligations/1190"
+    },
+    {
+      "id": "error:integrations/deepseek-harness/bridge.ts#browserChatRequest:throw new Error(\"BROWSER_ACCOUNT_MODEL_MISMATCH\")",
+      "family": "error-path",
+      "name": "browserChatRequest",
+      "site": "integrations/deepseek-harness/bridge.ts:210",
+      "unit": "integrations/deepseek-harness/",
+      "detail": "throw new Error(\"BROWSER_ACCOUNT_MODEL_MISMATCH\")",
+      "at": "/obligations/1191"
+    }
+  ],
+  "unresolved": [
+    {
+      "family": "export",
+      "site": "integrations/deepseek-harness/index.ts:2",
+      "reason": "import \"@deepseek-ai/schemastery\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/0"
+    },
+    {
+      "family": "export",
+      "site": "integrations/deepseek-harness/index.ts:3",
+      "reason": "import \"@deepseek-ai/dsh-llm\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/1"
+    },
+    {
+      "family": "export",
+      "site": "scripts/dsh-acceptance.mjs:239",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/2"
+    },
+    {
+      "family": "export",
+      "site": "scripts/dsh-acceptance.mjs:516",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/3"
+    },
+    {
+      "family": "export",
+      "site": "scripts/dsh-acceptance.mjs:569",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/4"
+    },
+    {
+      "family": "export",
+      "site": "scripts/opencode-acceptance.mjs:478",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/5"
+    },
+    {
+      "family": "export",
+      "site": "scripts/opencode-acceptance.mjs:479",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/6"
+    },
+    {
+      "family": "export",
+      "site": "scripts/opencode-acceptance.mjs:480",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/7"
+    },
+    {
+      "family": "export",
+      "site": "scripts/package-smoke.mjs:15",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/8"
+    },
+    {
+      "family": "export",
+      "site": "scripts/package-smoke.mjs:22",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/9"
+    },
+    {
+      "family": "command",
+      "site": "bin/inspect-controls.mjs:152",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/13"
+    },
+    {
+      "family": "command",
+      "site": "bin/multiverse-mcp.mjs:3",
+      "reason": "package @modelcontextprotocol/sdk is not one rust-anything knows: it may declare commands, flags or routes, or read the environment (imported by 2 files)",
+      "at": "/unresolved/14"
+    },
+    {
+      "family": "command",
+      "site": "bin/multiverse-mcp.mjs:7",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/15"
+    },
+    {
+      "family": "command",
+      "site": "bin/opencode-multiverse-auth.mjs:10",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/16"
+    },
+    {
+      "family": "command",
+      "site": "integrations/deepseek-harness/index.ts:2",
+      "reason": "import \"@deepseek-ai/schemastery\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/17"
+    },
+    {
+      "family": "command",
+      "site": "integrations/deepseek-harness/index.ts:3",
+      "reason": "import \"@deepseek-ai/dsh-llm\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/18"
+    },
+    {
+      "family": "command",
+      "site": "scripts/acceptance-matrix-report.mjs:13",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/19"
+    },
+    {
+      "family": "command",
+      "site": "scripts/build-version.mjs:4",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/20"
+    },
+    {
+      "family": "command",
+      "site": "scripts/claude-code-smoke.mjs:11",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/21"
+    },
+    {
+      "family": "command",
+      "site": "scripts/claude-code-smoke.mjs:12",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/22"
+    },
+    {
+      "family": "flag",
+      "site": "bin/inspect-controls.mjs:152",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/40"
+    },
+    {
+      "family": "flag",
+      "site": "bin/multiverse-mcp.mjs:3",
+      "reason": "package @modelcontextprotocol/sdk is not one rust-anything knows: it may declare commands, flags or routes, or read the environment (imported by 2 files)",
+      "at": "/unresolved/41"
+    },
+    {
+      "family": "flag",
+      "site": "bin/multiverse-mcp.mjs:7",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/42"
+    },
+    {
+      "family": "flag",
+      "site": "bin/opencode-multiverse-auth.mjs:10",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/43"
+    },
+    {
+      "family": "flag",
+      "site": "integrations/deepseek-harness/index.ts:2",
+      "reason": "import \"@deepseek-ai/schemastery\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/44"
+    },
+    {
+      "family": "flag",
+      "site": "integrations/deepseek-harness/index.ts:3",
+      "reason": "import \"@deepseek-ai/dsh-llm\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/45"
+    },
+    {
+      "family": "flag",
+      "site": "scripts/acceptance-matrix-report.mjs:13",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/46"
+    },
+    {
+      "family": "flag",
+      "site": "scripts/build-version.mjs:4",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/47"
+    },
+    {
+      "family": "flag",
+      "site": "scripts/claude-code-smoke.mjs:11",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/48"
+    },
+    {
+      "family": "flag",
+      "site": "scripts/claude-code-smoke.mjs:12",
+      "reason": "process.argv is read directly",
+      "at": "/unresolved/49"
+    },
+    {
+      "family": "route",
+      "site": "bin/multiverse-mcp.mjs:3",
+      "reason": "package @modelcontextprotocol/sdk is not one rust-anything knows: it may declare commands, flags or routes, or read the environment (imported by 2 files)",
+      "at": "/unresolved/67"
+    },
+    {
+      "family": "route",
+      "site": "integrations/deepseek-harness/index.ts:2",
+      "reason": "import \"@deepseek-ai/schemastery\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/68"
+    },
+    {
+      "family": "route",
+      "site": "integrations/deepseek-harness/index.ts:3",
+      "reason": "import \"@deepseek-ai/dsh-llm\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/69"
+    },
+    {
+      "family": "route",
+      "site": "scripts/dsh-acceptance.mjs:239",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/70"
+    },
+    {
+      "family": "route",
+      "site": "scripts/dsh-acceptance.mjs:516",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/71"
+    },
+    {
+      "family": "route",
+      "site": "scripts/dsh-acceptance.mjs:569",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/72"
+    },
+    {
+      "family": "route",
+      "site": "scripts/opencode-acceptance.mjs:478",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/73"
+    },
+    {
+      "family": "route",
+      "site": "scripts/opencode-acceptance.mjs:479",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/74"
+    },
+    {
+      "family": "route",
+      "site": "scripts/opencode-acceptance.mjs:480",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/75"
+    },
+    {
+      "family": "route",
+      "site": "scripts/package-smoke.mjs:15",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/76"
+    },
+    {
+      "family": "env",
+      "site": "bin/multiverse-mcp.mjs:3",
+      "reason": "package @modelcontextprotocol/sdk is not one rust-anything knows: it may declare commands, flags or routes, or read the environment (imported by 2 files)",
+      "at": "/unresolved/86"
+    },
+    {
+      "family": "env",
+      "site": "integrations/deepseek-harness/index.ts:2",
+      "reason": "import \"@deepseek-ai/schemastery\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/87"
+    },
+    {
+      "family": "env",
+      "site": "integrations/deepseek-harness/index.ts:3",
+      "reason": "import \"@deepseek-ai/dsh-llm\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/88"
+    },
+    {
+      "family": "env",
+      "site": "scripts/claude-code-smoke.mjs:27",
+      "reason": "environment variable name is not a string literal",
+      "at": "/unresolved/89"
+    },
+    {
+      "family": "env",
+      "site": "scripts/dsh-acceptance.mjs:135",
+      "reason": "environment variable name is not a string literal",
+      "at": "/unresolved/90"
+    },
+    {
+      "family": "env",
+      "site": "scripts/dsh-acceptance.mjs:239",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/91"
+    },
+    {
+      "family": "env",
+      "site": "scripts/dsh-acceptance.mjs:516",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/92"
+    },
+    {
+      "family": "env",
+      "site": "scripts/dsh-acceptance.mjs:569",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/93"
+    },
+    {
+      "family": "env",
+      "site": "scripts/opencode-acceptance.mjs:341",
+      "reason": "environment variable name is not a string literal",
+      "at": "/unresolved/94"
+    },
+    {
+      "family": "env",
+      "site": "scripts/opencode-acceptance.mjs:478",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/95"
+    },
+    {
+      "family": "error-path",
+      "site": "integrations/deepseek-harness/index.ts:2",
+      "reason": "import \"@deepseek-ai/schemastery\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/114"
+    },
+    {
+      "family": "error-path",
+      "site": "integrations/deepseek-harness/index.ts:3",
+      "reason": "import \"@deepseek-ai/dsh-llm\" is not followed: it is neither a relative path, a resolved alias nor a declared package",
+      "at": "/unresolved/115"
+    },
+    {
+      "family": "error-path",
+      "site": "scripts/dsh-acceptance.mjs:239",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/116"
+    },
+    {
+      "family": "error-path",
+      "site": "scripts/dsh-acceptance.mjs:516",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/117"
+    },
+    {
+      "family": "error-path",
+      "site": "scripts/dsh-acceptance.mjs:569",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/118"
+    },
+    {
+      "family": "error-path",
+      "site": "scripts/opencode-acceptance.mjs:478",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/119"
+    },
+    {
+      "family": "error-path",
+      "site": "scripts/opencode-acceptance.mjs:479",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/120"
+    },
+    {
+      "family": "error-path",
+      "site": "scripts/opencode-acceptance.mjs:480",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/121"
+    },
+    {
+      "family": "error-path",
+      "site": "scripts/package-smoke.mjs:15",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/122"
+    },
+    {
+      "family": "error-path",
+      "site": "scripts/package-smoke.mjs:22",
+      "reason": "an import whose specifier is not a literal: the module it loads is not known",
+      "at": "/unresolved/123"
+    }
+  ],
+  "delivery": {
+    "complete": false,
+    "budget_bytes": 32768,
+    "budget_source": "default",
+    "complete_bytes": 747597,
+    "estimated_complete_tokens": 249199,
+    "omitted": [
+      {
+        "at": "/obligations",
+        "total": 2731,
+        "listed": 30
+      },
+      {
+        "at": "/unresolved",
+        "total": 127,
+        "listed": 60
+      }
+    ],
+    "result_id": "18187ac353627c9ec459af15d9d46930a38dfda3dccf3afa9b953c2b80382121",
+    "retained": "/home/hatch/.cache/rust-anything/results/18187ac353627c9ec459af15d9d46930a38dfda3dccf3afa9b953c2b80382121.json",
+    "next": {
+      "tool": "result",
+      "arguments": {
+        "id": "18187ac353627c9ec459af15d9d46930a38dfda3dccf3afa9b953c2b80382121",
+        "pointer": "/obligations"
+      }
+    },
+    "cli": "rust-anything result 18187ac353627c9ec459af15d9d46930a38dfda3dccf3afa9b953c2b80382121 --pointer /obligations",
+    "note": "This is the summary: the summary was asked for. Every list above holds its first items, each with `at`, its JSON pointer in the complete result; `omitted` counts what was left out. Read any part with the `result` tool (`next` is the call for the first list left out; `pointer` selects, `match` filters a list by its fields, `offset` pages it), or call again with `detail: \"complete\"` for everything at once. The complete result is kept for 7 days."
+  }
+}

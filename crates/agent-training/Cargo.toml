@@ -1,0 +1,23 @@
+[package]
+name = "agent-training"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Trained agent layer for the unified native Rust tool: instruction pack, routing examples, policies, skill distillation, evaluation. No model weights are trained here."
+
+# Workspace member of unified-rust (integrated by the coordinator
+# after wave 11).
+
+[features]
+# Persian request DATA for training (wave 12). Default on for
+# training/tests. The shipped product binary is English-only
+# (scripts/english-gate.py: no Arabic script in the binary), so the
+# coordinator must depend on this crate with default-features=false
+# for the shipped build, or ship weights trained offline. Product
+# UI strings are English-only either way.
+default = ["fa-training-data"]
+fa-training-data = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

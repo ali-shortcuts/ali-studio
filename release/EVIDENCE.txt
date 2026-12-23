@@ -1,0 +1,312 @@
+Lane 12 evidence — release packaging checksums (unified v0.1)
+Date (UTC): 2026-12-21T15:36:41Z
+Scope: ONLY release/ created; installer/ and crates/ untouched; no push/publish.
+
+Files (release/): make-checksums.sh (7230 B, executable),
+verify-release.sh (17769 B, executable), RELEASE-CHECKLIST-FA.md (8930 B),
+EVIDENCE.txt (this file).
+
+Script syntax: sh -n OK for both scripts; shellcheck not installed (skipped).
+
+==================================================================
+PART 1 — dummy artifact tests in /tmp (exact real layout:
+unified-v0.1-linux-x86_64/{unified,install.sh,uninstall.sh,README-FA.md}
++ dummy unified-v0.1-windows-x86_64-setup.exe). 18/18 passed.
+==================================================================
+dummy root: /tmp/lane12-dummy.LzvOCL
+total 8
+-rw-rw---- 1 root root 324 Dec 21 15:36 unified-v0.1-linux-x86_64.tar.gz
+-rw-rw---- 1 root root  32 Dec 21 15:36 unified-v0.1-windows-x86_64-setup.exe
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist
+PASS  primary artifact exists and is non-empty: unified-v0.1-linux-x86_64.tar.gz (324 bytes)
+PASS  windows installer exists and is non-empty: unified-v0.1-windows-x86_64-setup.exe (32 bytes)
+PASS  two-number version v0.1 in name: unified-v0.1-linux-x86_64.tar.gz
+PASS  two-number version v0.1 in name: unified-v0.1-windows-x86_64-setup.exe
+FAIL  SHA256SUMS.txt missing in /tmp/lane12-dummy.LzvOCL/dist (generate: release/make-checksums.sh /tmp/lane12-dummy.LzvOCL/dist)
+PASS  tarball readable: unified-v0.1-linux-x86_64.tar.gz (5 entries)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz entry types sane (files/directories only)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz single top-level directory: unified-v0.1-linux-x86_64/
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/unified
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/install.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/uninstall.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/README-FA.md
+PASS  shipped binary non-empty: unified-v0.1-linux-x86_64/unified (36 bytes)
+PASS  no secret material found inside unified-v0.1-linux-x86_64.tar.gz
+----------------------------------------------------------------
+verify-release: RESULT FAIL (1 failure(s), 0 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist
+[exit=1]
+TEST-PASS: verify fails before SHA256SUMS.txt exists
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/make-checksums.sh /tmp/lane12-dummy.LzvOCL/dist
+make-checksums: wrote /tmp/lane12-dummy.LzvOCL/dist/SHA256SUMS.txt
+882f52ea085f3a5b50fb3935aca459652f745a7e62e81224ffc5009787b8917c  unified-v0.1-linux-x86_64.tar.gz
+c80ab66e1a05016bd00c8dc075cf34ea4bc5bbb16cdb9a44916d2204a40fcc44  unified-v0.1-windows-x86_64-setup.exe
+make-checksums: PASS generated SHA256SUMS.txt verifies cleanly
+[exit=0]
+TEST-PASS: make-checksums generates SHA256SUMS.txt
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/make-checksums.sh --check /tmp/lane12-dummy.LzvOCL/dist
+make-checksums: PASS all listed hashes match
+make-checksums: PASS SHA256SUMS.txt covers exactly the artifacts in /tmp/lane12-dummy.LzvOCL/dist
+[exit=0]
+TEST-PASS: make-checksums --check verifies
+----------------------------------------------------------------
+$ sh -c cd '/tmp/lane12-dummy.LzvOCL/dist' && sha256sum -c SHA256SUMS.txt
+unified-v0.1-linux-x86_64.tar.gz: OK
+unified-v0.1-windows-x86_64-setup.exe: OK
+[exit=0]
+TEST-PASS: sha256sum -c compatibility
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist
+PASS  primary artifact exists and is non-empty: unified-v0.1-linux-x86_64.tar.gz (324 bytes)
+PASS  windows installer exists and is non-empty: unified-v0.1-windows-x86_64-setup.exe (32 bytes)
+PASS  two-number version v0.1 in name: unified-v0.1-linux-x86_64.tar.gz
+PASS  two-number version v0.1 in name: unified-v0.1-windows-x86_64-setup.exe
+PASS  SHA256SUMS.txt verifies and covers exactly the artifacts present
+PASS  sidecar checksum matches: unified-v0.1-linux-x86_64.tar.gz.sha256
+PASS  tarball readable: unified-v0.1-linux-x86_64.tar.gz (5 entries)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz entry types sane (files/directories only)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz single top-level directory: unified-v0.1-linux-x86_64/
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/unified
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/install.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/uninstall.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/README-FA.md
+PASS  shipped binary non-empty: unified-v0.1-linux-x86_64/unified (36 bytes)
+PASS  no secret material found inside unified-v0.1-linux-x86_64.tar.gz
+----------------------------------------------------------------
+verify-release: RESULT PASS (0 failures, 0 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist
+[exit=0]
+TEST-PASS: verify-release full PASS on dummy (incl. sidecar)
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist-tamper
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist-tamper
+PASS  primary artifact exists and is non-empty: unified-v0.1-linux-x86_64.tar.gz (330 bytes)
+PASS  windows installer exists and is non-empty: unified-v0.1-windows-x86_64-setup.exe (32 bytes)
+PASS  two-number version v0.1 in name: unified-v0.1-linux-x86_64.tar.gz
+PASS  two-number version v0.1 in name: unified-v0.1-windows-x86_64-setup.exe
+FAIL  SHA256SUMS.txt verification failed:
+      unified-v0.1-linux-x86_64.tar.gz: FAILED
+      sha256sum: WARNING: 1 computed checksum did NOT match
+      make-checksums: FAIL hash mismatch or missing listed file (see above)
+      make-checksums: FAIL verification failed for /tmp/lane12-dummy.LzvOCL/dist-tamper
+FAIL  sidecar checksum MISMATCH: unified-v0.1-linux-x86_64.tar.gz.sha256 (recorded hash != computed hash; values not printed)
+FAIL  tarball is not a readable .tar.gz: unified-v0.1-linux-x86_64.tar.gz
+      
+      gzip: stdin: decompression OK, trailing garbage ignored
+      tar: Child returned status 2
+      tar: Error is not recoverable: exiting now
+----------------------------------------------------------------
+verify-release: RESULT FAIL (3 failure(s), 0 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist-tamper
+[exit=1]
+TEST-PASS: verify catches tampered artifact (checksum mismatch)
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/make-checksums.sh --check /tmp/lane12-dummy.LzvOCL/dist-tamper
+unified-v0.1-linux-x86_64.tar.gz: FAILED
+sha256sum: WARNING: 1 computed checksum did NOT match
+make-checksums: FAIL hash mismatch or missing listed file (see above)
+make-checksums: FAIL verification failed for /tmp/lane12-dummy.LzvOCL/dist-tamper
+[exit=1]
+TEST-PASS: make-checksums --check catches tamper
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist-extra
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist-extra
+PASS  primary artifact exists and is non-empty: unified-v0.1-linux-x86_64.tar.gz (324 bytes)
+PASS  windows installer exists and is non-empty: unified-v0.1-windows-x86_64-setup.exe (32 bytes)
+PASS  two-number version v0.1 in name: unified-v0.1-linux-x86_64.tar.gz
+PASS  two-number version v0.1 in name: unified-v0.1-macos-arm64.zip
+PASS  two-number version v0.1 in name: unified-v0.1-windows-x86_64-setup.exe
+FAIL  SHA256SUMS.txt verification failed:
+      make-checksums: PASS all listed hashes match
+      make-checksums: FAIL artifacts present but not listed in SHA256SUMS.txt:
+        unified-v0.1-macos-arm64.zip
+      make-checksums: FAIL verification failed for /tmp/lane12-dummy.LzvOCL/dist-extra
+PASS  sidecar checksum matches: unified-v0.1-linux-x86_64.tar.gz.sha256
+PASS  tarball readable: unified-v0.1-linux-x86_64.tar.gz (5 entries)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz entry types sane (files/directories only)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz single top-level directory: unified-v0.1-linux-x86_64/
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/unified
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/install.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/uninstall.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/README-FA.md
+PASS  shipped binary non-empty: unified-v0.1-linux-x86_64/unified (36 bytes)
+PASS  no secret material found inside unified-v0.1-linux-x86_64.tar.gz
+FAIL  zip is not readable: unified-v0.1-macos-arm64.zip
+----------------------------------------------------------------
+verify-release: RESULT FAIL (2 failure(s), 0 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist-extra
+[exit=1]
+TEST-PASS: verify catches unlisted extra artifact
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist-v3
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist-v3
+FAIL  primary artifact missing: /tmp/lane12-dummy.LzvOCL/dist-v3/unified-v0.1-linux-x86_64.tar.gz (build: ./installer/package-linux.sh)
+WARN  windows installer not present: unified-v0.1-windows-x86_64-setup.exe — not built here and NOT proven on real Windows; list it as unproven, do not claim it
+FAIL  three-number version in artifact name: unified-v0.1.0-linux-x86_64.tar.gz (user-visible versions are exactly two numbers, e.g. v0.1)
+PASS  SHA256SUMS.txt verifies and covers exactly the artifacts present
+PASS  tarball readable: unified-v0.1.0-linux-x86_64.tar.gz (5 entries)
+PASS  tarball unified-v0.1.0-linux-x86_64.tar.gz entry types sane (files/directories only)
+PASS  tarball unified-v0.1.0-linux-x86_64.tar.gz single top-level directory: unified-v0.1-linux-x86_64/
+PASS  no secret material found inside unified-v0.1.0-linux-x86_64.tar.gz
+----------------------------------------------------------------
+verify-release: RESULT FAIL (2 failure(s), 1 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist-v3
+[exit=1]
+TEST-PASS: verify rejects three-number version v0.1.0 in name
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh --version v0.1.0 /tmp/lane12-dummy.LzvOCL/dist
+verify-release: FAIL --version 'v0.1.0' is not a two-number version (want e.g. v0.1)
+[exit=2]
+TEST-PASS: verify rejects --version v0.1.0
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist-secret
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist-secret
+PASS  primary artifact exists and is non-empty: unified-v0.1-linux-x86_64.tar.gz (364 bytes)
+WARN  windows installer not present: unified-v0.1-windows-x86_64-setup.exe — not built here and NOT proven on real Windows; list it as unproven, do not claim it
+PASS  two-number version v0.1 in name: unified-v0.1-linux-x86_64.tar.gz
+PASS  SHA256SUMS.txt verifies and covers exactly the artifacts present
+PASS  tarball readable: unified-v0.1-linux-x86_64.tar.gz (6 entries)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz entry types sane (files/directories only)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz single top-level directory: unified-v0.1-linux-x86_64/
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/unified
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/install.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/uninstall.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/README-FA.md
+FAIL  secret-looking file inside unified-v0.1-linux-x86_64.tar.gz: unified-v0.1-linux-x86_64/.env — never ship it
+PASS  shipped binary non-empty: unified-v0.1-linux-x86_64/unified (36 bytes)
+PASS  no secret material found inside unified-v0.1-linux-x86_64.tar.gz
+----------------------------------------------------------------
+verify-release: RESULT FAIL (1 failure(s), 1 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist-secret
+[exit=1]
+TEST-PASS: verify rejects .env inside tarball
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist-key
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist-key
+PASS  primary artifact exists and is non-empty: unified-v0.1-linux-x86_64.tar.gz (374 bytes)
+WARN  windows installer not present: unified-v0.1-windows-x86_64-setup.exe — not built here and NOT proven on real Windows; list it as unproven, do not claim it
+PASS  two-number version v0.1 in name: unified-v0.1-linux-x86_64.tar.gz
+PASS  SHA256SUMS.txt verifies and covers exactly the artifacts present
+PASS  tarball readable: unified-v0.1-linux-x86_64.tar.gz (6 entries)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz entry types sane (files/directories only)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz single top-level directory: unified-v0.1-linux-x86_64/
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/unified
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/install.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/uninstall.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/README-FA.md
+PASS  shipped binary non-empty: unified-v0.1-linux-x86_64/unified (36 bytes)
+FAIL  private-key material inside unified-v0.1-linux-x86_64.tar.gz: unified-v0.1-linux-x86_64/notes.txt (value not printed)
+----------------------------------------------------------------
+verify-release: RESULT FAIL (1 failure(s), 1 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist-key
+[exit=1]
+TEST-PASS: verify rejects private-key material in package text file
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist-trav
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist-trav
+PASS  primary artifact exists and is non-empty: unified-v0.1-linux-x86_64.tar.gz (250 bytes)
+WARN  windows installer not present: unified-v0.1-windows-x86_64-setup.exe — not built here and NOT proven on real Windows; list it as unproven, do not claim it
+PASS  two-number version v0.1 in name: unified-v0.1-linux-x86_64.tar.gz
+PASS  SHA256SUMS.txt verifies and covers exactly the artifacts present
+PASS  tarball readable: unified-v0.1-linux-x86_64.tar.gz (5 entries)
+FAIL  tarball unified-v0.1-linux-x86_64.tar.gz contains '..' path traversal entries
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz entry types sane (files/directories only)
+FAIL  tarball unified-v0.1-linux-x86_64.tar.gz must have exactly one top-level directory, found 2: .. unified-v0.1-linux-x86_64
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/unified
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/install.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/uninstall.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/README-FA.md
+FAIL  refusing to extract unified-v0.1-linux-x86_64.tar.gz for content scan: unsafe paths present
+----------------------------------------------------------------
+verify-release: RESULT FAIL (3 failure(s), 1 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist-trav
+[exit=1]
+TEST-PASS: verify rejects .. traversal entry in tarball
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist-bad
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist-bad
+PASS  primary artifact exists and is non-empty: unified-v0.1-linux-x86_64.tar.gz (171 bytes)
+WARN  windows installer not present: unified-v0.1-windows-x86_64-setup.exe — not built here and NOT proven on real Windows; list it as unproven, do not claim it
+PASS  two-number version v0.1 in name: unified-v0.1-linux-x86_64.tar.gz
+PASS  SHA256SUMS.txt verifies and covers exactly the artifacts present
+PASS  tarball readable: unified-v0.1-linux-x86_64.tar.gz (2 entries)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz entry types sane (files/directories only)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz single top-level directory: unified-v0.1-linux-x86_64/
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/unified
+FAIL  tarball unified-v0.1-linux-x86_64.tar.gz is missing required file: unified-v0.1-linux-x86_64/install.sh
+FAIL  tarball unified-v0.1-linux-x86_64.tar.gz is missing required file: unified-v0.1-linux-x86_64/uninstall.sh
+FAIL  tarball unified-v0.1-linux-x86_64.tar.gz is missing required file: unified-v0.1-linux-x86_64/README-FA.md
+PASS  shipped binary non-empty: unified-v0.1-linux-x86_64/unified (6 bytes)
+PASS  no secret material found inside unified-v0.1-linux-x86_64.tar.gz
+----------------------------------------------------------------
+verify-release: RESULT FAIL (3 failure(s), 1 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist-bad
+[exit=1]
+TEST-PASS: verify rejects tarball missing install/uninstall/README
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/make-checksums.sh /tmp/lane12-dummy.LzvOCL/dist-empty
+make-checksums: FAIL no release artifacts found in /tmp/lane12-dummy.LzvOCL/dist-empty
+  expected e.g. unified-v0.1-linux-x86_64.tar.gz
+  (build it first: ./installer/package-linux.sh)
+[exit=1]
+TEST-PASS: make-checksums fails on empty dist
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist-empty
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist-empty
+FAIL  primary artifact missing: /tmp/lane12-dummy.LzvOCL/dist-empty/unified-v0.1-linux-x86_64.tar.gz (build: ./installer/package-linux.sh)
+WARN  windows installer not present: unified-v0.1-windows-x86_64-setup.exe — not built here and NOT proven on real Windows; list it as unproven, do not claim it
+FAIL  no release artifacts at all in /tmp/lane12-dummy.LzvOCL/dist-empty
+FAIL  SHA256SUMS.txt missing in /tmp/lane12-dummy.LzvOCL/dist-empty (generate: release/make-checksums.sh /tmp/lane12-dummy.LzvOCL/dist-empty)
+----------------------------------------------------------------
+verify-release: RESULT FAIL (3 failure(s), 1 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist-empty
+[exit=1]
+TEST-PASS: verify fails on empty dist
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/nope
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/nope
+FAIL  artifact directory does not exist: /tmp/lane12-dummy.LzvOCL/nope
+verify-release: RESULT FAIL (1 failure(s), 0 warning(s))
+[exit=1]
+TEST-PASS: verify fails on nonexistent dist
+----------------------------------------------------------------
+$ /home/hatch/workspace/projects/unified-rust/release/verify-release.sh /tmp/lane12-dummy.LzvOCL/dist-linuxonly
+verify-release: version=v0.1 dist=/tmp/lane12-dummy.LzvOCL/dist-linuxonly
+PASS  primary artifact exists and is non-empty: unified-v0.1-linux-x86_64.tar.gz (324 bytes)
+WARN  windows installer not present: unified-v0.1-windows-x86_64-setup.exe — not built here and NOT proven on real Windows; list it as unproven, do not claim it
+PASS  two-number version v0.1 in name: unified-v0.1-linux-x86_64.tar.gz
+PASS  SHA256SUMS.txt verifies and covers exactly the artifacts present
+PASS  tarball readable: unified-v0.1-linux-x86_64.tar.gz (5 entries)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz entry types sane (files/directories only)
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz single top-level directory: unified-v0.1-linux-x86_64/
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/unified
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/install.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/uninstall.sh
+PASS  tarball unified-v0.1-linux-x86_64.tar.gz contains unified-v0.1-linux-x86_64/README-FA.md
+PASS  shipped binary non-empty: unified-v0.1-linux-x86_64/unified (36 bytes)
+PASS  no secret material found inside unified-v0.1-linux-x86_64.tar.gz
+----------------------------------------------------------------
+verify-release: RESULT PASS (0 failures, 1 warning(s)) for v0.1 in /tmp/lane12-dummy.LzvOCL/dist-linuxonly
+verify-release: warnings above must be resolved or honestly listed as unproven before publishing
+[exit=0]
+TEST-PASS: linux-only dist passes with windows WARN (unproven, not silent)
+================================================================
+SUMMARY: 18 passed, 0 failed (dummy root /tmp/lane12-dummy.LzvOCL)
+
+==================================================================
+PART 2 — real dist/ at run time (read-only checks only)
+dist/ was EMPTY when this lane ran (installer lane had not produced
+an artifact yet), so there was no real artifact to verify; the gate
+correctly FAILs instead of passing an empty release. Re-run after
+installer/package-linux.sh: release/make-checksums.sh && release/verify-release.sh
+==================================================================
+$ release/verify-release.sh   # default dist/, read-only
+verify-release: version=v0.1 dist=/home/hatch/workspace/projects/unified-rust/dist
+FAIL  primary artifact missing: /home/hatch/workspace/projects/unified-rust/dist/unified-v0.1-linux-x86_64.tar.gz (build: ./installer/package-linux.sh)
+WARN  windows installer not present: unified-v0.1-windows-x86_64-setup.exe — not built here and NOT proven on real Windows; list it as unproven, do not claim it
+FAIL  no release artifacts at all in /home/hatch/workspace/projects/unified-rust/dist
+FAIL  SHA256SUMS.txt missing in /home/hatch/workspace/projects/unified-rust/dist (generate: release/make-checksums.sh /home/hatch/workspace/projects/unified-rust/dist)
+----------------------------------------------------------------
+verify-release: RESULT FAIL (3 failure(s), 1 warning(s)) for v0.1 in /home/hatch/workspace/projects/unified-rust/dist
+[exit=1]
+
+$ release/make-checksums.sh --check   # default dist/, read-only
+make-checksums: FAIL no release artifacts found in /home/hatch/workspace/projects/unified-rust/dist
+  expected e.g. unified-v0.1-linux-x86_64.tar.gz
+  (build it first: ./installer/package-linux.sh)
+[exit=1]

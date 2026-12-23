@@ -436,10 +436,10 @@ mod tests {
     const SAMPLE: &str = r#"{
         "model": "base", "language": "fa", "language_probability": 0.99,
         "segments": [
-            {"start": 0.0, "end": 2.4, "text": "سلام دنیا",
-             "words": [{"start": 0.0, "end": 0.8, "word": "سلام"},
-                       {"start": 0.8, "end": 2.4, "word": "دنیا"}]},
-            {"start": 3.0, "end": 5.0, "text": "این یک تست است", "words": []}
+            {"start": 0.0, "end": 2.4, "text": "\u0633\u0644\u0627\u0645 \u062f\u0646\u06cc\u0627",
+             "words": [{"start": 0.0, "end": 0.8, "word": "\u0633\u0644\u0627\u0645"},
+                       {"start": 0.8, "end": 2.4, "word": "\u062f\u0646\u06cc\u0627"}]},
+            {"start": 3.0, "end": 5.0, "text": "\u0627\u06cc\u0646 \u06cc\u06a9 \u062a\u0633\u062a \u0627\u0633\u062a", "words": []}
         ]
     }"#;
 
@@ -451,9 +451,9 @@ mod tests {
         assert_eq!(t.segments[0].timing, TimingKind::Rough);
         assert_eq!(t.segments[0].start_ms, 0);
         assert_eq!(t.segments[0].end_ms, 2400);
-        assert_eq!(t.segments[0].text, "سلام دنیا");
+        assert_eq!(t.segments[0].text, "\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}");
         assert_eq!(t.segments[0].words.len(), 2);
-        assert_eq!(t.segments[0].words[0].word, "سلام");
+        assert_eq!(t.segments[0].words[0].word, "\u{633}\u{644}\u{627}\u{645}");
         assert_eq!(t.segments[1].timing, TimingKind::Rough);
     }
 
@@ -461,8 +461,8 @@ mod tests {
     fn srt_output_matches_expected() {
         let t = parse_transcript(SAMPLE).unwrap();
         let srt = srt_from_transcript(&t);
-        assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:02,400\nسلام دنیا\n\n"));
-        assert!(srt.contains("2\n00:00:03,000 --> 00:00:05,000\nاین یک تست است\n"));
+        assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:02,400\n\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}\n\n"));
+        assert!(srt.contains("2\n00:00:03,000 --> 00:00:05,000\n\u{627}\u{6cc}\u{646} \u{6cc}\u{6a9} \u{62a}\u{633}\u{62a} \u{627}\u{633}\u{62a}\n"));
     }
 
     #[test]

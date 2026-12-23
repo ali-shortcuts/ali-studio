@@ -3,7 +3,7 @@
 //! Bar / line / pie / counter charts rendered natively in
 //! Rust from caller CSV or JSON data — no browser, no chart
 //! library. Persian labels are shaped with the bundled
-//! Vazirmatn; Persian digits are optional. Animation is an
+//! Liberation Sans; fa/ps labels are shaped and need a caller fa/ps font for glyphs; Persian digits are optional. Animation is an
 //! eased reveal (bars grow, line draws, pie sweeps, counter
 //! counts) with a hold at the end. Output MP4 (opaque) or
 //! transparent MOV (qtrle argb / ProRes 4444; alpha is
@@ -68,7 +68,7 @@ pub struct DatavizRequest {
     /// transparent codec: qtrle | prores (default qtrle).
     #[serde(default)]
     pub alpha_codec: String,
-    /// Render Persian digits ۰۱۲۳… in labels/values.
+    /// Render Eastern Arabic digits (U+06F0..) in labels/values.
     #[serde(default)]
     pub fa_digits: bool,
     /// Counter: prefix/suffix/decimals.
@@ -141,8 +141,8 @@ pub fn fa_digits(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '0'..='9' => char::from_u32(0x06F0 + (c as u32 - '0' as u32)).unwrap_or(c),
-            '.' => '٫',
-            ',' => '٬',
+            '.' => '\u{66b}',
+            ',' => '\u{66c}',
             _ => c,
         })
         .collect()
@@ -207,7 +207,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<DataPoint>> {
                     && lineno == 0
                     && matches!(
                         head.as_str(),
-                        "value" | "amount" | "count" | "total" | "مقدار" | "تعداد" | "عدد"
+                        "value" | "amount" | "count" | "total"
                     )
                 {
                     continue;
@@ -792,9 +792,9 @@ mod tests {
 
     #[test]
     fn csv_header_quotes_and_refusal() {
-        let pts = parse_csv("label,value,color\n\"الف, ب\",12,FF0000\nB,3.5,\n").unwrap();
+        let pts = parse_csv("label,value,color\n\"\u{627}\u{644}\u{641}, \u{628}\",12,FF0000\nB,3.5,\n").unwrap();
         assert_eq!(pts.len(), 2);
-        assert_eq!(pts[0].label, "الف, ب");
+        assert_eq!(pts[0].label, "\u{627}\u{644}\u{641}, \u{628}");
         assert_eq!(pts[1].value, 3.5);
         assert!(parse_csv("A,xyz\nB,2\n").is_err());
     }
@@ -813,7 +813,7 @@ mod tests {
     fn value_formatting_fa() {
         assert_eq!(fmt_value(1234567.0, 0, false), "1,234,567");
         assert_eq!(fmt_value(1234.5, 1, false), "1,234.5");
-        assert_eq!(fmt_value(1234.0, 0, true), "۱٬۲۳۴");
+        assert_eq!(fmt_value(1234.0, 0, true), "\u{6f1}\u{66c}\u{6f2}\u{6f3}\u{6f4}");
         assert_eq!(fmt_value(-42.0, 0, false), "-42");
     }
 }

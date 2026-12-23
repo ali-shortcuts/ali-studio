@@ -1,0 +1,402 @@
+[
+ {
+  "id": "eval2-video-1",
+  "request": "Film a one minute story that introduces the bakery to new customers",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval2-video-2",
+  "request": "Watch the finished export for frozen frames and clipped sound",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval2-video-5",
+  "request": "Not a caption only fix create the full pharmacy film with scenes",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval2-video-6",
+  "request": "The tailor shop recording needs tighter cuts and titles",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval2-code-1",
+  "request": "The bakery checkout fails when the basket has no items",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "test",
+   "implement",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval2-code-2",
+  "request": "Nightly bus route aggregation must finish in half the time",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "test",
+   "implement",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval2-code-5",
+  "request": "Not a website question repair the pharmacy application code",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "test",
+   "implement",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval2-code-6",
+  "request": "Add tested code that imports tailor shop records safely",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "test",
+   "implement",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval2-news-1",
+  "request": "What are reliable papers reporting about bus routes this morning",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "fetch",
+   "source",
+   "date"
+  ]
+ },
+ {
+  "id": "eval2-news-2",
+  "request": "Has any pharmacy outlet published since yesterday",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "fetch",
+   "source",
+   "date"
+  ]
+ },
+ {
+  "id": "eval2-news-5",
+  "request": "Not a telegram announcement summarise published bakery reporting with sources",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "fetch",
+   "source",
+   "date"
+  ]
+ },
+ {
+  "id": "eval2-news-6",
+  "request": "Feed timestamps tell us whether tailor shop news sources are current",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "fetch",
+   "source",
+   "date"
+  ]
+ },
+ {
+  "id": "eval2-scanner-1",
+  "request": "Search repository history for private keys related to the bakery",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "evidence",
+   "severity"
+  ]
+ },
+ {
+  "id": "eval2-scanner-2",
+  "request": "Order these audit warnings with dangerous ones first",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "evidence",
+   "severity"
+  ]
+ },
+ {
+  "id": "eval2-scanner-5",
+  "request": "Not a film review scan the pharmacy files for exposed credentials",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "evidence",
+   "severity"
+  ]
+ },
+ {
+  "id": "eval2-scanner-6",
+  "request": "Scanner findings need severity ranking and false positive review",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "evidence",
+   "severity"
+  ]
+ },
+ {
+  "id": "eval2-telegram-1",
+  "request": "Show member growth trend for the bakery community channel",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "chat",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval2-telegram-2",
+  "request": "Compile proof against an impostor collecting money for the pharmacy",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "chat",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval2-telegram-5",
+  "request": "Not published news report the bakery telegram fraud account with evidence",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "chat",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval2-telegram-6",
+  "request": "Bot permissions in telegram groups need a human reviewed list",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "chat",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval2-gateway-1",
+  "request": "Find the most economical model that still handles translation well",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval2-gateway-2",
+  "request": "Hard ceiling on token spend applies to this job",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval2-gateway-5",
+  "request": "Not the open browser tab route this through a provider model",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval2-gateway-6",
+  "request": "Reachable provider endpoints are required before dispatching",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval2-media-1",
+  "request": "These captions flash past unreadably slow them down",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "audio"
+  ]
+ },
+ {
+  "id": "eval2-media-2",
+  "request": "Extract a timed transcript from the seminar audio",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "audio"
+  ]
+ },
+ {
+  "id": "eval2-media-5",
+  "request": "Not a new movie adjust only the caption timing",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "audio"
+  ]
+ },
+ {
+  "id": "eval2-media-6",
+  "request": "Loudness and dialogue clarity define the audio mix",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "audio"
+  ]
+ },
+ {
+  "id": "eval2-website-1",
+  "request": "Ask in the open chat tab about pharmacy opening hours",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "site",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval2-website-2",
+  "request": "Relay exactly what the page said when it refused",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "site",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval2-website-5",
+  "request": "Not a gateway call ask the chat site in its tab",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "site",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval2-website-6",
+  "request": "Exact returned text from the website session is the evidence",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "site",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval2-orchestration-1",
+  "request": "Arrange dependent rollout phases so each waits its turn",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "budget"
+  ]
+ },
+ {
+  "id": "eval2-orchestration-2",
+  "request": "Nothing is removed until I approve the step",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "budget"
+  ]
+ },
+ {
+  "id": "eval2-orchestration-5",
+  "request": "Not a status report checkpoint the dependent stages",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "budget"
+  ]
+ },
+ {
+  "id": "eval2-orchestration-6",
+  "request": "Dependent stages and checkpoints structure the large workflow",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "budget"
+  ]
+ },
+ {
+  "id": "eval2-core-1",
+  "request": "Anything broken in the whole system right now",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval2-core-2",
+  "request": "Is there an existing capability for image resize in the registry",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval2-core-5",
+  "request": "Not one tool only show overall system health",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval2-core-6",
+  "request": "Monitor error records explain recurring section faults",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ }
+]

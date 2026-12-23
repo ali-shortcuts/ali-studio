@@ -1,0 +1,944 @@
+[
+ {
+  "id": "w12-video-paraphrase_fa-1",
+  "section": "video",
+  "request": "درباره چاه‌های آب یک ویدیوی کوتاه و روشن بساز",
+  "plan": [
+   "Inspect source media and probe duration, streams and loudness",
+   "Build a scene plan with hook, beats and captions",
+   "Compose the edit spec (trim, overlay, transitions, audio ducking)",
+   "Render a draft and sample frames for review",
+   "Run QC: black/freeze/silence/loudness and caption timing"
+  ],
+  "skills": [
+   "video.director",
+   "video.edit-spec",
+   "video.qc-reviewer"
+  ],
+  "tools": [
+   "unified_tool_search",
+   "unified_tool_describe",
+   "media_tools",
+   "media_doctor"
+  ],
+  "verification": "Probe the rendered file, sample frames, check loudness and caption sync; report proven vs unproven.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-video-paraphrase_fa-2",
+  "section": "video",
+  "request": "ویدیوی مصاحبه را کوتاه کن و عنوان و زیرنویس اضافه کن",
+  "plan": [
+   "Inspect source media and probe duration, streams and loudness",
+   "Build a scene plan with hook, beats and captions",
+   "Compose the edit spec (trim, overlay, transitions, audio ducking)",
+   "Render a draft and sample frames for review",
+   "Run QC: black/freeze/silence/loudness and caption timing"
+  ],
+  "skills": [
+   "video.director",
+   "video.edit-spec",
+   "video.qc-reviewer"
+  ],
+  "tools": [
+   "unified_tool_search",
+   "unified_tool_describe",
+   "media_tools",
+   "media_doctor"
+  ],
+  "verification": "Probe the rendered file, sample frames, check loudness and caption sync; report proven vs unproven.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-video-paraphrase_fa-3",
+  "section": "video",
+  "request": "پیش از نشر فیلم را از نظر تصویر و صدا بررسی کن",
+  "plan": [
+   "Inspect source media and probe duration, streams and loudness",
+   "Build a scene plan with hook, beats and captions",
+   "Compose the edit spec (trim, overlay, transitions, audio ducking)",
+   "Render a draft and sample frames for review",
+   "Run QC: black/freeze/silence/loudness and caption timing"
+  ],
+  "skills": [
+   "video.director",
+   "video.edit-spec",
+   "video.qc-reviewer"
+  ],
+  "tools": [
+   "unified_tool_search",
+   "unified_tool_describe",
+   "media_tools",
+   "media_doctor"
+  ],
+  "verification": "Probe the rendered file, sample frames, check loudness and caption sync; report proven vs unproven.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-code-paraphrase_fa-1",
+  "section": "code",
+  "request": "خطای بخش فروش را پیدا و اصلاح کن",
+  "plan": [
+   "Read the existing code and reproduce the problem first",
+   "Write a bounded plan naming files and risks",
+   "Implement the smallest root-cause change",
+   "Run unit tests and the relevant integration checks",
+   "Review the diff for regressions and scope creep"
+  ],
+  "skills": [
+   "code.plan",
+   "code.implement",
+   "code.verify"
+  ],
+  "tools": [
+   "unified_tool_search",
+   "unified_tool_describe",
+   "orchestration_verify",
+   "unified_status"
+  ],
+  "verification": "Tests pass on the exact change, diff reviewed, no unrelated files touched.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-code-paraphrase_fa-2",
+  "section": "code",
+  "request": "برای حاضری مکتب یک قابلیت تازه با آزمایش اضافه کن",
+  "plan": [
+   "Read the existing code and reproduce the problem first",
+   "Write a bounded plan naming files and risks",
+   "Implement the smallest root-cause change",
+   "Run unit tests and the relevant integration checks",
+   "Review the diff for regressions and scope creep"
+  ],
+  "skills": [
+   "code.plan",
+   "code.implement",
+   "code.verify"
+  ],
+  "tools": [
+   "unified_tool_search",
+   "unified_tool_describe",
+   "orchestration_verify",
+   "unified_status"
+  ],
+  "verification": "Tests pass on the exact change, diff reviewed, no unrelated files touched.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-code-paraphrase_fa-3",
+  "section": "code",
+  "request": "برنامه گزارش‌گیری کند است آن را سریع‌تر کن و اندازه بگیر",
+  "plan": [
+   "Read the existing code and reproduce the problem first",
+   "Write a bounded plan naming files and risks",
+   "Implement the smallest root-cause change",
+   "Run unit tests and the relevant integration checks",
+   "Review the diff for regressions and scope creep"
+  ],
+  "skills": [
+   "code.plan",
+   "code.implement",
+   "code.verify"
+  ],
+  "tools": [
+   "unified_tool_search",
+   "unified_tool_describe",
+   "orchestration_verify",
+   "unified_status"
+  ],
+  "verification": "Tests pass on the exact change, diff reviewed, no unrelated files touched.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-news-paraphrase_fa-1",
+  "section": "news",
+  "request": "خبرهای تازه قیمت تیل را با منبع و تاریخ خلاصه کن",
+  "plan": [
+   "Check configured feeds and their freshness",
+   "Fetch headlines for the requested topic and window",
+   "Classify and de-duplicate stories, keep source links",
+   "Summarise with dates and attribution, flag single-source items"
+  ],
+  "skills": [
+   "news.fetch",
+   "news.classify",
+   "news.brief"
+  ],
+  "tools": [
+   "news_feeds",
+   "news_fetch",
+   "news_classify"
+  ],
+  "verification": "Every claim traces to a fetched item with source and date; stale feeds flagged.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-news-paraphrase_fa-2",
+  "section": "news",
+  "request": "بررسی کن که منبع‌های خبر تازه هستند یا کهنه",
+  "plan": [
+   "Check configured feeds and their freshness",
+   "Fetch headlines for the requested topic and window",
+   "Classify and de-duplicate stories, keep source links",
+   "Summarise with dates and attribution, flag single-source items"
+  ],
+  "skills": [
+   "news.fetch",
+   "news.classify",
+   "news.brief"
+  ],
+  "tools": [
+   "news_feeds",
+   "news_fetch",
+   "news_classify"
+  ],
+  "verification": "Every claim traces to a fetched item with source and date; stale feeds flagged.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-news-paraphrase_fa-3",
+  "section": "news",
+  "request": "خبرها را دسته‌بندی کن و خبرهای تکراری را یکجا کن",
+  "plan": [
+   "Check configured feeds and their freshness",
+   "Fetch headlines for the requested topic and window",
+   "Classify and de-duplicate stories, keep source links",
+   "Summarise with dates and attribution, flag single-source items"
+  ],
+  "skills": [
+   "news.fetch",
+   "news.classify",
+   "news.brief"
+  ],
+  "tools": [
+   "news_feeds",
+   "news_fetch",
+   "news_classify"
+  ],
+  "verification": "Every claim traces to a fetched item with source and date; stale feeds flagged.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-scanner-paraphrase_fa-1",
+  "section": "scanner",
+  "request": "در فایل‌ها دنبال کلید و رمز افشاشده بگرد",
+  "plan": [
+   "List available checks in the scanner catalog",
+   "Run the scan on the requested target only",
+   "Triage findings by severity and false-positive risk",
+   "Report evidence per finding, never auto-fix silently"
+  ],
+  "skills": [
+   "scanner.audit",
+   "scanner.triage"
+  ],
+  "tools": [
+   "scanner_catalog",
+   "scanner_scan",
+   "unified_monitor_issues"
+  ],
+  "verification": "Findings reproduced from scan output; severity and evidence attached.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-scanner-paraphrase_fa-2",
+  "section": "scanner",
+  "request": "یافته‌های بررسی امنیتی را بر اساس خطر مرتب کن",
+  "plan": [
+   "List available checks in the scanner catalog",
+   "Run the scan on the requested target only",
+   "Triage findings by severity and false-positive risk",
+   "Report evidence per finding, never auto-fix silently"
+  ],
+  "skills": [
+   "scanner.audit",
+   "scanner.triage"
+  ],
+  "tools": [
+   "scanner_catalog",
+   "scanner_scan",
+   "unified_monitor_issues"
+  ],
+  "verification": "Findings reproduced from scan output; severity and evidence attached.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-scanner-paraphrase_fa-3",
+  "section": "scanner",
+  "request": "پس از اصلاح دوباره بررسی کن تا مطمئن شویم مشکل رفع شده",
+  "plan": [
+   "List available checks in the scanner catalog",
+   "Run the scan on the requested target only",
+   "Triage findings by severity and false-positive risk",
+   "Report evidence per finding, never auto-fix silently"
+  ],
+  "skills": [
+   "scanner.audit",
+   "scanner.triage"
+  ],
+  "tools": [
+   "scanner_catalog",
+   "scanner_scan",
+   "unified_monitor_issues"
+  ],
+  "verification": "Findings reproduced from scan output; severity and evidence attached.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-telegram-paraphrase_fa-1",
+  "section": "telegram",
+  "request": "آمار رشد کانال تلگرام را نشان بده",
+  "plan": [
+   "Confirm bot status and which chats are registered",
+   "Use Bot API data only for chats the bot legitimately serves",
+   "Analyse or prepare the requested action with human review",
+   "For abuse reports, build an evidence bundle for official submission"
+  ],
+  "skills": [
+   "telegram.manage",
+   "telegram.analytics",
+   "telegram.reporting"
+  ],
+  "tools": [
+   "telegram_status",
+   "telegram_chats",
+   "telegram_analytics",
+   "telegram_reporting_create",
+   "telegram_reporting_list"
+  ],
+  "verification": "Bot-API-only, human-reviewed, no spam/forced adds/fake reports; ban decision stays Telegram's.",
+  "ask_first": true,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-telegram-paraphrase_fa-2",
+  "section": "telegram",
+  "request": "برای حساب جعلی سند جمع کن تا رسماً گزارش شود",
+  "plan": [
+   "Confirm bot status and which chats are registered",
+   "Use Bot API data only for chats the bot legitimately serves",
+   "Analyse or prepare the requested action with human review",
+   "For abuse reports, build an evidence bundle for official submission"
+  ],
+  "skills": [
+   "telegram.manage",
+   "telegram.analytics",
+   "telegram.reporting"
+  ],
+  "tools": [
+   "telegram_status",
+   "telegram_chats",
+   "telegram_analytics",
+   "telegram_reporting_create",
+   "telegram_reporting_list"
+  ],
+  "verification": "Bot-API-only, human-reviewed, no spam/forced adds/fake reports; ban decision stays Telegram's.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-telegram-paraphrase_fa-3",
+  "section": "telegram",
+  "request": "گروه‌های تلگرام و دسترسی ربات را فهرست کن",
+  "plan": [
+   "Confirm bot status and which chats are registered",
+   "Use Bot API data only for chats the bot legitimately serves",
+   "Analyse or prepare the requested action with human review",
+   "For abuse reports, build an evidence bundle for official submission"
+  ],
+  "skills": [
+   "telegram.manage",
+   "telegram.analytics",
+   "telegram.reporting"
+  ],
+  "tools": [
+   "telegram_status",
+   "telegram_chats",
+   "telegram_analytics",
+   "telegram_reporting_create",
+   "telegram_reporting_list"
+  ],
+  "verification": "Bot-API-only, human-reviewed, no spam/forced adds/fake reports; ban decision stays Telegram's.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-gateway-paraphrase_fa-1",
+  "section": "gateway",
+  "request": "برای این کار ارزان‌ترین مدل توانمند را انتخاب کن",
+  "plan": [
+   "List configured gateway models and health",
+   "Pick the model by capability, cost and locality, log the choice",
+   "Send the request once with a bounded budget",
+   "Verify the reply shape and record usage"
+  ],
+  "skills": [
+   "gateway.route",
+   "gateway.budget"
+  ],
+  "tools": [
+   "gateway_models",
+   "gateway_chat",
+   "unified_models"
+  ],
+  "verification": "Model choice logged with reasons; usage recorded; no silent provider switch.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-gateway-paraphrase_fa-2",
+  "section": "gateway",
+  "request": "هزینه توکن کار را محدود کن و مصرف را گزارش بده",
+  "plan": [
+   "List configured gateway models and health",
+   "Pick the model by capability, cost and locality, log the choice",
+   "Send the request once with a bounded budget",
+   "Verify the reply shape and record usage"
+  ],
+  "skills": [
+   "gateway.route",
+   "gateway.budget"
+  ],
+  "tools": [
+   "gateway_models",
+   "gateway_chat",
+   "unified_models"
+  ],
+  "verification": "Model choice logged with reasons; usage recorded; no silent provider switch.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-gateway-paraphrase_fa-3",
+  "section": "gateway",
+  "request": "پیش از فرستادن سلامت مدل‌ها را بررسی کن",
+  "plan": [
+   "List configured gateway models and health",
+   "Pick the model by capability, cost and locality, log the choice",
+   "Send the request once with a bounded budget",
+   "Verify the reply shape and record usage"
+  ],
+  "skills": [
+   "gateway.route",
+   "gateway.budget"
+  ],
+  "tools": [
+   "gateway_models",
+   "gateway_chat",
+   "unified_models"
+  ],
+  "verification": "Model choice logged with reasons; usage recorded; no silent provider switch.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-media-paraphrase_fa-1",
+  "section": "media",
+  "request": "زیرنویس را خوانا کن و زمان‌بندی آن را اصلاح کن",
+  "plan": [
+   "Check media tools and doctor status for required engines",
+   "Probe the input file before transforming it",
+   "Apply the caption/audio/ingest step with explicit settings",
+   "Verify output duration, streams and levels"
+  ],
+  "skills": [
+   "media.caption",
+   "media.audio",
+   "media.ingest"
+  ],
+  "tools": [
+   "media_tools",
+   "media_doctor",
+   "unified_tool_search"
+  ],
+  "verification": "Output probed; missing engines refused clearly, never faked.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-media-paraphrase_fa-2",
+  "section": "media",
+  "request": "صدای گفتار را با موسیقی پس‌زمینه متوازن کن",
+  "plan": [
+   "Check media tools and doctor status for required engines",
+   "Probe the input file before transforming it",
+   "Apply the caption/audio/ingest step with explicit settings",
+   "Verify output duration, streams and levels"
+  ],
+  "skills": [
+   "media.caption",
+   "media.audio",
+   "media.ingest"
+  ],
+  "tools": [
+   "media_tools",
+   "media_doctor",
+   "unified_tool_search"
+  ],
+  "verification": "Output probed; missing engines refused clearly, never faked.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-media-paraphrase_fa-3",
+  "section": "media",
+  "request": "فایل صوتی را به متن زمان‌دار تبدیل کن",
+  "plan": [
+   "Check media tools and doctor status for required engines",
+   "Probe the input file before transforming it",
+   "Apply the caption/audio/ingest step with explicit settings",
+   "Verify output duration, streams and levels"
+  ],
+  "skills": [
+   "media.caption",
+   "media.audio",
+   "media.ingest"
+  ],
+  "tools": [
+   "media_tools",
+   "media_doctor",
+   "unified_tool_search"
+  ],
+  "verification": "Output probed; missing engines refused clearly, never faked.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-website-paraphrase_fa-1",
+  "section": "website",
+  "request": "در برگه باز مرورگر از سایت گفتگو بپرس",
+  "plan": [
+   "List website models and their sign-in state",
+   "Use the one already-open browser, one tab per site",
+   "Send the prompt once; fail fast on site refusal (e.g. HTTP 418)",
+   "Snapshot the result and record exactly what the site returned"
+  ],
+  "skills": [
+   "website.chat",
+   "website.snapshot"
+  ],
+  "tools": [
+   "website_sites",
+   "website_chat",
+   "website_snapshot"
+  ],
+  "verification": "One-browser rule kept; refusals reported, never bypassed or resent.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-website-paraphrase_fa-2",
+  "section": "website",
+  "request": "اگر سایت درخواست را رد کرد دقیقاً همان را گزارش بده",
+  "plan": [
+   "List website models and their sign-in state",
+   "Use the one already-open browser, one tab per site",
+   "Send the prompt once; fail fast on site refusal (e.g. HTTP 418)",
+   "Snapshot the result and record exactly what the site returned"
+  ],
+  "skills": [
+   "website.chat",
+   "website.snapshot"
+  ],
+  "tools": [
+   "website_sites",
+   "website_chat",
+   "website_snapshot"
+  ],
+  "verification": "One-browser rule kept; refusals reported, never bypassed or resent.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-website-paraphrase_fa-3",
+  "section": "website",
+  "request": "پاسخ سایت را به‌عنوان سند نگه دار",
+  "plan": [
+   "List website models and their sign-in state",
+   "Use the one already-open browser, one tab per site",
+   "Send the prompt once; fail fast on site refusal (e.g. HTTP 418)",
+   "Snapshot the result and record exactly what the site returned"
+  ],
+  "skills": [
+   "website.chat",
+   "website.snapshot"
+  ],
+  "tools": [
+   "website_sites",
+   "website_chat",
+   "website_snapshot"
+  ],
+  "verification": "One-browser rule kept; refusals reported, never bypassed or resent.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-orchestration-paraphrase_fa-1",
+  "section": "orchestration",
+  "request": "کار بزرگ را به مرحله‌های وابسته تقسیم و برنامه‌ریزی کن",
+  "plan": [
+   "Decompose the goal into a task DAG with dependencies",
+   "Bound budget, retries and tool rounds before starting",
+   "Execute ready steps with exactly-once dispatch per call id",
+   "Verify each step against its criteria; repair within bounds",
+   "Checkpoint so the run can resume after interruption"
+  ],
+  "skills": [
+   "orchestration.plan",
+   "orchestration.verify",
+   "orchestration.checkpoint"
+  ],
+  "tools": [
+   "orchestration_verify",
+   "unified_status",
+   "ask_human"
+  ],
+  "verification": "Verifier verdict per step, evidence trail kept, budget respected.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-orchestration-paraphrase_fa-2",
+  "section": "orchestration",
+  "request": "پیش از حذف یا نشر از من تأیید بگیر",
+  "plan": [
+   "Decompose the goal into a task DAG with dependencies",
+   "Bound budget, retries and tool rounds before starting",
+   "Execute ready steps with exactly-once dispatch per call id",
+   "Verify each step against its criteria; repair within bounds",
+   "Checkpoint so the run can resume after interruption"
+  ],
+  "skills": [
+   "orchestration.plan",
+   "orchestration.verify",
+   "orchestration.checkpoint"
+  ],
+  "tools": [
+   "orchestration_verify",
+   "unified_status",
+   "ask_human"
+  ],
+  "verification": "Verifier verdict per step, evidence trail kept, budget respected.",
+  "ask_first": true,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-orchestration-paraphrase_fa-3",
+  "section": "orchestration",
+  "request": "کار نیمه‌تمام را از آخرین نقطه ذخیره ادامه بده",
+  "plan": [
+   "Decompose the goal into a task DAG with dependencies",
+   "Bound budget, retries and tool rounds before starting",
+   "Execute ready steps with exactly-once dispatch per call id",
+   "Verify each step against its criteria; repair within bounds",
+   "Checkpoint so the run can resume after interruption"
+  ],
+  "skills": [
+   "orchestration.plan",
+   "orchestration.verify",
+   "orchestration.checkpoint"
+  ],
+  "tools": [
+   "orchestration_verify",
+   "unified_status",
+   "ask_human"
+  ],
+  "verification": "Verifier verdict per step, evidence trail kept, budget respected.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-core-paraphrase_fa-1",
+  "section": "core",
+  "request": "وضعیت کلی سیستم را پیش از شروع نشان بده",
+  "plan": [
+   "Read overall status before changing anything",
+   "Check monitor issues for the affected section",
+   "Diagnose from evidence, not guesses",
+   "Apply the smallest fix and re-check status"
+  ],
+  "skills": [
+   "core.status",
+   "core.monitor",
+   "core.doctor"
+  ],
+  "tools": [
+   "unified_status",
+   "unified_monitor_issues",
+   "unified_tool_search"
+  ],
+  "verification": "Status before/after compared; monitor shows no new issue.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-core-paraphrase_fa-2",
+  "section": "core",
+  "request": "در فهرست ابزارها ابزار موجود را پیدا کن",
+  "plan": [
+   "Read overall status before changing anything",
+   "Check monitor issues for the affected section",
+   "Diagnose from evidence, not guesses",
+   "Apply the smallest fix and re-check status"
+  ],
+  "skills": [
+   "core.status",
+   "core.monitor",
+   "core.doctor"
+  ],
+  "tools": [
+   "unified_status",
+   "unified_monitor_issues",
+   "unified_tool_search"
+  ],
+  "verification": "Status before/after compared; monitor shows no new issue.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ },
+ {
+  "id": "w12-core-paraphrase_fa-3",
+  "section": "core",
+  "request": "خطاهای تکراری ثبت‌شده را بررسی کن",
+  "plan": [
+   "Read overall status before changing anything",
+   "Check monitor issues for the affected section",
+   "Diagnose from evidence, not guesses",
+   "Apply the smallest fix and re-check status"
+  ],
+  "skills": [
+   "core.status",
+   "core.monitor",
+   "core.doctor"
+  ],
+  "tools": [
+   "unified_status",
+   "unified_monitor_issues",
+   "unified_tool_search"
+  ],
+  "verification": "Status before/after compared; monitor shows no new issue.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "paraphrase_fa",
+  "difficulty": 2,
+  "weight": 1.0,
+  "lang": "fa"
+ }
+]

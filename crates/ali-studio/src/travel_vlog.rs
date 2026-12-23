@@ -530,7 +530,7 @@ pub fn run_travel_vlog(req: &TravelVlogRequest) -> Result<TravelVlogResult> {
         cv.rect(0.0, 0.0, w as f32, h as f32, pal.bg, 1.0);
         cv.rounded_rect(w as f32 * 0.12, h as f32 * 0.10,
             w as f32 * 0.88, h as f32 * 0.90, 22.0, pal.panel, 0.98);
-        cv.text(if fa { "هزینه‌ها" } else { "Budget" }, w as f32 / 2.0, h as f32 * 0.18,
+        cv.text("Budget", w as f32 / 2.0, h as f32 * 0.18,
             (h as f32 * 0.07).clamp(28.0, 76.0), pal.ink);
         let shown = ((budget.len() as f64) * ease_out(prog)).ceil() as usize;
         let rows = budget.len().min(9);
@@ -558,7 +558,7 @@ pub fn run_travel_vlog(req: &TravelVlogRequest) -> Result<TravelVlogResult> {
         }).collect::<Vec<_>>().join("  ·  ");
         cv.line(w as f32 * 0.20, h as f32 * 0.82, w as f32 * 0.80, h as f32 * 0.82,
             3.0, pal.a, 0.9);
-        cv.text(&format!("{} {total_text}", if fa { "جمع" } else { "Total" }),
+        cv.text(&format!("{} {total_text}", "Total"),
             w as f32 / 2.0, h as f32 * 0.875,
             (h as f32 * 0.052).clamp(24.0, 60.0), pal.b);
     };
@@ -672,7 +672,7 @@ pub fn run_travel_vlog(req: &TravelVlogRequest) -> Result<TravelVlogResult> {
                     cv.rect(0.0, 0.0, w as f32, h as f32, pal.bg, 0.45 * alpha);
                     cv.rounded_rect(w as f32 * 0.20, h as f32 * 0.34,
                         w as f32 * 0.80, h as f32 * 0.66, 22.0, pal.panel, 0.96 * alpha);
-                    let day_label = format!("{} {}", if fa { "روز" } else { "Day" }, day.day);
+                    let day_label = format!("{} {}", "Day", day.day);
                     let day_label = if fa { fa_digits(&day_label) } else { day_label };
                     cv.text(&day_label, w as f32 / 2.0, h as f32 * 0.43,
                         (h as f32 * 0.075).clamp(30.0, 88.0), pal.a);
@@ -687,7 +687,7 @@ pub fn run_travel_vlog(req: &TravelVlogRequest) -> Result<TravelVlogResult> {
                 }
                 // Persistent day chip.
                 if let Some(day) = days.iter().find(|d| at_ms >= d.start_ms && at_ms < d.end_ms) {
-                    let label = format!("{} {}", if fa { "روز" } else { "Day" }, day.day);
+                    let label = format!("{} {}", "Day", day.day);
                     let label = if fa { fa_digits(&label) } else { label };
                     cv.rounded_rect(w as f32 * 0.045, h as f32 * 0.05,
                         w as f32 * 0.20, h as f32 * 0.13, 12.0, pal.panel, 0.90);

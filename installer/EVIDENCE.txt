@@ -1,0 +1,138 @@
+unified v0.1 installer live test
+date: 2026-12-21 17:24 UTC
+note: packaged binary is a release build; in this small-memory
+      environment the ali-studio media crate was built unoptimized
+      (optimized builds of it were OOM-killed), everything else
+      optimized. Packaged copy is stripped.
+tarball: dist/unified-v0.1-linux-x86_64.tar.gz (14061164 bytes)
+tarball sha256: b0ebba46c1a0187663bd0f83b02d4444c7ecbe9ecbc27f1f731043b66116731c
+tarball contents:
+  unified-v0.1-linux-x86_64/
+  unified-v0.1-linux-x86_64/README-FA.md
+  unified-v0.1-linux-x86_64/install.sh
+  unified-v0.1-linux-x86_64/unified
+  unified-v0.1-linux-x86_64/uninstall.sh
+
+=== Scenario A: fresh prefix, complete uninstall leaves nothing ===
+$ ./install.sh --prefix=<temp-prefix>
+Installing unified v0.1 into /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix ...
+Installed unified v0.1:
+  binary:    /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/bin/unified
+  config:    /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/config/unified.json
+  data/logs: /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/data
+  manifest:  /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/manifest.txt
+
+Run it:
+  export UNIFIED_HOME="/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/data"
+  export PATH="/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/bin:$PATH"
+  unified doctor
+  unified serve --config="/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/config/unified.json"   # gateway on port 8787
+  unified mcp                                              # MCP server on stdio
+
+Remove everything it created (complete uninstall):
+  "/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/uninstall.sh" --yes
+
+installed tree:
+  .
+  ./bin
+  ./bin/unified
+  ./share
+  ./share/unified
+  ./share/unified/README-FA.md
+  ./share/unified/config
+  ./share/unified/config/unified.json
+  ./share/unified/data
+  ./share/unified/manifest.txt
+  ./share/unified/uninstall.sh
+installed binary size: 49491488 bytes
+manifest:
+  # unified v0.1 install manifest — every path this install created.
+  # D = directory created by install, F = file created by install.
+  D	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix
+  D	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/bin
+  F	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/bin/unified
+  D	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share
+  D	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified
+  F	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/README-FA.md
+  F	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/uninstall.sh
+  D	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/config
+  F	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/config/unified.json
+  D	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/data
+  F	/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified/manifest.txt
+
+$ <prefix>/bin/unified doctor --json --config=<installed config>
+  doctor checks: 24 total, pass=13, warn=11
+  doctor sections: config, gateway, media, news, orchestration, scanner, storage, website
+$ <prefix>/bin/unified status
+  tool=unified version=0.1 native=rust
+  sections: gateway, media, news, orchestration, scanner, website
+
+$ <prefix>/bin/unified serve --config=<installed config, port 18787>
+  unified gateway listening on http://127.0.0.1:18787
+  endpoints: GET /health  GET /v1/models  POST /v1/chat/completions  POST /v1/messages  GET /status
+  console:   http://127.0.0.1:18787/console  (fa/en; loopback only)
+  admin API: GET /admin  /admin/status  /admin/health  /admin/models  /admin/monitor  /admin/doctor  /admin/config  /admin/usage
+$ curl http://127.0.0.1:18787/health
+  {"ok":true,"tool":"unified","version":"0.1"}
+$ curl http://127.0.0.1:18787/v1/models
+  {"data":[{"id":"echo-1","object":"model","owned_by":"builtin-echo"}],"object":"list"}
+
+$ <prefix>/bin/unified mcp  (initialize, tools/list, memory_remember, unknown tool)
+  initialize: serverInfo name=unified version=0.1
+  tools/list: 192 tools (first: unified_status, last: ali-studio/export-otio)
+  memory_remember: {"stored":true}
+  unknown tool isError: True (unknown tool: no_such_tool)
+runtime data created inside the owned tree:
+  data/./bugs.jsonl
+  data/./memory.jsonl
+
+$ <prefix>/share/unified/uninstall.sh --yes   (prefix derived from script location)
+Removing unified v0.1 from /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix ...
+  removed file: /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/bin/unified
+  removed tree: /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share/unified (config, data/logs, manifest)
+  removed empty directory: /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/share
+  removed empty directory: /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix/bin
+  removed empty directory: /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix
+unified v0.1 completely removed from /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/prefix. Nothing of unified remains there.
+
+PASS A: prefix completely gone after uninstall — zero leftover files.
+
+=== Scenario B: shared prefix, foreign files preserved ===
+  Installing unified v0.1 into /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix ...
+  Installed unified v0.1:
+    binary:    /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix/bin/unified
+    config:    /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix/share/unified/config/unified.json
+    data/logs: /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix/share/unified/data
+    manifest:  /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix/share/unified/manifest.txt
+  
+  Run it:
+    export UNIFIED_HOME="/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix/share/unified/data"
+    export PATH="/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix/bin:$PATH"
+    unified doctor
+    unified serve --config="/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix/share/unified/config/unified.json"   # gateway on port 8787
+    unified mcp                                              # MCP server on stdio
+  
+  Remove everything it created (complete uninstall):
+    "/home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix/share/unified/uninstall.sh" --yes
+doctor from shared prefix: OK
+Removing unified v0.1 from /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix ...
+  removed file: /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix/bin/unified
+  removed tree: /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix/share/unified (config, data/logs, manifest)
+unified v0.1 completely removed from /home/hatch/workspace/projects/unified-rust/target/unified-live-test.usnTds/shared-prefix. Nothing of unified remains there.
+remaining tree:
+  .
+  ./bin
+  ./bin/other-tool
+  ./share
+  ./share/other
+  ./share/other/file.txt
+PASS B: unified fully removed, foreign files and pre-existing directories untouched.
+
+Windows status: NSIS script ready (installer/windows/unified.nsi),
+  NOT proven on real Windows. Cross-compile check in this
+  environment: Rust Windows target installed, then cargo check
+  failed because the mingw compiler (x86_64-w64-mingw32-gcc) is
+  not installed; NSIS (makensis) is also absent. No Windows
+  binary or setup file was produced here.
+
+ALL LIVE TESTS PASSED for unified v0.1 (Linux).

@@ -1,0 +1,12 @@
+[package]
+name = "wave10-mock-provider"
+version = "0.1.0"
+edition = "2021"
+
+# Detached from the root workspace: this is a live-test harness
+# binary, not a shipped crate.
+[workspace]
+
+[dependencies]
+unified-gateway = { path = "../../../crates/gateway" }
+serde_json = "1"

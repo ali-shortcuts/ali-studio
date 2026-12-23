@@ -1,0 +1,32 @@
+[package]
+name = "wave11-agent-video"
+version = "0.1.0"
+edition = "2021"
+description = "Wave-11 'go make a video' agent end-to-end proof harness (fixture model, real gateway + orchestration + studio render)"
+
+# Standalone crate inside tests-live/: deliberately detached from the
+# unified workspace so this lane edits no workspace manifest. It depends
+# on the real section crates by path. The studio modules
+# (crates/media/src/studio_*.rs) are included by #[path] exactly as the
+# wave-10 studio proof does, so the proof compiles the shipped renderer
+# without pulling the whole ali-studio crate into this lane's build.
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Same finding as wave-10 lane 2: unified-gateway uses tokio::select!
+# in tls.rs but does not declare tokio's "macros" feature; inside the
+# workspace feature unification masks it. The harness enables the
+# feature here (it does not use tokio itself) so the real gateway code
+# compiles unmodified. Fix belongs in crates/gateway.
+tokio = { version = "1", default-features = false, features = ["macros"] }
+unified-core = { path = "../../../crates/core" }
+unified-gateway = { path = "../../../crates/gateway" }
+unified-orchestration = { path = "../../../crates/orchestration" }
+
+# Keep artifacts slim; parallel lanes share the machine.
+[profile.dev]
+debug = 0
+incremental = false
+codegen-units = 1

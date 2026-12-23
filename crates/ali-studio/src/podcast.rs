@@ -948,7 +948,7 @@ fn audiogram(req: &PodcastRequest) -> Result<PodcastResult> {
 
     // Background PNG in Rust: cover (centre-crop decode) or a
     // dark gradient, darkened, title/subtitle drawn with the
-    // bundled Vazirmatn + Persian shaping.
+    // bundled Liberation Sans + Persian shaping.
     let mut rgba: Vec<u8> = if let Some(c) = cover_path {
         crate::frameio::decode_rgba_image(c, w, h)?
     } else {
@@ -1060,7 +1060,7 @@ fn audiogram(req: &PodcastRequest) -> Result<PodcastResult> {
             && info.height == h
             && (info.duration_ms as i64 - duration_ms as i64).abs() <= 600,
         notes: vec![format!(
-            "audiogram {style} waveform over {} (title shaped in Rust, Vazirmatn)",
+            "audiogram {style} waveform over {} (title shaped in Rust, bundled Liberation Sans)",
             if cover_path.is_some() { "darkened cover" } else { "generated gradient" }
         )],
         ..Default::default()
@@ -1137,10 +1137,10 @@ mod tests {
         let b = vec![Interval { start_ms: 2000, end_ms: 3000 }];
         assert_eq!(intersect_ranges(&a, &b), b);
         let ch = vec![
-            ChapterInput { start_ms: 65_000, title: "دوم".into() },
+            ChapterInput { start_ms: 65_000, title: "\u{62f}\u{648}\u{645}".into() },
             ChapterInput { start_ms: 0, title: "Intro".into() },
         ];
-        assert_eq!(youtube_chapters(&ch), "0:00 Intro\n1:05 دوم");
+        assert_eq!(youtube_chapters(&ch), "0:00 Intro\n1:05 \u{62f}\u{648}\u{645}");
     }
 
     #[test]

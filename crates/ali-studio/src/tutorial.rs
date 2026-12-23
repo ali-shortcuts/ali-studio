@@ -5,7 +5,7 @@
 //! points) rendered natively in Rust over decoded frames:
 //! cursor highlight ring, expanding click pulse, smooth
 //! zoom-to-region (crop + bilinear rescale, smoothstep in/out),
-//! keystroke label (Vazirmatn, Persian shaped), and tracked
+//! keystroke label (Liberation Sans, Persian shaped), and tracked
 //! sensitive-region blur (box blur, region follows caller
 //! track points). Actions select which layers are drawn;
 //! `full` draws all of them.

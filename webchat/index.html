@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<!-- Defense in depth: no inline/remote scripts ever. connect/media
+     allow http(s) only because the user may point the gateway base
+     URL at another local origin in Settings. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: http: https:; connect-src 'self' http: https:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0e17">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#eef1f9">
+<title>Unified Chat — v0.1</title>
+<meta name="description" content="Unified native tool: chat with gateway and website models, console, video studio, Telegram, news and scanner in one polished local app. Fully self-contained, no external requests.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236c5ce7'/%3E%3Cstop offset='1' stop-color='%2300b8a9'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M9 11h14M9 16h14M9 21h8' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<a class="skip-link" id="skip-link" href="#panel-title">Skip to content</a>
+<div id="app">
+
+  <!-- ===== App rail: primary navigation ===== -->
+  <nav id="rail" aria-label="Primary">
+    <div class="rail-brand" aria-hidden="true">
+      <svg viewBox="0 0 32 32"><rect class="brand-rect" width="32" height="32" rx="9"/><path d="M9 11h14M9 16h14M9 21h8"/></svg>
+    </div>
+    <div class="rail-tabs" role="tablist" aria-orientation="vertical" id="rail-tabs"></div>
+    <div class="rail-foot">
+      <button id="shortcuts-open" class="rail-btn" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (Ctrl+/)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/></svg>
+        <span>Keys</span>
+      </button>
+      <button id="theme-toggle" class="rail-btn" type="button" aria-label="Switch to light theme" aria-pressed="false" title="Toggle theme">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" class="fill-current"/></svg>
+        <span>Theme</span>
+      </button>
+      <div class="rail-version" id="version-label">v0.1</div>
+    </div>
+  </nav>
+
+  <div id="shell">
+    <!-- ===== Top app bar ===== -->
+    <header id="appbar">
+      <button id="sidebar-toggle" class="icon-btn only-chat-narrow" type="button" aria-label="Toggle conversation history" aria-expanded="false" aria-controls="sidebar">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+      </button>
+      <div class="appbar-title">
+        <h1 id="panel-title" tabindex="-1">Chat</h1>
+        <p id="panel-subtitle">Gateway and website models, in one place</p>
+      </div>
+      <span id="conn-status" class="conn" role="status">
+        <span class="conn-dot" aria-hidden="true"></span><span id="conn-text">Checking…</span>
+      </span>
+      <div class="appbar-spacer"></div>
+      <div class="model-picker" id="model-picker">
+        <label class="visually-hidden" for="model-search">Model</label>
+        <button id="model-button" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-menu" title="Choose a model">
+          <span class="model-spark" aria-hidden="true">✦</span>
+          <span id="model-button-name">—</span>
+          <span class="chev" aria-hidden="true">▾</span>
+        </button>
+        <div id="model-menu" hidden>
+          <input id="model-search" type="search" autocomplete="off" aria-label="Search models" placeholder="Search models…">
+          <div id="model-groups" role="listbox" aria-label="Models"></div>
+          <div class="model-menu-foot">
+            <input id="model-manual" type="text" autocomplete="off" spellcheck="false" dir="ltr" aria-label="Type a model name manually" placeholder="Type a model name manually">
+            <button id="model-refresh" class="ghost-btn" type="button">Refresh</button>
+          </div>
+        </div>
+      </div>
+      <label class="agent-toggle" id="agent-toggle-wrap" title="The model may call browser tools (clock, calculator) and see the results.">
+        <span>Agent mode</span>
+        <span class="switch"><input id="agent-toggle" type="checkbox"><span class="track"></span></span>
+      </label>
+      <button id="settings-open" class="icon-btn" type="button" aria-label="Settings" title="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>
+      </button>
+      <button id="activity-toggle" class="icon-btn only-narrow" type="button" aria-label="Toggle live activity panel" aria-expanded="false" aria-controls="activity-panel">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="1.6" class="fill-current"/><circle cx="16" cy="12" r="1.6" class="fill-current"/><circle cx="10" cy="18" r="1.6" class="fill-current"/></svg>
+      </button>
+    </header>
+
+    <!-- ===== Panels ===== -->
+    <div id="panels">
+
+      <!-- CHAT -->
+      <section class="panel" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
+        <aside id="sidebar" aria-label="Conversations">
+          <button id="new-chat" class="primary-btn" type="button">
+            <span aria-hidden="true">＋</span><span>New chat</span>
+            <kbd class="btn-kbd" aria-hidden="true">Ctrl+Shift+N</kbd>
+          </button>
+          <div class="side-label" id="history-label">History</div>
+          <nav id="history-list" aria-labelledby="history-label"></nav>
+          <div class="side-foot">
+            <span class="honest-note">This page only talks to your own gateway; nothing leaves to the outside.</span>
+          </div>
+        </aside>
+
+        <div id="content-row">
+          <section id="chat-column" aria-label="Chat">
+            <div id="messages" aria-live="polite" aria-label="Messages"></div>
+            <button id="scroll-bottom" class="scroll-bottom" type="button" hidden aria-label="Scroll to latest message">↓ Latest</button>
+            <div id="error-banner" hidden role="alert">
+              <span id="error-text"></span>
+              <button id="error-retry" class="ghost-btn" type="button">Retry</button>
+              <button id="error-close" class="icon-btn" type="button" aria-label="Dismiss error">✕</button>
+            </div>
+            <div id="composer">
+              <div id="attachment-chips" aria-live="polite"></div>
+              <div class="composer-row" id="composer-row">
+                <button id="attach-btn" class="icon-btn big" type="button" aria-label="Attach file" title="Attach file">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12.5l-8.2 8.2a5 5 0 0 1-7-7L13 5.4a3.4 3.4 0 0 1 4.8 4.8l-8 8a1.7 1.7 0 0 1-2.4-2.4l7.2-7.2"/></svg>
+                </button>
+                <input id="file-input" type="file" multiple hidden aria-label="Attach files" tabindex="-1">
+                <textarea id="input" rows="1" aria-label="Message" aria-describedby="composer-hint" placeholder="Message…"></textarea>
+                <button id="stop-btn" class="stop-btn" type="button" hidden>Stop</button>
+                <button id="send-btn" class="send-btn" type="button">Send</button>
+              </div>
+              <div class="composer-hint" id="composer-hint">
+                <span><kbd>Enter</kbd> send</span><span><kbd>Shift+Enter</kbd> new line</span>
+                <span>Drop or paste files to attach</span>
+              </div>
+            </div>
+          </section>
+
+          <aside id="activity-panel" aria-label="Live activity">
+            <div class="activity-head">
+              <span>Live activity</span>
+              <span class="activity-live" id="activity-live" hidden><span class="pulse-dot"></span>Live</span>
+              <button id="activity-clear" class="ghost-btn small" type="button">Clear</button>
+            </div>
+            <ol id="activity-list"></ol>
+            <div id="activity-empty" class="empty-mini">
+              <div class="empty-mini-icon" aria-hidden="true">◎</div>
+              <p>No activity yet. Send a message — waiting, streaming and tool calls will appear here as a timeline.</p>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- CONSOLE / STUDIO / TELEGRAM / NEWS / SCANNER: rendered by app.js -->
+      <section class="panel page-panel" id="panel-console" role="tabpanel" aria-labelledby="tab-console" hidden></section>
+      <section class="panel page-panel" id="panel-studio" role="tabpanel" aria-labelledby="tab-studio" hidden></section>
+      <section class="panel page-panel" id="panel-telegram" role="tabpanel" aria-labelledby="tab-telegram" hidden></section>
+      <section class="panel page-panel" id="panel-news" role="tabpanel" aria-labelledby="tab-news" hidden></section>
+      <section class="panel page-panel" id="panel-scanner" role="tabpanel" aria-labelledby="tab-scanner" hidden></section>
+      <section class="panel page-panel" id="panel-pipeline" role="tabpanel" aria-labelledby="tab-pipeline" hidden></section>
+      <section class="panel page-panel" id="panel-skills" role="tabpanel" aria-labelledby="tab-skills" hidden></section>
+    </div>
+  </div>
+</div>
+
+<div id="drop-overlay" hidden aria-hidden="true"><div class="drop-card">Drop files to attach</div></div>
+<div id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+<!-- Settings dialog -->
+<div id="settings-backdrop" class="backdrop" hidden>
+  <div id="settings-dialog" class="dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="dialog-head">
+      <h2 id="settings-title">Settings</h2>
+      <button id="settings-close" class="icon-btn" type="button" aria-label="Close settings">✕</button>
+    </div>
+    <label class="field">
+      <span>Gateway base URL</span>
+      <input id="set-base-url" type="text" dir="ltr" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8787">
+      <small>Empty means this page's own origin. Example: http://127.0.0.1:8787 — plain http/https address only; your key and admin token are sent to this origin.</small>
+    </label>
+    <label class="field">
+      <span>Virtual key <span class="field-tag">chat</span></span>
+      <span class="key-row">
+        <input id="set-virtual-key" type="password" dir="ltr" autocomplete="off" spellcheck="false">
+        <button id="key-eye" class="icon-btn" type="button" aria-label="Show virtual key" aria-pressed="false">👁</button>
+      </span>
+      <small>Kept only in this browser session; never written to disk.</small>
+    </label>
+    <label class="field">
+      <span>Admin token <span class="field-tag">console · telegram · studio · news · scanner · pipeline · skills</span></span>
+      <span class="key-row">
+        <input id="set-admin-token" type="password" dir="ltr" autocomplete="off" spellcheck="false">
+        <button id="admin-eye" class="icon-btn" type="button" aria-label="Show admin token" aria-pressed="false">👁</button>
+      </span>
+      <small>Get it with <code>unified admin-token show</code>. Kept only in this browser session, sent as the X-Unified-Token header.</small>
+    </label>
+    <label class="field">
+      <span>System prompt</span>
+      <textarea id="set-system-prompt" rows="3"></textarea>
+      <small>Optional; sent before every conversation.</small>
+    </label>
+    <label class="field">
+      <span>Temperature: <b id="temp-value" aria-live="polite">0.7</b></span>
+      <input id="set-temperature" type="range" min="0" max="2" step="0.1" value="0.7">
+    </label>
+    <label class="field">
+      <span>Agent mode</span>
+      <span class="switch"><input id="settings-agent" type="checkbox"><span class="track"></span></span>
+      <small>The model may call browser tools (clock, calculator) and see the results.</small>
+    </label>
+    <div class="field">
+      <span>Theme</span>
+      <button id="settings-theme" class="ghost-btn" type="button">Switch light / dark</button>
+      <small>Applies immediately and is remembered on this device.</small>
+    </div>
+    <div class="field">
+      <span>Keyboard shortcuts</span>
+      <button id="settings-shortcuts" class="ghost-btn" type="button">View shortcuts</button>
+      <small>Also on Ctrl+/ — and reachable here on small screens, where the rail is compact.</small>
+    </div>
+    <div class="dialog-actions">
+      <button id="settings-cancel" class="ghost-btn" type="button">Cancel</button>
+      <button id="settings-save" class="primary-btn" type="button">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Shortcuts dialog -->
+<div id="shortcuts-backdrop" class="backdrop" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+    <div class="dialog-head">
+      <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+      <button id="shortcuts-close" class="icon-btn" type="button" aria-label="Close shortcuts">✕</button>
+    </div>
+    <dl class="shortcut-list" id="shortcut-list"></dl>
+  </div>
+</div>
+
+<script defer src="logic.js"></script>
+<script defer src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,102 @@
+[
+ {
+  "id": "eval5-video-fa",
+  "request": "برای روز بازدید کارگاه شیشه‌گری نخست فیلم خوشامد بگیر بعد عنوان‌ها را بررسی کن",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval5-code-fa",
+  "request": "رسیدهای دکان ترمیم ساعت گاهی نام مشتری قبلی را چاپ می‌کنند علت را پیدا و اصلاح کن",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "reproduce",
+   "test",
+   "diff"
+  ]
+ },
+ {
+  "id": "eval5-news-fa",
+  "request": "خبرهای روزنامه‌ها درباره آبیاری باغ میوه را از دیروز جمع کن و منبع هر خبر را بنویس",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "feeds",
+   "sources",
+   "dates"
+  ]
+ },
+ {
+  "id": "eval5-scanner-fa",
+  "request": "پوشه‌های مشترک کلاس‌های سوادآموزی شامگاهی را برای رمزهای آشکار بررسی کن و نتیجه را مرتب کن",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "severity",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-telegram-fa",
+  "request": "در ماه گذشته چند عضو تازه به کانال تلگرام کارگاه شیشه‌گری پیوسته‌اند",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "evidence",
+   "human"
+  ]
+ },
+ {
+  "id": "eval5-gateway-fa",
+  "request": "برای ترجمه اطلاعیه‌های دکان ترمیم ساعت مدل ارزان و درست انتخاب کن و قیمت را اول نشان بده",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval5-media-fa",
+  "request": "زیرنویس درس آبیاری باغ میوه از صدا جلو می‌افتد زمان‌بندی آن را اصلاح کن",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval5-website-fa",
+  "request": "در برگه باز از سایت درباره ساعت‌های کاری کلاس‌های سوادآموزی شامگاهی بپرس و پاسخ را نگهداری کن",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "browser",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval5-orchestration-fa",
+  "request": "کار کارگاه شیشه‌گری را مرحله‌ای پیش ببر و گام عمومی را پس از تأیید من اجرا کن",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "approval"
+  ]
+ },
+ {
+  "id": "eval5-core-fa",
+  "request": "پیش از شروع کار دکان ترمیم ساعت آمادگی همه بخش‌ها و خطاهای مانیتور را گزارش بده",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ }
+]

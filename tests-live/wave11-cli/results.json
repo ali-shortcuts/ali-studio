@@ -1,0 +1,165 @@
+{
+  "binary": "/home/hatch/workspace/projects/unified-rust/target/release/unified",
+  "counts": {
+    "PASS": 31,
+    "FAIL": 0,
+    "GAP": 0
+  },
+  "results": [
+    {
+      "tier": "PASS",
+      "name": "version v0.1",
+      "detail": "unified v0.1"
+    },
+    {
+      "tier": "PASS",
+      "name": "chat --json echo",
+      "detail": "{\n  \"finish_reason\": \"stop\",\n  \"model\": \"echo-1\",\n  \"provider\": \"builtin-echo\",\n  \"text\": \"[echo via builtin-echo] hello"
+    },
+    {
+      "tier": "PASS",
+      "name": "unknown command exits 2",
+      "detail": "rc=2"
+    },
+    {
+      "tier": "PASS",
+      "name": "repl interactive history + model list",
+      "detail": "rc=0 out='{\"event\":\"ready\",\"history_messages\":0,\"model\":\"echo-1\",\"stream\":false,\"tools\":false}\\n{\"current\":\"echo-1\",\"event\":\"models\",\"models\":[{\"id\":\"echo-1\",\"kind\":\"gatew' err=''"
+    },
+    {
+      "tier": "PASS",
+      "name": "repl streaming NDJSON deltas",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "repl fail-closed site refused, history saved",
+      "detail": "rc=0 err='unified repl v0.1 \u2014 model echo-1 (stream off, tools off). /help for commands, /exit to leave.\\nrepl: website:arena is fail-closed (BROWSER_MAPPING_REQUIRED: cand'"
+    },
+    {
+      "tier": "PASS",
+      "name": "chat --site fail-closed exit 1",
+      "detail": "rc=1 err='chat: site arena is fail-closed (BROWSER_MAPPING_REQUIRED: candidate-structural only: Chat+Text/Code locators from signed-in cloud evidence, chatMapped=false, l'"
+    },
+    {
+      "tier": "PASS",
+      "name": "studio search --json",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "studio describe schema",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "studio doctor --json",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "news parse offline",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "news search offline",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "news opml-import",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "scanner catalog --json",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "scanner checks <id>",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "scanner invalid ports exit 2",
+      "detail": "rc=2 err='scanner: invalid port \"abc\" (expected 1..=65535)\\nunified scanner scan <host> [--ports=80,443] [--json]\\nunified scanner a'"
+    },
+    {
+      "tier": "PASS",
+      "name": "telegram doctor offline",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "completion bash",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "completion zsh",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "completion fish",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "completion powershell",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "completion unknown shell exit 2",
+      "detail": "rc=2"
+    },
+    {
+      "tier": "PASS",
+      "name": "about --json capability count",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "memory remember",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "memory recall",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "verify pass exit 0",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "verify fail exit 1",
+      "detail": "rc=1"
+    },
+    {
+      "tier": "PASS",
+      "name": "templates list",
+      "detail": "rc=0"
+    },
+    {
+      "tier": "PASS",
+      "name": "embed honest failure without embedding model",
+      "detail": "rc=1"
+    },
+    {
+      "tier": "PASS",
+      "name": "serve mock chat completions (echo)",
+      "detail": "{\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"logprobs\":null,\"message\":{\"content\":\"[echo via builtin-echo] hello serve\",\"role\":\"assistant\"}}],\"created\":1797921"
+    },
+    {
+      "tier": "PASS",
+      "name": "scanner scan live serve port",
+      "detail": "rc=0"
+    }
+  ]
+}

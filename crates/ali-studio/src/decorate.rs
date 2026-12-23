@@ -4,7 +4,7 @@
 //! One honest post-render stage over caller media: title templates
 //! (lower-third, intro/outro cards, animated text via drawtext
 //! fade/slide expressions, caller font file e.g. bundled
-//! Vazirmatn), watermark/logo overlay (position + opacity),
+//! Liberation Sans), watermark/logo overlay (position + opacity),
 //! subtitle styles (SRT -> ASS with karaoke/boxed/outline presets,
 //! burned via libass `subtitles` filter when present, drawtext
 //! fallback labelled when not), stabilization (vidstab two-pass
@@ -45,7 +45,7 @@ pub struct TitleSpec {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<String>,
-    /// Caller font file (e.g. Vazirmatn-Regular.ttf). Must exist.
+    /// Caller font file (e.g. LiberationSans-Regular.ttf). Must exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,7 +92,7 @@ pub struct SubtitleSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_name: Option<String>,
     /// Caller font file; its directory is passed to libass as
-    /// fontsdir so e.g. bundled Vazirmatn works uninstalled.
+    /// fontsdir so e.g. bundled Liberation Sans works uninstalled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn ass_styles_and_karaoke() {
         let cues = vec![cue(500, 2500, "Hello {world}")];
-        let ass = srt_to_ass(&cues, "boxed", "Vazirmatn", 30, "FFFFFF", &[], 640, 360).unwrap();
+        let ass = srt_to_ass(&cues, "boxed", "Liberation Sans", 30, "FFFFFF", &[], 640, 360).unwrap();
         assert!(ass.contains("BorderStyle") || ass.contains(",3,6,0,2,"));
         assert!(ass.contains("0:00:00.50,0:00:02.50"));
         assert!(ass.contains("Hello \\{world\\}"));

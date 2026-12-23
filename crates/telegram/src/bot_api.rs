@@ -1,0 +1,1342 @@
+//! Telegram Bot API client: lawful Bot-API-only access to groups and
+//! channels where the owner's bot is an administrator.
+//!
+//! - Transport is a trait: [`HttpTransport`] talks HTTPS to
+//!   `api.telegram.org` (rustls + web roots, same stack as the news
+//!   crate); [`MockTransport`] scripts responses for tests. Plain HTTP
+//!   is accepted only for loopback, so tests can live-prove the real
+//!   HTTP path against a local mock server while production can never
+//!   send the token in clear text.
+//! - The token lives only in the request path. Errors are redacted
+//!   before they can reach logs or the monitor.
+//! - Destructive calls (restrict/ban/unban) require a
+//!   [`HumanConfirmation`] bound to that exact action.
+//! - Deliberately absent, by policy: spam, forced member adding,
+//!   mass/fake reporting, artificial views/reactions, user-session
+//!   scraping, unban/limit bypass. There is no code path for them.
+
+use crate::model::{
+    redact_token_like, BotToken, Chat, ChatMember, HumanConfirmation, Message,
+    ModerationAction, Update, User,
+};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Typed Bot API failure. `description` is Telegram's text, redacted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApiError {
+    /// Telegram answered `ok:false`.
+    Telegram { error_code: i64, description: String, retry_after: Option<i64> },
+    /// Network / TLS / HTTP-layer failure (message redacted).
+    Transport(String),
+    /// Response was not the documented envelope.
+    Malformed(String),
+    /// A destructive action was attempted without matching human
+    /// confirmation. Nothing was sent.
+    NotConfirmed,
+    /// Rejected locally before any request (empty/oversized text,
+    /// invalid invite bounds): nothing was sent, never retry as-is.
+    InvalidRequest(String),
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApiError::Telegram { error_code, description, retry_after } => {
+                write!(f, "Telegram error {error_code}: {description}")?;
+                if let Some(s) = retry_after {
+                    write!(f, " (retry after {s}s)")?;
+                }
+                Ok(())
+            }
+            ApiError::Transport(m) => write!(f, "transport error: {m}"),
+            ApiError::Malformed(m) => write!(f, "malformed Bot API response: {m}"),
+            ApiError::NotConfirmed => {
+                write!(f, "destructive action blocked: no matching human confirmation")
+            }
+            ApiError::InvalidRequest(m) => write!(f, "invalid request (not sent): {m}"),
+        }
+    }
+}
+impl std::error::Error for ApiError {}
+
+impl ApiError {
+    /// Stable monitor cause code (no free text, no secrets).
+    pub fn cause_code(&self) -> String {
+        match self {
+            ApiError::Telegram { error_code, .. } => format!("TELEGRAM_API_{error_code}"),
+            ApiError::Transport(_) => "TELEGRAM_TRANSPORT_FAILED".to_string(),
+            ApiError::Malformed(_) => "TELEGRAM_RESPONSE_MALFORMED".to_string(),
+            ApiError::NotConfirmed => "TELEGRAM_ACTION_NOT_CONFIRMED".to_string(),
+            ApiError::InvalidRequest(_) => "TELEGRAM_REQUEST_INVALID".to_string(),
+        }
+    }
+    pub fn retryable(&self) -> bool {
+        matches!(self, ApiError::Transport(_))
+            || matches!(self, ApiError::Telegram { error_code: 429 | 500..=599, .. })
+    }
+    /// Telegram error code, when Telegram answered at all.
+    pub fn error_code(&self) -> Option<i64> {
+        match self {
+            ApiError::Telegram { error_code, .. } => Some(*error_code),
+            _ => None,
+        }
+    }
+    /// True for HTTP 429 flood control. A 429 means Telegram rejected
+    /// the request *before* executing it, so retrying after the wait
+    /// cannot duplicate a send/moderation effect (unlike a transport
+    /// failure, where the outcome is unknown).
+    pub fn is_rate_limited(&self) -> bool {
+        self.error_code() == Some(429)
+    }
+    /// True for HTTP 409: a webhook is registered or another
+    /// `getUpdates` poller is active. Retrying polling cannot fix
+    /// this; the operator must pick one delivery mode.
+    pub fn is_conflict(&self) -> bool {
+        self.error_code() == Some(409)
+    }
+    /// Flood-control wait Telegram asked for, in seconds (>= 0).
+    pub fn retry_after_secs(&self) -> Option<i64> {
+        match self {
+            ApiError::Telegram { retry_after, .. } => retry_after.map(|s| s.max(0)),
+            _ => None,
+        }
+    }
+}
+
+/// Bounded exponential backoff for retryable Bot API failures, with
+/// Telegram's flood-control `retry_after` honoured exactly.
+///
+/// Rules (wave 12 hardening):
+/// - 429 with `retry_after`: wait at least that long (never the old
+///   300 s clamp that could retry *before* Telegram's stated wait
+///   expired), bounded only by `max_retry_after` so a pathological
+///   value cannot park the poller forever; if the cap is hit the next
+///   attempt simply earns a fresh 429 with a fresh wait.
+/// - Other retryable failures: `base * 2^(failures-1)` capped at
+///   `cap`, plus up to +25% jitter so several bots/processes do not
+///   retry in lockstep. Jitter only ever *lengthens* the wait.
+/// - Non-retryable failures (401, 409, ...) get no delay: callers must
+///   stop and surface them, never hammer Telegram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackoffPolicy {
+    pub base: Duration,
+    pub cap: Duration,
+    pub max_retry_after: Duration,
+}
+
+impl Default for BackoffPolicy {
+    fn default() -> Self {
+        BackoffPolicy {
+            base: Duration::from_secs(1),
+            cap: Duration::from_secs(60),
+            max_retry_after: Duration::from_secs(3_600),
+        }
+    }
+}
+
+impl BackoffPolicy {
+    /// Delay before the next attempt, or `None` when the error must
+    /// not be retried. `consecutive_failures` is 1 for the first
+    /// failure. `jitter_unit` is a caller-supplied value in `0.0..1.0`
+    /// (injected so tests are deterministic and the binary owns its
+    /// randomness source).
+    pub fn delay_for(
+        &self,
+        error: &ApiError,
+        consecutive_failures: u32,
+        jitter_unit: f64,
+    ) -> Option<Duration> {
+        if !error.retryable() {
+            return None;
+        }
+        if let Some(secs) = error.retry_after_secs() {
+            let asked = Duration::from_secs(secs.max(1) as u64);
+            return Some(asked.min(self.max_retry_after.max(Duration::from_secs(1))));
+        }
+        let shift = consecutive_failures.saturating_sub(1).min(16);
+        let grown = self
+            .base
+            .checked_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX))
+            .unwrap_or(self.cap)
+            .min(self.cap.max(self.base));
+        let jitter = if jitter_unit.is_finite() {
+            jitter_unit.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let extra = grown.mul_f64(0.25 * jitter);
+        Some(grown + extra)
+    }
+}
+
+/// One Bot API call: POST JSON to `bot<token>/<method>`, return the
+/// envelope's `result`. Implementations must redact the token from
+/// every error they produce.
+pub trait Transport: Send + Sync {
+    fn call(&self, token: &BotToken, method: &str, params: &Value) -> Result<Value, ApiError>;
+}
+
+/// Parse the standard `{"ok":bool,"result":...}` envelope.
+fn parse_envelope(body: &str, token: &BotToken) -> Result<Value, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|e| ApiError::Malformed(token.redact(&redact_token_like(&e.to_string()))))?;
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+    }
+    let description = value
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown Telegram error");
+    Err(ApiError::Telegram {
+        error_code: value.get("error_code").and_then(Value::as_i64).unwrap_or(0),
+        description: token.redact(&redact_token_like(description)),
+        // Documented source is parameters.retry_after; some flood
+        // responses carry the wait only in the description text
+        // ("Too Many Requests: retry after 12"), so fall back to it
+        // rather than retrying blind and earning a longer flood ban.
+        retry_after: value
+            .get("parameters")
+            .and_then(|p| p.get("retry_after"))
+            .and_then(Value::as_i64)
+            .or_else(|| parse_retry_after_description(description)),
+    })
+}
+
+/// Extract `retry after <seconds>` from a Telegram error description.
+fn parse_retry_after_description(description: &str) -> Option<i64> {
+    let lower = description.to_ascii_lowercase();
+    let rest = lower.split("retry after").nth(1)?;
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<i64>().ok().filter(|s| *s >= 0)
+}
+
+// ---------------------------------------------------------------------------
+// Real HTTP(S) transport
+// ---------------------------------------------------------------------------
+
+/// HTTPS transport to the Bot API. `base` defaults to
+/// `https://api.telegram.org`; an `http://` base is accepted only for
+/// loopback hosts (local mock servers in tests).
+#[derive(Debug, Clone)]
+pub struct HttpTransport {
+    base: String,
+    timeout: Duration,
+}
+
+impl Default for HttpTransport {
+    fn default() -> Self {
+        HttpTransport { base: "https://api.telegram.org".to_string(), timeout: Duration::from_secs(35) }
+    }
+}
+
+impl HttpTransport {
+    pub fn with_base(base: impl Into<String>) -> Result<HttpTransport, String> {
+        let base = base.into();
+        let trimmed = base.trim_end_matches('/').to_string();
+        if let Some(rest) = trimmed.strip_prefix("http://") {
+            let host = rest.split(['/', ':']).next().unwrap_or("");
+            if !matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+                return Err("plain HTTP Bot API base is only allowed for loopback".to_string());
+            }
+        } else if !trimmed.starts_with("https://") {
+            return Err("Bot API base must be https:// (http:// only for loopback)".to_string());
+        }
+        Ok(HttpTransport { base: trimmed, timeout: Duration::from_secs(35) })
+    }
+
+    /// Returns `(http_status, retry_after_header_secs, body)`. The
+    /// status matters (wave 12): a proxy/edge 429 or 5xx may carry no
+    /// JSON envelope at all, and treating that as a non-retryable
+    /// malformed response used to stop polling outright.
+    fn round_trip(
+        &self,
+        token: &BotToken,
+        method: &str,
+        params: &Value,
+    ) -> Result<(u16, Option<i64>, String), ApiError> {
+        let (scheme, rest) = self.base.split_once("://").unwrap();
+        let (authority, prefix) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        let (hostname, port) = match host.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
+                (h.trim_matches(['[', ']']).to_string(), p.parse::<u16>().unwrap_or(443))
+            }
+            _ => (host.trim_matches(['[', ']']).to_string(), if scheme == "https" { 443 } else { 80 }),
+        };
+        let body = serde_json::to_string(params).unwrap_or_else(|_| "{}".to_string());
+        // The token appears only in this request line, sent over TLS
+        // (or loopback in tests); it is never stored or logged.
+        let request = format!(
+            "POST {prefix}/bot{}/{method} HTTP/1.1\r\nHost: {authority}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            token.expose(),
+            body.len()
+        );
+        let addr = (hostname.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| ApiError::Transport(token.redact(&format!("DNS lookup failed: {e}"))))?
+            .next()
+            .ok_or_else(|| ApiError::Transport("DNS lookup returned no address".to_string()))?;
+        let tcp = TcpStream::connect_timeout(&addr, self.timeout)
+            .map_err(|e| ApiError::Transport(token.redact(&format!("connect failed: {e}"))))?;
+        tcp.set_read_timeout(Some(self.timeout)).ok();
+        tcp.set_write_timeout(Some(self.timeout)).ok();
+
+        let mut stream: Box<dyn ReadWrite> = if scheme == "https" {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ApiError::Transport(format!("TLS config failed: {e}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            let server_name = rustls::pki_types::ServerName::try_from(hostname.clone())
+                .map_err(|_| ApiError::Transport("invalid TLS server name".to_string()))?;
+            let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+                .map_err(|e| ApiError::Transport(format!("TLS setup failed: {e}")))?;
+            Box::new(rustls::StreamOwned::new(conn, tcp))
+        } else {
+            Box::new(tcp)
+        };
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| ApiError::Transport(token.redact(&format!("write failed: {e}"))))?;
+        // Bounded read: a getUpdates batch is far below this cap; an
+        // unbounded read would let a broken/hostile endpoint exhaust
+        // memory. Truncation surfaces as Malformed/5xx handling below,
+        // never as a silently accepted partial envelope.
+        const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+        let mut raw = Vec::new();
+        stream
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| ApiError::Transport(token.redact(&format!("read failed: {e}"))))?;
+        if raw.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(ApiError::Malformed(
+                "Bot API response exceeds the 16 MiB safety cap".to_string(),
+            ));
+        }
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, payload) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| ApiError::Malformed("no HTTP header terminator".to_string()))?;
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let retry_after_header = head.lines().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("retry-after") {
+                value.trim().parse::<i64>().ok().filter(|s| *s >= 0)
+            } else {
+                None
+            }
+        });
+        let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            dechunk(payload)
+        } else {
+            payload.to_string()
+        };
+        Ok((status, retry_after_header, body))
+    }
+}
+
+trait ReadWrite: Read + Write {}
+impl ReadWrite for TcpStream {}
+impl ReadWrite for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {}
+
+fn dechunk(payload: &str) -> String {
+    let mut out = String::new();
+    let mut rest = payload;
+    loop {
+        let Some(nl) = rest.find("\r\n") else { break };
+        let Ok(size) = usize::from_str_radix(rest[..nl].trim(), 16) else { break };
+        if size == 0 {
+            break;
+        }
+        let start = nl + 2;
+        let mut end = (start + size).min(rest.len());
+        while end > start && !rest.is_char_boundary(end) { end -= 1; }
+        if start > rest.len() || !rest.is_char_boundary(start) { break; }
+        out.push_str(&rest[start..end]);
+        let mut next = (start + size + 2).min(rest.len());
+        while next < rest.len() && !rest.is_char_boundary(next) { next += 1; }
+        if next <= start { break; }
+        rest = &rest[next..];
+    }
+    out
+}
+
+impl Transport for HttpTransport {
+    fn call(&self, token: &BotToken, method: &str, params: &Value) -> Result<Value, ApiError> {
+        let (status, retry_after_header, body) = self.round_trip(token, method, params)?;
+        match parse_envelope(&body, token) {
+            Ok(value) => Ok(value),
+            Err(err @ ApiError::Telegram { .. }) => {
+                // Envelope wins; only fill a missing flood wait from
+                // the HTTP Retry-After header.
+                if err.retry_after_secs().is_none() && retry_after_header.is_some() {
+                    if let ApiError::Telegram {
+                        error_code,
+                        description,
+                        ..
+                    } = err
+                    {
+                        return Err(ApiError::Telegram {
+                            error_code,
+                            description,
+                            retry_after: retry_after_header,
+                        });
+                    }
+                    unreachable!()
+                }
+                Err(err)
+            }
+            Err(malformed) => {
+                // No usable envelope: let the HTTP status classify
+                // retryability so a bare 429/5xx backs off instead of
+                // stopping the poller as "malformed".
+                if status == 429 || (500..=599).contains(&status) {
+                    Err(ApiError::Telegram {
+                        error_code: i64::from(status),
+                        description: if status == 429 {
+                            "Too Many Requests (HTTP 429 without a Bot API envelope)"
+                                .to_string()
+                        } else {
+                            format!("Telegram server error (HTTP {status} without a Bot API envelope)")
+                        },
+                        retry_after: retry_after_header
+                            .or_else(|| parse_retry_after_description(&body)),
+                    })
+                } else {
+                    Err(malformed)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mock transport (tests / offline proof)
+// ---------------------------------------------------------------------------
+
+/// Scripted transport: queue `(method, result-or-error)` responses and
+/// inspect every call afterwards. Records method + params only — the
+/// token is never recorded.
+#[derive(Default)]
+pub struct MockTransport {
+    script: Mutex<VecDeque<(String, Result<Value, ApiError>)>>,
+    pub calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl MockTransport {
+    pub fn new() -> MockTransport {
+        MockTransport::default()
+    }
+    pub fn expect_ok(&self, method: &str, result: Value) {
+        self.script.lock().unwrap().push_back((method.to_string(), Ok(result)));
+    }
+    pub fn expect_err(&self, method: &str, error: ApiError) {
+        self.script.lock().unwrap().push_back((method.to_string(), Err(error)));
+    }
+    /// Script one flood-control rejection (HTTP 429 + `retry_after`).
+    pub fn expect_rate_limited(&self, method: &str, retry_after_secs: i64) {
+        self.expect_err(
+            method,
+            ApiError::Telegram {
+                error_code: 429,
+                description: format!("Too Many Requests: retry after {retry_after_secs}"),
+                retry_after: Some(retry_after_secs),
+            },
+        );
+    }
+    pub fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+impl Transport for MockTransport {
+    fn call(&self, _token: &BotToken, method: &str, params: &Value) -> Result<Value, ApiError> {
+        self.calls.lock().unwrap().push((method.to_string(), params.clone()));
+        let (expected, result) = self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| ApiError::Transport(format!("mock: no scripted response for {method}")))?;
+        if expected != method {
+            return Err(ApiError::Transport(format!(
+                "mock: expected {expected}, got {method}"
+            )));
+        }
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+/// Sanitized `getWebhookInfo` result for readiness/doctor surfaces.
+/// The webhook URL itself is deliberately *not* carried: operators
+/// sometimes embed a secret path segment in it, and no readiness
+/// output, log or monitor event may echo it. Only presence, backlog
+/// and the (redacted) last delivery error are exposed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WebhookInfo {
+    pub webhook_active: bool,
+    pub pending_update_count: i64,
+    pub last_error_date: Option<i64>,
+    pub last_error_message: Option<String>,
+    pub max_connections: Option<i64>,
+    pub allowed_updates: Vec<String>,
+}
+
+/// Update kinds this section processes (wave 13 adds edited channel
+/// posts, reactions, callback queries and polls). `message_reaction`
+/// is delivered only when the bot is a chat administrator and the kind
+/// is explicitly listed here; `poll_answer` only for non-anonymous
+/// polls the bot sent. Unknown future kinds still classify as `Other`.
+pub const ALLOWED_UPDATES: &[&str] = &[
+    "message",
+    "edited_message",
+    "channel_post",
+    "edited_channel_post",
+    "message_reaction",
+    "message_reaction_count",
+    "callback_query",
+    "poll",
+    "poll_answer",
+    "chat_member",
+    "my_chat_member",
+    "chat_join_request",
+];
+
+/// One structurally malformed element inside a `getUpdates` batch.
+/// The batch as a whole must never stall on it (wave 13): valid
+/// elements still process, this one is counted and confirmed away.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InvalidUpdateElement {
+    /// Extracted when present and positive, so the offset can be
+    /// confirmed past it; `None` when not even the id is readable.
+    pub update_id: Option<i64>,
+    /// Stable reason code (no payload text, no secrets).
+    pub reason_code: String,
+}
+
+/// Result of a tolerant `getUpdates` round.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdatesBatch {
+    pub updates: Vec<Update>,
+    pub invalid: Vec<InvalidUpdateElement>,
+}
+
+/// Proactive flood guard for sends (wave 13), complementing reactive
+/// 429 handling: Telegram allows roughly 30 messages/second overall,
+/// 20/minute to one group and about 1/second to the same chat.
+/// Exceeding them earns 429s and can restrict the bot, so scheduled /
+/// announcement sends check here first and *defer* instead of firing.
+/// Time is injected (milliseconds) for deterministic tests. This only
+/// ever slows the owner's own bot down; it is not a limit bypass.
+#[derive(Debug, Clone)]
+pub struct SendRateLimiter {
+    pub per_chat_min_interval_ms: i64,
+    pub per_chat_per_minute: usize,
+    pub global_per_second: usize,
+    per_chat: std::collections::HashMap<i64, Vec<i64>>,
+    global: Vec<i64>,
+}
+
+impl Default for SendRateLimiter {
+    fn default() -> Self {
+        SendRateLimiter {
+            per_chat_min_interval_ms: 1_000,
+            per_chat_per_minute: 20,
+            global_per_second: 30,
+            per_chat: Default::default(),
+            global: Vec::new(),
+        }
+    }
+}
+
+impl SendRateLimiter {
+    pub fn new() -> SendRateLimiter {
+        SendRateLimiter::default()
+    }
+    /// `Ok(())` when a send to `chat_id` may proceed at `now_ms`;
+    /// otherwise `Err(wait_ms)` — defer, do not drop or burst.
+    pub fn check(&self, chat_id: i64, now_ms: i64) -> Result<(), i64> {
+        let mut wait = 0i64;
+        if let Some(times) = self.per_chat.get(&chat_id) {
+            if let Some(last) = times.iter().max() {
+                wait = wait.max(last + self.per_chat_min_interval_ms - now_ms);
+            }
+            let in_minute: Vec<i64> =
+                times.iter().copied().filter(|t| *t > now_ms - 60_000).collect();
+            if in_minute.len() >= self.per_chat_per_minute.max(1) {
+                if let Some(oldest) = in_minute.iter().min() {
+                    wait = wait.max(oldest + 60_000 - now_ms);
+                }
+            }
+        }
+        let in_second: Vec<i64> =
+            self.global.iter().copied().filter(|t| *t > now_ms - 1_000).collect();
+        if in_second.len() >= self.global_per_second.max(1) {
+            if let Some(oldest) = in_second.iter().min() {
+                wait = wait.max(oldest + 1_000 - now_ms);
+            }
+        }
+        if wait > 0 { Err(wait) } else { Ok(()) }
+    }
+    /// Record a send that actually happened (call only after success,
+    /// or after a 429 the caller will retry — either way Telegram saw
+    /// the attempt).
+    pub fn record(&mut self, chat_id: i64, now_ms: i64) {
+        self.global.retain(|t| *t > now_ms - 60_000);
+        self.global.push(now_ms);
+        let times = self.per_chat.entry(chat_id).or_default();
+        times.retain(|t| *t > now_ms - 60_000);
+        times.push(now_ms);
+        if self.per_chat.len() > 4_096 {
+            self.per_chat.retain(|_, t| !t.is_empty());
+        }
+    }
+}
+
+/// Bot API client over any [`Transport`].
+pub struct BotApi<T: Transport> {
+    token: BotToken,
+    transport: T,
+}
+
+impl<T: Transport> BotApi<T> {
+    pub fn new(token: BotToken, transport: T) -> BotApi<T> {
+        BotApi { token, transport }
+    }
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    fn call<R: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> Result<R, ApiError> {
+        let result = self.transport.call(&self.token, method, &params)?;
+        serde_json::from_value(result)
+            .map_err(|e| ApiError::Malformed(self.token.redact(&format!("{method}: {e}"))))
+    }
+
+    /// Validate the token and identify the bot.
+    pub fn get_me(&self) -> Result<User, ApiError> {
+        self.call("getMe", json!({}))
+    }
+
+    pub fn get_chat(&self, chat_id: i64) -> Result<Chat, ApiError> {
+        self.call("getChat", json!({ "chat_id": chat_id }))
+    }
+
+    pub fn get_chat_member_count(&self, chat_id: i64) -> Result<i64, ApiError> {
+        self.call("getChatMemberCount", json!({ "chat_id": chat_id }))
+    }
+
+    pub fn get_chat_administrators(&self, chat_id: i64) -> Result<Vec<ChatMember>, ApiError> {
+        self.call("getChatAdministrators", json!({ "chat_id": chat_id }))
+    }
+
+    pub fn get_chat_member(&self, chat_id: i64, user_id: i64) -> Result<ChatMember, ApiError> {
+        self.call("getChatMember", json!({ "chat_id": chat_id, "user_id": user_id }))
+    }
+
+    /// Send a message to a chat the bot belongs to. This is for the
+    /// owner's own groups (announcements, warnings) — there is no
+    /// bulk/unsolicited sending path in this crate.
+    pub fn send_message(&self, chat_id: i64, text: &str) -> Result<Message, ApiError> {
+        if chat_id == 0 {
+            return Err(ApiError::InvalidRequest("chat_id must not be 0".into()));
+        }
+        if text.trim().is_empty() {
+            return Err(ApiError::InvalidRequest("message text is empty".into()));
+        }
+        if text.chars().count() > 4096 {
+            return Err(ApiError::InvalidRequest(
+                "message text exceeds the Bot API 4096-character limit".into(),
+            ));
+        }
+        // Wave 14: never send a bot token into a chat. Same rule the
+        // scheduler already applied to announcements, now at the one
+        // send path every caller shares; nothing is sent.
+        if redact_token_like(text) != text {
+            return Err(ApiError::InvalidRequest(
+                "message text must not contain a bot token".into(),
+            ));
+        }
+        self.call("sendMessage", json!({ "chat_id": chat_id, "text": text }))
+    }
+
+    /// Pin a message in the owner's own chat (scheduled-announcement
+    /// path; still human-approved per occurrence, see `schedule`).
+    pub fn pin_chat_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        disable_notification: bool,
+    ) -> Result<bool, ApiError> {
+        if chat_id == 0 || message_id <= 0 {
+            return Err(ApiError::InvalidRequest("pin needs a chat and a positive message_id".into()));
+        }
+        self.call(
+            "pinChatMessage",
+            json!({ "chat_id": chat_id, "message_id": message_id,
+                    "disable_notification": disable_notification }),
+        )
+    }
+
+    pub fn unpin_chat_message(&self, chat_id: i64, message_id: i64) -> Result<bool, ApiError> {
+        if chat_id == 0 || message_id <= 0 {
+            return Err(ApiError::InvalidRequest("unpin needs a chat and a positive message_id".into()));
+        }
+        self.call(
+            "unpinChatMessage",
+            json!({ "chat_id": chat_id, "message_id": message_id }),
+        )
+    }
+
+    /// Acknowledge an inline-button press (human-review buttons).
+    /// Text is capped at Telegram's 200 characters; answering never
+    /// executes the underlying decision by itself.
+    pub fn answer_callback_query(
+        &self,
+        callback_query_id: &str,
+        text: Option<&str>,
+    ) -> Result<bool, ApiError> {
+        if callback_query_id.trim().is_empty() {
+            return Err(ApiError::InvalidRequest("callback_query_id is empty".into()));
+        }
+        if text.map(|t| redact_token_like(t) != t).unwrap_or(false) {
+            return Err(ApiError::InvalidRequest(
+                "callback answer must not contain a bot token".into(),
+            ));
+        }
+        if text.map(|t| t.chars().count() > 200).unwrap_or(false) {
+            return Err(ApiError::InvalidRequest(
+                "callback answer exceeds 200 characters".into(),
+            ));
+        }
+        let mut params = json!({ "callback_query_id": callback_query_id });
+        if let Some(text) = text {
+            params["text"] = json!(text);
+        }
+        self.call("answerCallbackQuery", params)
+    }
+
+    pub fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<bool, ApiError> {
+        self.call("deleteMessage", json!({ "chat_id": chat_id, "message_id": message_id }))
+    }
+
+    /// Execute a destructive moderation action. Refuses (sending
+    /// nothing) unless `confirmation` authorizes this exact action.
+    pub fn moderate(
+        &self,
+        action: ModerationAction,
+        confirmation: &HumanConfirmation,
+    ) -> Result<bool, ApiError> {
+        if !confirmation.authorizes(action) {
+            return Err(ApiError::NotConfirmed);
+        }
+        match action {
+            ModerationAction::Restrict { chat_id, user_id, until_date } => self.call(
+                "restrictChatMember",
+                json!({
+                    "chat_id": chat_id, "user_id": user_id, "until_date": until_date,
+                    "permissions": { "can_send_messages": false }
+                }),
+            ),
+            ModerationAction::Ban { chat_id, user_id, until_date } => self.call(
+                "banChatMember",
+                json!({ "chat_id": chat_id, "user_id": user_id, "until_date": until_date }),
+            ),
+            ModerationAction::Unban { chat_id, user_id } => self.call(
+                "unbanChatMember",
+                json!({ "chat_id": chat_id, "user_id": user_id, "only_if_banned": true }),
+            ),
+        }
+    }
+
+    /// Long polling. `allowed_updates` is restricted to the kinds this
+    /// section processes; pass `offset = last_update_id + 1` to confirm.
+    pub fn get_updates(&self, offset: i64, timeout_secs: i64) -> Result<Vec<Update>, ApiError> {
+        let batch = self.get_updates_batch(offset, timeout_secs)?;
+        if batch.invalid.is_empty() {
+            Ok(batch.updates)
+        } else {
+            Err(ApiError::Malformed(format!(
+                "getUpdates: {} malformed element(s) in batch",
+                batch.invalid.len()
+            )))
+        }
+    }
+
+    /// Tolerant `getUpdates` (wave 13): parse element by element so
+    /// one structurally malformed update (missing chat, wrong types,
+    /// a future shape) can never stall the whole stream or lose the
+    /// valid updates around it. Malformed elements are reported with
+    /// their `update_id` when readable so the caller can confirm the
+    /// offset past them; payload text is never copied into errors.
+    pub fn get_updates_batch(
+        &self,
+        offset: i64,
+        timeout_secs: i64,
+    ) -> Result<UpdatesBatch, ApiError> {
+        let result: Value = self.call(
+            "getUpdates",
+            json!({
+                "offset": offset,
+                // Explicit Bot API maximum batch; the ingestor's
+                // batch normalization assumes a bounded round.
+                "limit": 100,
+                "timeout": timeout_secs,
+                "allowed_updates": ALLOWED_UPDATES
+            }),
+        )?;
+        let Some(items) = result.as_array() else {
+            return Err(ApiError::Malformed("getUpdates: result is not an array".into()));
+        };
+        let mut updates = Vec::with_capacity(items.len());
+        let mut invalid = Vec::new();
+        for item in items {
+            match serde_json::from_value::<Update>(item.clone()) {
+                Ok(update) if update.update_id > 0 => updates.push(update),
+                Ok(update) => invalid.push(InvalidUpdateElement {
+                    update_id: None,
+                    reason_code: format!("non_positive_update_id:{}", update.update_id),
+                }),
+                Err(_) => invalid.push(InvalidUpdateElement {
+                    update_id: item
+                        .get("update_id")
+                        .and_then(Value::as_i64)
+                        .filter(|id| *id > 0),
+                    reason_code: "malformed_update_element".to_string(),
+                }),
+            }
+        }
+        Ok(UpdatesBatch { updates, invalid })
+    }
+
+    /// Register a webhook with a secret token; Telegram echoes it in the
+    /// `X-Telegram-Bot-Api-Secret-Token` header, verified by
+    /// [`verify_webhook_secret`] before any update is trusted.
+    pub fn set_webhook(&self, url: &str, secret_token: &str) -> Result<bool, ApiError> {
+        if redact_token_like(url) != url {
+            return Err(ApiError::InvalidRequest(
+                "webhook url must not contain a bot token".into(),
+            ));
+        }
+        self.call(
+            "setWebhook",
+            json!({
+                "url": url,
+                "secret_token": secret_token,
+                "allowed_updates": ALLOWED_UPDATES
+            }),
+        )
+    }
+
+    /// Consent-based growth: an invite link (optionally expiring /
+    /// member-limited) the owner publishes; people join by choice.
+    /// There is deliberately no forced-adding path.
+    pub fn create_invite_link(
+        &self,
+        chat_id: i64,
+        name: &str,
+        expire_date: i64,
+        member_limit: i64,
+        creates_join_request: bool,
+    ) -> Result<String, ApiError> {
+        if redact_token_like(name) != name {
+            return Err(ApiError::InvalidRequest(
+                "invite link name must not contain a bot token".into(),
+            ));
+        }
+        if chat_id == 0 || expire_date < 0 || !(0..=99_999).contains(&member_limit) {
+            return Err(ApiError::InvalidRequest(
+                "invite link bounds invalid (chat, expire_date >= 0, member_limit 0..=99999)".into(),
+            ));
+        }
+        let result: Value = self.call(
+            "createChatInviteLink",
+            json!({
+                "chat_id": chat_id, "name": name, "expire_date": expire_date,
+                "member_limit": member_limit,
+                "creates_join_request": creates_join_request
+            }),
+        )?;
+        result
+            .get("invite_link")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::Malformed("createChatInviteLink: no invite_link".into()))
+    }
+
+    pub fn approve_join_request(&self, chat_id: i64, user_id: i64) -> Result<bool, ApiError> {
+        self.call("approveChatJoinRequest", json!({ "chat_id": chat_id, "user_id": user_id }))
+    }
+
+    pub fn decline_join_request(&self, chat_id: i64, user_id: i64) -> Result<bool, ApiError> {
+        self.call("declineChatJoinRequest", json!({ "chat_id": chat_id, "user_id": user_id }))
+    }
+
+    /// Verify membership of the owner's own chat (transparent join
+    /// check for the owner's bot/community; never a gate bypass).
+    pub fn is_member(&self, chat_id: i64, user_id: i64) -> Result<bool, ApiError> {
+        let member = self.get_chat_member(chat_id, user_id)?;
+        Ok(matches!(
+            member.status.as_str(),
+            "creator" | "administrator" | "member" | "restricted"
+        ) && member.is_member != Some(false))
+    }
+
+    pub fn delete_webhook(&self) -> Result<bool, ApiError> {
+        self.call("deleteWebhook", json!({ "drop_pending_updates": false }))
+    }
+
+    /// Delivery-mode readiness: is a webhook registered (polling
+    /// would earn 409), how large is the pending backlog, and what
+    /// was the last delivery error. URL is never exposed (see
+    /// [`WebhookInfo`]).
+    pub fn get_webhook_info(&self) -> Result<WebhookInfo, ApiError> {
+        let result: Value = self.call("getWebhookInfo", json!({}))?;
+        Ok(WebhookInfo {
+            webhook_active: result
+                .get("url")
+                .and_then(Value::as_str)
+                .map(|u| !u.is_empty())
+                .unwrap_or(false),
+            pending_update_count: result
+                .get("pending_update_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0),
+            last_error_date: result.get("last_error_date").and_then(Value::as_i64),
+            last_error_message: result
+                .get("last_error_message")
+                .and_then(Value::as_str)
+                .map(|m| self.token.redact(&redact_token_like(m))),
+            max_connections: result.get("max_connections").and_then(Value::as_i64),
+            allowed_updates: result
+                .get("allowed_updates")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Run one Bot API operation, retrying *only* explicit flood
+    /// control (429). A 429 means Telegram rejected the request
+    /// before executing it, so the retry cannot duplicate a message
+    /// or moderation effect. Transport/5xx failures are returned
+    /// immediately: their outcome is unknown and blind retry could
+    /// double-send. Waits honour `retry_after` via `policy`; `sleep`
+    /// is injected so the binary owns scheduling and tests never
+    /// really sleep. `max_attempts` includes the first attempt and
+    /// is clamped to `1..=10` so no caller can loop forever against
+    /// a flooded bot.
+    pub fn with_rate_limit_retry<R>(
+        &self,
+        max_attempts: u32,
+        policy: &BackoffPolicy,
+        sleep: &mut dyn FnMut(Duration),
+        mut op: impl FnMut(&Self) -> Result<R, ApiError>,
+    ) -> Result<R, ApiError> {
+        let attempts = max_attempts.clamp(1, 10);
+        let mut failure = 0u32;
+        loop {
+            match op(self) {
+                Ok(value) => return Ok(value),
+                Err(e) => {
+                    failure += 1;
+                    if !e.is_rate_limited() || failure >= attempts {
+                        return Err(e);
+                    }
+                    let delay = policy
+                        .delay_for(&e, failure, 0.0)
+                        .unwrap_or(Duration::from_secs(1));
+                    sleep(delay);
+                }
+            }
+        }
+    }
+}
+
+/// Constant-time webhook secret check.
+pub fn verify_webhook_secret(expected: &str, presented: Option<&str>) -> bool {
+    let Some(presented) = presented else { return false };
+    if expected.is_empty() || expected.len() != presented.len() {
+        return false;
+    }
+    expected.bytes().zip(presented.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    fn token() -> BotToken {
+        BotToken::new("123456789:AAEexampleTokenValue_1234567890abc").unwrap()
+    }
+
+    #[test]
+    fn mock_client_round_trip_and_admin_check() {
+        let mock = MockTransport::new();
+        mock.expect_ok("getMe", json!({"id": 777, "is_bot": true, "first_name": "Guard", "username": "guard_bot"}));
+        mock.expect_ok("getChat", json!({"id": -1001, "type": "supergroup", "title": "Test"}));
+        mock.expect_ok("getChatMemberCount", json!(128));
+        mock.expect_ok("getChatAdministrators", json!([
+            {"user": {"id": 777, "is_bot": true, "first_name": "Guard"},
+             "status": "administrator", "can_delete_messages": true, "can_restrict_members": true}
+        ]));
+        let api = BotApi::new(token(), mock);
+        assert_eq!(api.get_me().unwrap().username.as_deref(), Some("guard_bot"));
+        assert_eq!(api.get_chat(-1001).unwrap().title.as_deref(), Some("Test"));
+        assert_eq!(api.get_chat_member_count(-1001).unwrap(), 128);
+        let admins = api.get_chat_administrators(-1001).unwrap();
+        assert!(admins[0].is_admin() && admins[0].permissions().can_restrict_members);
+    }
+
+    #[test]
+    fn destructive_action_without_matching_confirmation_sends_nothing() {
+        let mock = MockTransport::new();
+        let api = BotApi::new(token(), mock);
+        let ban = ModerationAction::Ban { chat_id: -1001, user_id: 42, until_date: 0 };
+        let wrong = HumanConfirmation::confirm(
+            ModerationAction::Ban { chat_id: -1001, user_id: 43, until_date: 0 },
+            "owner",
+            1,
+        );
+        assert_eq!(api.moderate(ban, &wrong), Err(ApiError::NotConfirmed));
+        assert_eq!(api.transport().call_count(), 0, "nothing may be sent");
+    }
+
+    #[test]
+    fn telegram_error_is_typed_and_redacted() {
+        let mock = MockTransport::new();
+        // Scripted through the envelope parser path instead: simulate a
+        // transport that returns Telegram's error text containing a token.
+        mock.expect_err("getMe", ApiError::Telegram {
+            error_code: 401,
+            description: "Unauthorized".to_string(),
+            retry_after: None,
+        });
+        let api = BotApi::new(token(), mock);
+        let err = api.get_me().unwrap_err();
+        assert_eq!(err.cause_code(), "TELEGRAM_API_401");
+        assert!(!err.retryable());
+
+        let body = r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 5, token 123456789:AAEexampleTokenValue_1234567890abc","parameters":{"retry_after":5}}"#;
+        let err = parse_envelope(body, &token()).unwrap_err();
+        let shown = err.to_string();
+        assert!(!shown.contains("AAEexample"), "{shown}");
+        assert!(err.retryable());
+    }
+
+    #[test]
+    fn plain_http_base_rejected_except_loopback() {
+        assert!(HttpTransport::with_base("http://api.telegram.org").is_err());
+        assert!(HttpTransport::with_base("http://127.0.0.1:8080").is_ok());
+        assert!(HttpTransport::with_base("https://api.telegram.org").is_ok());
+        assert!(verify_webhook_secret("s3cret", Some("s3cret")));
+        assert!(!verify_webhook_secret("s3cret", Some("s3creX")));
+        assert!(!verify_webhook_secret("s3cret", None));
+    }
+
+    /// Live proof of the real HTTP transport against a local mock Bot
+    /// API server: request shape, envelope parsing, error mapping, and
+    /// no token in any error surface.
+    #[test]
+    fn http_transport_against_local_mock_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                seen.push((request_line.trim().to_string(), String::from_utf8_lossy(&body).into_owned()));
+                let payload = if seen.len() == 1 {
+                    r#"{"ok":true,"result":{"id":777,"is_bot":true,"first_name":"Guard","username":"guard_bot"}}"#
+                } else {
+                    r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#
+                };
+                let mut stream = stream;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                )
+                .unwrap();
+            }
+            seen
+        });
+
+        let transport = HttpTransport::with_base(format!("http://127.0.0.1:{port}")).unwrap();
+        let api = BotApi::new(token(), transport);
+        let me = api.get_me().unwrap();
+        assert_eq!(me.id, 777);
+        let err = api.get_chat(-999).unwrap_err();
+        assert_eq!(err.cause_code(), "TELEGRAM_API_400");
+        assert!(!err.to_string().contains("AAEexample"));
+
+        let seen = server.join().unwrap();
+        assert!(seen[0].0.starts_with("POST /bot"), "{}", seen[0].0);
+        assert!(seen[0].0.ends_with("/getMe HTTP/1.1"), "{}", seen[0].0);
+        assert!(seen[1].1.contains("\"chat_id\":-999"), "{}", seen[1].1);
+    }
+
+    #[test]
+    fn backoff_honours_retry_after_and_bounds_exponential() {
+        let policy = BackoffPolicy::default();
+        let flooded = ApiError::Telegram {
+            error_code: 429,
+            description: "Too Many Requests".to_string(),
+            retry_after: Some(900),
+        };
+        // Never retry before Telegram's stated wait (old 300 s clamp).
+        assert_eq!(policy.delay_for(&flooded, 1, 0.0), Some(Duration::from_secs(900)));
+        let huge = ApiError::Telegram {
+            error_code: 429,
+            description: "Too Many Requests".to_string(),
+            retry_after: Some(999_999),
+        };
+        assert_eq!(
+            policy.delay_for(&huge, 1, 0.0),
+            Some(Duration::from_secs(3_600)),
+            "pathological waits are bounded, then a fresh 429 re-arms"
+        );
+        let transport = ApiError::Transport("connect failed".to_string());
+        assert_eq!(policy.delay_for(&transport, 1, 0.0), Some(Duration::from_secs(1)));
+        assert_eq!(policy.delay_for(&transport, 3, 0.0), Some(Duration::from_secs(4)));
+        let capped = policy.delay_for(&transport, 30, 1.0).unwrap();
+        assert!(capped >= Duration::from_secs(60) && capped <= Duration::from_secs(75));
+        let jittered = policy.delay_for(&transport, 1, 1.0).unwrap();
+        assert!(jittered > Duration::from_secs(1), "jitter only lengthens");
+        for code in [401, 403, 409] {
+            let err = ApiError::Telegram {
+                error_code: code,
+                description: "no".to_string(),
+                retry_after: None,
+            };
+            assert_eq!(policy.delay_for(&err, 1, 0.0), None, "{code} must stop");
+        }
+    }
+
+    #[test]
+    fn retry_after_falls_back_to_description_text() {
+        let body = r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 42"}"#;
+        let err = parse_envelope(body, &token()).unwrap_err();
+        assert!(err.is_rate_limited());
+        assert_eq!(err.retry_after_secs(), Some(42));
+    }
+
+    #[test]
+    fn rate_limit_retry_only_retries_explicit_429() {
+        let mock = MockTransport::new();
+        mock.expect_rate_limited("sendMessage", 3);
+        mock.expect_rate_limited("sendMessage", 5);
+        mock.expect_ok(
+            "sendMessage",
+            json!({"message_id": 9, "date": 1, "chat": {"id": -1001, "type": "supergroup"}, "text": "hi"}),
+        );
+        let api = BotApi::new(token(), mock);
+        let mut sleeps = Vec::new();
+        let sent = api
+            .with_rate_limit_retry(3, &BackoffPolicy::default(), &mut |d| sleeps.push(d), |a| {
+                a.send_message(-1001, "hi")
+            })
+            .unwrap();
+        assert_eq!(sent.message_id, 9);
+        assert_eq!(sleeps, vec![Duration::from_secs(3), Duration::from_secs(5)]);
+
+        // Transport failure: outcome unknown, never blind-retry a send.
+        let mock = MockTransport::new();
+        mock.expect_err("sendMessage", ApiError::Transport("connection reset".to_string()));
+        let api = BotApi::new(token(), mock);
+        let err = api
+            .with_rate_limit_retry(5, &BackoffPolicy::default(), &mut |_| {
+                panic!("must not sleep/retry transport failures")
+            }, |a| a.send_message(-1001, "hi"))
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Transport(_)));
+        assert_eq!(api.transport().call_count(), 1);
+
+        // Attempts are bounded even under persistent flood control.
+        let mock = MockTransport::new();
+        for _ in 0..3 {
+            mock.expect_rate_limited("getMe", 1);
+        }
+        let api = BotApi::new(token(), mock);
+        let mut sleeps = Vec::new();
+        let err = api
+            .with_rate_limit_retry(3, &BackoffPolicy::default(), &mut |d| sleeps.push(d), |a| {
+                a.get_me()
+            })
+            .unwrap_err();
+        assert!(err.is_rate_limited());
+        assert_eq!(sleeps.len(), 2);
+        assert_eq!(api.transport().call_count(), 3);
+    }
+
+    #[test]
+    fn webhook_info_never_exposes_url() {
+        let mock = MockTransport::new();
+        mock.expect_ok(
+            "getWebhookInfo",
+            json!({
+                "url": "https://example.invalid/hook/secret-path-segment",
+                "pending_update_count": 4,
+                "last_error_date": 123,
+                "last_error_message": "Wrong response from the webhook: 502",
+                "max_connections": 40,
+                "allowed_updates": ["message"]
+            }),
+        );
+        let api = BotApi::new(token(), mock);
+        let info = api.get_webhook_info().unwrap();
+        assert!(info.webhook_active);
+        assert_eq!(info.pending_update_count, 4);
+        let rendered = format!("{info:?} {}", serde_json::to_string(&info).unwrap());
+        assert!(!rendered.contains("secret-path-segment"), "{rendered}");
+        assert!(!rendered.contains("example.invalid"), "{rendered}");
+    }
+
+    /// A bare HTTP 429 (no JSON envelope, Retry-After header only)
+    /// must classify as retryable flood control, not malformed.
+    #[test]
+    fn http_bare_429_with_retry_after_header_is_retryable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let mut stream = stream;
+            write!(
+                stream,
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 17\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let transport = HttpTransport::with_base(format!("http://127.0.0.1:{port}")).unwrap();
+        let api = BotApi::new(token(), transport);
+        let err = api.get_updates(0, 0).unwrap_err();
+        assert!(err.is_rate_limited() && err.retryable(), "{err}");
+        assert_eq!(err.retry_after_secs(), Some(17));
+        server.join().unwrap();
+    }
+    #[test]
+    fn wave13_rate_limiter_defers_not_bursts() {
+        let mut limiter = SendRateLimiter::new();
+        assert!(limiter.check(-1001, 0).is_ok());
+        limiter.record(-1001, 0);
+        // Same chat within 1s: wait the remainder.
+        assert_eq!(limiter.check(-1001, 400), Err(600));
+        assert!(limiter.check(-1001, 1_000).is_ok());
+        // Other chat unaffected by per-chat rule.
+        assert!(limiter.check(-1002, 400).is_ok());
+        // Group minute cap: 20 sends in a minute blocks the 21st.
+        let mut limiter = SendRateLimiter::new();
+        for i in 0..20 {
+            limiter.record(-1001, i * 1_000);
+        }
+        assert!(limiter.check(-1001, 20_000).is_err());
+        assert!(limiter.check(-1001, 60_001).is_ok());
+        // Global second cap across chats.
+        let mut limiter = SendRateLimiter::new();
+        for i in 0..30 {
+            limiter.record(-2000 - i, 5_000);
+        }
+        assert!(limiter.check(-9999, 5_500).is_err());
+        assert!(limiter.check(-9999, 6_001).is_ok());
+    }
+
+    #[test]
+    fn wave13_local_validation_sends_nothing() {
+        let mock = MockTransport::new();
+        let api = BotApi::new(token(), mock);
+        assert!(matches!(
+            api.send_message(-1001, "   "),
+            Err(ApiError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            api.send_message(-1001, &"x".repeat(4097)),
+            Err(ApiError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            api.pin_chat_message(-1001, 0, true),
+            Err(ApiError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            api.answer_callback_query("q", Some(&"x".repeat(201))),
+            Err(ApiError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            api.create_invite_link(-1001, "n", 0, 100_000, false),
+            Err(ApiError::InvalidRequest(_))
+        ));
+        assert_eq!(api.transport().call_count(), 0, "nothing may be sent");
+        assert!(!ApiError::InvalidRequest("x".into()).retryable());
+        // Allowed updates cover the wave-13 kinds.
+        for kind in ["edited_channel_post", "message_reaction", "callback_query",
+                     "poll", "poll_answer"] {
+            assert!(ALLOWED_UPDATES.contains(&kind), "{kind}");
+        }
+    }
+}

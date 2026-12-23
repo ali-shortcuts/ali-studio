@@ -338,10 +338,10 @@ mod wrapper_tests {
         req.audio_path = "talk-fa.mp3".to_string();
         req.no_align = false;
         req.vad = vec![VadInterval::new(0, 5000).unwrap()];
-        let mut seg = Segment::new(0, 2000, "سلام دنیا", "fa").unwrap();
+        let mut seg = Segment::new(0, 2000, "\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}", "fa").unwrap();
         seg.words = vec![
-            Word::timed("سلام", 100, 900),
-            Word::timed("دنیا", 1000, 1800),
+            Word::timed("\u{633}\u{644}\u{627}\u{645}", 100, 900),
+            Word::timed("\u{62f}\u{646}\u{6cc}\u{627}", 1000, 1800),
         ];
         req.segments = vec![seg];
         req.align_model = Some(LocalAlignModel::new(

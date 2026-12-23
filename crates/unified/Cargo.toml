@@ -1,0 +1,25 @@
+[package]
+name = "unified"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unified"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+unified-core = { path = "../core" }
+unified-gateway = { path = "../gateway" }
+unified-orchestration = { path = "../orchestration" }
+unified-website = { path = "../website" }
+unified-news = { path = "../news" }
+unified-scanner = { path = "../scanner" }
+unified-media = { path = "../media" }
+unified-telegram = { path = "../telegram" }
+unified-skills = { path = "../skills" }
+unified-engines = { path = "../engines" }
+agent-training = { path = "../agent-training", default-features = false }
+agent-brain = { path = "../agent-brain", default-features = false }

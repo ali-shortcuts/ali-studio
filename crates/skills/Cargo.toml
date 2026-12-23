@@ -1,0 +1,20 @@
+[package]
+name = "unified-skills"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Native skill registry for the unified Rust tool: composable skills, typed pipelines, honest native vs engine-driven counts"
+
+# Standalone crate (wave 11 lane 15): its own empty workspace so
+# `cargo test` inside this directory works before the coordinator
+# adds it as a member of the unified workspace. User-visible version
+# is "0.1" (two numbers); the package version stays three-number
+# only because Cargo requires it and is never surfaced.
+
+[dependencies]
+# Wave 12: native WAV / PPM / BMP processing lives in the engines
+# crate; skills expose it as native skills. Still no external
+# engine binary is involved for those paths.
+unified-engines = { path = "../engines" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

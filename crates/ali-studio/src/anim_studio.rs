@@ -242,8 +242,8 @@ pub fn cue_shape(cue: &MouthCue) -> String {
         'a' => "A", 'e' => "E", 'i' | 'y' => "I", 'o' => "O",
         'u' | 'w' => "U", 'm' | 'b' | 'p' => "M",
         'f' | 'v' => "F", 'l' => "L",
-        'ا' | 'آ' => "A", 'و' => "O", 'ی' => "I",
-        'م' | 'ب' | 'پ' => "M", 'ف' => "F", 'ل' => "L",
+        '\u{627}' | '\u{622}' => "A", '\u{648}' => "O", '\u{6cc}' => "I",
+        '\u{645}' | '\u{628}' | '\u{67e}' => "M", '\u{641}' => "F", '\u{644}' => "L",
         _ => "E",
     }.into()
 }
@@ -651,7 +651,7 @@ mod tests {
         let (ll, _, lr, ..) = walk_pose(0.25, 0.9);
         assert!(ll > 15.0 && lr < -15.0, "legs oppose: {ll} {lr}");
         assert_eq!(cue_shape(&MouthCue { text: "Hello".into(), ..Default::default() }), "E");
-        assert_eq!(cue_shape(&MouthCue { text: "مادر".into(), ..Default::default() }), "M");
+        assert_eq!(cue_shape(&MouthCue { text: "\u{645}\u{627}\u{62f}\u{631}".into(), ..Default::default() }), "M");
         assert_eq!(cue_shape(&MouthCue { shape: "o".into(), ..Default::default() }), "O");
         let no_cues = run_anim_studio(&AnimStudioRequest {
             action: "lip-sync".into(), output: "x.mp4".into(), ..Default::default()

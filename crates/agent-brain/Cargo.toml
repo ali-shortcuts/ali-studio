@@ -1,0 +1,30 @@
+[package]
+name = "agent-brain"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Native learned router/planner brain for the unified agent: hand-written embedding-bag MLP trained by gradient descent in pure Rust. No external model weights, no external ML crates."
+
+# Workspace member of unified-rust (integrated by the coordinator
+# after wave 11). Note: [profile.*] tables in a non-root package are
+# ignored by cargo; the workspace root profile governs.
+
+[features]
+# Persian request DATA for training (wave 12). Default on for
+# training/tests. The shipped product binary is English-only
+# (scripts/english-gate.py: no Arabic script in the binary), so the
+# coordinator must depend on this crate with default-features=false
+# for the shipped build, or ship weights trained offline. Product
+# UI strings are English-only either way.
+default = ["fa-training-data"]
+fa-training-data = []
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+
+# Training-loop tests are compute-heavy in unoptimised debug builds;
+# optimise test builds so `cargo test` stays fast on small machines.
+[profile.test]
+opt-level = 2

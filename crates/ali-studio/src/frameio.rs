@@ -3,7 +3,7 @@
 //! memory at a capped working size, encode RGB24 frames back
 //! to MP4 (source audio carried), decode one RGBA image, and
 //! small raster helpers (alpha blend, box, text label with
-//! the bundled Vazirmatn + Persian shaping).
+//! the bundled Liberation Sans + Persian shaping).
 //!
 //! Honest limits: whole clip is held in RAM, so frame count
 //! and total bytes are capped and refused by name past the
@@ -343,10 +343,10 @@ pub fn draw_cross(dst: &mut [u8], dw: u32, dh: u32, cx: i32, cy: i32, arm: i32, 
     }
 }
 
-const VAZIRMATN: &[u8] = include_bytes!("../assets/Vazirmatn-Regular.ttf");
+const BUNDLED_FONT: &[u8] = include_bytes!("../assets/LiberationSans-Regular.ttf");
 
 /// Draw one text line centred at (cx, cy) on an RGB24 frame
-/// (bundled Vazirmatn, Persian shaping, dark shadow). Returns
+/// (bundled Liberation Sans Latin, fa/ps shaping, dark shadow). Returns
 /// drawn width in px.
 pub fn draw_text_rgb(
     dst: &mut [u8],
@@ -359,7 +359,7 @@ pub fn draw_text_rgb(
     color: [u8; 3],
 ) -> f32 {
     use ab_glyph::{Font, ScaleFont};
-    let Ok(font) = ab_glyph::FontRef::try_from_slice(VAZIRMATN) else {
+    let Ok(font) = ab_glyph::FontRef::try_from_slice(BUNDLED_FONT) else {
         return 0.0;
     };
     let scale = ab_glyph::PxScale::from(size.max(6.0));
@@ -449,7 +449,7 @@ mod tests {
         draw_box(&mut dst, 40, 40, 2, 2, 10, 10, [0, 255, 0], 1);
         let i = ((2 * 40 + 5) * 3) as usize;
         assert_eq!(dst[i + 1], 255);
-        let w = draw_text_rgb(&mut dst, 40, 40, "علی", 20.0, 20.0, 16.0, [255, 255, 255]);
+        let w = draw_text_rgb(&mut dst, 40, 40, "\u{639}\u{644}\u{6cc}", 20.0, 20.0, 16.0, [255, 255, 255]);
         assert!(w > 0.0);
         assert_eq!(parse_hex_color("#00ff00"), Some([0, 255, 0]));
         assert_eq!(parse_hex_color("green"), None);

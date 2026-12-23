@@ -285,8 +285,8 @@ pub fn validate_cues(cues: &[SubCue], lang: &str) -> Vec<CueIssue> {
 
 fn normalize_word(w: &str) -> String {
     w.chars().map(|c| match c {
-        'ي' => 'ی', 'ك' => 'ک', 'ة' => 'ه', 'ؤ' => 'و',
-        'إ' | 'أ' => 'ا', '\u{0640}' => '\0',
+        '\u{64a}' => '\u{6cc}', '\u{643}' => '\u{6a9}', '\u{629}' => '\u{647}', '\u{624}' => '\u{648}',
+        '\u{625}' | '\u{623}' => '\u{627}', '\u{0640}' => '\0',
         c => c,
     }).filter(|c| *c != '\0').collect::<String>().to_lowercase()
 }
@@ -314,14 +314,14 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// Basic spellcheck: embedded common-word lists + caller
-/// dictionary keys. Unknown words get edit-distance <=2
+/// Basic spellcheck: embedded English common-word list + caller
+/// dictionary keys/values (the external-data hook for any other
+/// language; no Arabic-script word list is compiled in). Unknown words get edit-distance <=2
 /// suggestions. Capitalised en words (names) are skipped.
 pub fn spellcheck_cues(
     cues: &[SubCue], lang: &str, dictionary: &BTreeMap<String, String>,
 ) -> Vec<SpellIssue> {
     let mut known: BTreeSet<String> = BTreeSet::new();
-    if lang != "en" { known.extend(FA_WORDS.split_whitespace().map(normalize_word)); }
     if lang != "fa" { known.extend(EN_WORDS.split_whitespace().map(normalize_word)); }
     known.extend(dictionary.keys().map(|k| normalize_word(k)));
     known.extend(dictionary.values().flat_map(|v| tokens(v)).map(|t| normalize_word(&t)));
@@ -566,10 +566,9 @@ pub fn run_subtitle_edit(req: &SubtitleEditRequest) -> Result<SubtitleEditResult
     })
 }
 
-// Basic common-word lists (labelled basic; caller dictionary
-// extends them). Not a full dictionary.
+// Basic English common-word list (labelled basic; caller
+// dictionary extends it for other languages). Not a full dictionary.
 const EN_WORDS: &str = "the of and a to in is you that it he was for on are as with his they i at be this have from or one had by word but not what all were we when your can said there use an each which she do how their if will up other about out many then them these so some her would make like him into time has look two more write go see number no way could people my than first water been call who oil its now find long down day did get come made may part over new sound take only little work know place year live me back give most very after thing our just name good sentence man think say great where help through much before line right too mean old any same tell boy follow came want show also around form three small set put end does another well large must big even such because turn here why ask went men read need land different home us move try kind hand picture again change off play spell air away animal house point page letter mother answer found study still learn should world high every near add food between own below country plant last school father keep tree never start city earth eye light thought head under story saw left few while along might close something seem next hard open example begin life always those both paper together got group often run hello world welcome today video channel subscribe thanks please yes no ok good morning night friend friends family love happy new year time day people way man woman child world life hand part place case week company system program question work government number point home water room mother area money story fact month lot right study book eye job word business issue side kind head house service friend father power hour game line end member law car city community name team minute idea body information back parent face others level office door health person art war history party result change morning reason research girl moment air teacher force education";
-const FA_WORDS: &str = "و در به از که این را با است برای آن یک می شود شده بود خواهد کرد کند کنند شده است هست هستند بود بودند باشد باشند نیست نمی شود شد می کنم می کنی می کند می کنیم می کنید می کنند کردم کردی کردیم کردید کردند دارم داری دارد داریم دارید دارند داشتم سلام دنیا خوش آمدید امروز ویدیو کانال ممنون لطفا بله نه خوب صبح شب دوست دوستان خانواده عشق خوشحال جدید سال زمان روز مردم راه مرد زن بچه جهان زندگی دست بخش جا هفته شرکت سیستم برنامه سوال کار دولت شماره نکته خانه آب اتاق مادر منطقه پول داستان ماه خیلی درست مطالعه کتاب چشم شغل کلمه تجارت موضوع سمت نوع سر خدمت پدر قدرت ساعت بازی خط پایان عضو قانون ماشین شهر جامعه نام تیم دقیقه ایده بدن اطلاعات برگشت والدین صورت دیگران سطح دفتر در سلامت شخص هنر جنگ تاریخ حزب نتیجه تغییر صبح دلیل تحقیق دختر لحظه هوا معلم نیرو آموزش علی استودیو فیلم تدوین زیرنویس صدا تصویر رنگ نور حرکت دوربین صحنه گفتگو آموزش یادگیری زبان فارسی دری افغانستان کابل هرات مزار قندهار جلال آباد غزنی بامیان بدخشان تخار کندز بلخ ننگرهار هلمند فراه نیمروز بادغیس فاریاب جوزجان سرپل سمنگان بغلان پروان کاپیسا پنجشیر لوگر پکتیا پکتیکا خوست لغمان کنر نورستان دایکندی ارزگان زابل غور میدان وردک این آن چه چرا چگونه کی کجا کدام چقدر چند همه هر هیچ بعضی دیگر همان همین اول دوم سوم آخر قبل بعد حالا امروز فردا دیروز امشب امسال همیشه هرگز گاهی شاید باید می خواهم می خواهی می خواهد خواستن توانستن دانستن گفتن دیدن آمدن رفتن گرفتن دادن خوردن نوشیدن خوابیدن نشستن ایستادن دویدن خندیدن گریه کردن فکر کردن باور داشتن دوست داشتن زندگی کردن کار کردن بازی کردن خواندن نوشتن شنیدن حرف زدن نگاه کردن";
 
 #[cfg(test)]
 mod tests {
@@ -611,16 +610,20 @@ mod tests {
 
     #[test]
     fn spellcheck_and_translate() {
-        let cues = vec![cue(0, 2000, "helo world"), cue(2000, 4000, "سلام دنیا")];
-        let issues = spellcheck_cues(&cues, "auto", &BTreeMap::new());
+        let cues = vec![cue(0, 2000, "helo world"), cue(2000, 4000, "\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}")];
+        // Non-English words are known only via the caller dictionary
+        // (external-data hook); nothing Arabic-script is compiled in.
+        let mut ext = BTreeMap::new();
+        ext.insert("hello world".to_string(), "\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}".to_string());
+        let issues = spellcheck_cues(&cues, "auto", &ext);
         assert!(issues.iter().any(|i| i.word == "helo"
             && i.suggestions.iter().any(|s| s == "hello")));
-        assert!(!issues.iter().any(|i| i.word == "سلام"));
+        assert!(!issues.iter().any(|i| i.word == "\u{633}\u{644}\u{627}\u{645}"));
         let mut cues2 = vec![cue(0, 2000, "hello world friend")];
         let mut dict = BTreeMap::new();
-        dict.insert("hello world".to_string(), "سلام دنیا".to_string());
+        dict.insert("hello world".to_string(), "\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}".to_string());
         let un = translate_cues(&mut cues2, &dict);
-        assert_eq!(cues2[0].text, "سلام دنیا friend");
+        assert_eq!(cues2[0].text, "\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627} friend");
         assert_eq!(un, vec!["friend".to_string()]);
     }
 

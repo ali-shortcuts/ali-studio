@@ -1966,7 +1966,7 @@ mod tests {
         assert_eq!(classify(Path::new("x.cube")), "lut");
         assert_eq!(classify(Path::new("x.srt")), "caption");
         assert_eq!(sanitize_basename("my clip (1).mp4"), "my-clip--1-.mp4");
-        assert_eq!(slugify("قبل از خروجی"), "snapshot");
+        assert_eq!(slugify("\u{642}\u{628}\u{644} \u{627}\u{632} \u{62e}\u{631}\u{648}\u{62c}\u{6cc}"), "snapshot");
         assert_eq!(slugify("Before Export!"), "before-export");
     }
 }

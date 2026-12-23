@@ -1738,7 +1738,7 @@ pub fn tools_list() -> Value {
         rf("piskel", "Piskel (Rust-form workflow shape, NOT a port; Apache-2.0): sprite layers/frames as data, frame-sequence clip -> review -> export plan -> deliver. Pixel drawing/rasterisation, GIF encoding, spritesheet rendering, .piskel import/export and transcribe stay Unsupported.", json!({"title": {"type": "string", "description": "Request field title (see demo spec)."}, "description": {"type": "string", "description": "Request field description (see demo spec)."}, "width": {"type": "number", "description": "Request field width (see demo spec)."}, "height": {"type": "number", "description": "Request field height (see demo spec)."}, "fps": {"type": "number", "description": "Request field fps (see demo spec)."}, "onion_skin": {"type": "boolean", "description": "Request field onion_skin (see demo spec)."}, "layers": {"type": "array", "description": "Request field layers (see demo spec)."}, "preview_at_ms": {"type": "array", "description": "Request field preview_at_ms (see demo spec)."}, "review_scores": {"type": "array", "description": "Request field review_scores (see demo spec)."}, "export": {"type": "object", "description": "Request field export (see demo spec)."}, "measured_ms": {"type": "number", "description": "Request field measured_ms (see demo spec)."}, "execute_real": {"type": "boolean", "description": "Run real engine stages (probe/scene-detect/silence-trim/caption-from-SRT/loudness/export/verify) on source_path instead of plan-only; delivery measured from exported file."}, "work_dir": {"type": "string", "description": "Scratch dir for real stage artifacts (execute_real)."}, "output_path": {"type": "string", "description": "Final export path (execute_real)."}, "srt_path": {"type": "string", "description": "Caller-supplied SRT for transcript/caption (execute_real)."}, "overlay_text": {"type": "string", "description": "Caller overlay text (execute_real)."}, "execute_real": {"type": "boolean", "description": "Opt-in real render via ffmpeg (default false = plan only). Caller media: real_frames (animation stills {path,duration_ms}) or real_clips ({source,start_ms,end_ms} + real_transitions {kind,duration_ms}, xfade) or source_path rendered whole; result carries real_output measured from file."}, "source_path": {"type": "string", "description": "Caller media path (execute_real)."}, "output_path": {"type": "string", "description": "Output MP4 file (execute_real)."}, "work_dir": {"type": "string", "description": "Scratch/output dir (execute_real)."}, "real_frames": {"type": "array", "description": "Caller frame stills [{path, duration_ms}] (execute_real)."}, "real_clips": {"type": "array", "description": "Caller clip ranges [{source, start_ms, end_ms}] (execute_real)."}, "real_transitions": {"type": "array", "description": "Per-boundary transitions [{kind: cut|cross_dissolve|wipe|slide|fade_black, duration_ms}] via xfade (execute_real)."}, "audio_path": {"type": "string", "description": "Caller audio for frame sequences, loudnorm -14 LUFS (execute_real)."}, "real_width": {"type": "number", "description": "Render width (execute_real)."}, "real_height": {"type": "number", "description": "Render height (execute_real)."}, "real_vertical": {"type": "boolean", "description": "Render vertical 1080x1920 (execute_real)."}, "real_effects": {"type": "array", "description": "Validated render effects [{kind: eq|hue|blur|sharpen|vignette|chromakey(+background_path plate)|crop|zoom|fade_in|fade_out|volume|brightness_keyframes|zoom_keyframes|zoompan|opacity_keyframes|eq_bands|compressor|reverb|denoise, ...params}] (execute_real; unknown/out-of-range refused input)."}}), &[]),
         rf("libresprite", "LibreSprite (Rust-form workflow shape, NOT a port; GPL reference only): sprite cel grid, per-frame durations, tags with direction -> review -> export plan -> deliver. Rendering, .ase import/export, pixel drawing, scripting and transcribe stay Unsupported.", json!({"name": {"type": "string", "description": "Request field name (see demo spec)."}, "canvas_width": {"type": "number", "description": "Request field canvas_width (see demo spec)."}, "canvas_height": {"type": "number", "description": "Request field canvas_height (see demo spec)."}, "colour_mode": {"type": "string", "description": "Request field colour_mode (see demo spec)."}, "fps_hint": {"type": "number", "description": "Request field fps_hint (see demo spec)."}, "frames_ms": {"type": "array", "description": "Request field frames_ms (see demo spec)."}, "layers": {"type": "array", "description": "Request field layers (see demo spec)."}, "tags": {"type": "array", "description": "Request field tags (see demo spec)."}, "palette": {"type": "array", "description": "Request field palette (see demo spec)."}, "sample_ms": {"type": "array", "description": "Request field sample_ms (see demo spec)."}, "tag_samples": {"type": "array", "description": "Request field tag_samples (see demo spec)."}, "review_score": {"type": "number", "description": "Request field review_score (see demo spec)."}, "preset": {"type": "string", "description": "Request field preset (see demo spec)."}, "upscale": {"type": "number", "description": "Request field upscale (see demo spec)."}, "sheet_columns": {"type": "number", "description": "Request field sheet_columns (see demo spec)."}, "measured_ms": {"type": "number", "description": "Request field measured_ms (see demo spec)."}, "execute_real": {"type": "boolean", "description": "Run real engine stages (probe/scene-detect/silence-trim/caption-from-SRT/loudness/export/verify) on source_path instead of plan-only; delivery measured from exported file."}, "work_dir": {"type": "string", "description": "Scratch dir for real stage artifacts (execute_real)."}, "output_path": {"type": "string", "description": "Final export path (execute_real)."}, "srt_path": {"type": "string", "description": "Caller-supplied SRT for transcript/caption (execute_real)."}, "overlay_text": {"type": "string", "description": "Caller overlay text (execute_real)."}, "execute_real": {"type": "boolean", "description": "Opt-in real render via ffmpeg (default false = plan only). Caller media: real_frames (animation stills {path,duration_ms}) or real_clips ({source,start_ms,end_ms} + real_transitions {kind,duration_ms}, xfade) or source_path rendered whole; result carries real_output measured from file."}, "source_path": {"type": "string", "description": "Caller media path (execute_real)."}, "output_path": {"type": "string", "description": "Output MP4 file (execute_real)."}, "work_dir": {"type": "string", "description": "Scratch/output dir (execute_real)."}, "real_frames": {"type": "array", "description": "Caller frame stills [{path, duration_ms}] (execute_real)."}, "real_clips": {"type": "array", "description": "Caller clip ranges [{source, start_ms, end_ms}] (execute_real)."}, "real_transitions": {"type": "array", "description": "Per-boundary transitions [{kind: cut|cross_dissolve|wipe|slide|fade_black, duration_ms}] via xfade (execute_real)."}, "audio_path": {"type": "string", "description": "Caller audio for frame sequences, loudnorm -14 LUFS (execute_real)."}, "real_width": {"type": "number", "description": "Render width (execute_real)."}, "real_height": {"type": "number", "description": "Render height (execute_real)."}, "real_vertical": {"type": "boolean", "description": "Render vertical 1080x1920 (execute_real)."}, "real_effects": {"type": "array", "description": "Validated render effects [{kind: eq|hue|blur|sharpen|vignette|chromakey(+background_path plate)|crop|zoom|fade_in|fade_out|volume|brightness_keyframes|zoom_keyframes|zoompan|opacity_keyframes|eq_bands|compressor|reverb|denoise, ...params}] (execute_real; unknown/out-of-range refused input)."}}), &[]),
         rf("pipeline", "Ali Studio smart pipeline (one unified tool, one smart pipeline): goal + measured inputs -> deterministic route() plan (labelled deterministic-rule decisions, no fake AI scoring) -> stage DAG with checkpoints/events -> review gate -> receipt. Judgement calls are agent decision requests; refused stages (transcription without weights, generation, paid services) stay Unsupported; delivery without measurement is NotMeasured.", json!({"goal": {"type": "string", "description": "Request field goal (see demo spec)."}, "preset": {"type": "string", "description": "Request field preset (see demo spec)."}, "source_path": {"type": "string", "description": "Request field source_path (see demo spec)."}, "duration_ms": {"type": "number", "description": "Request field duration_ms (see demo spec)."}, "width": {"type": "number", "description": "Request field width (see demo spec)."}, "height": {"type": "number", "description": "Request field height (see demo spec)."}, "fps": {"type": "number", "description": "Request field fps (see demo spec)."}, "speech_ratio_permille": {"type": "number", "description": "Request field speech_ratio_permille (see demo spec)."}, "scene_count": {"type": "number", "description": "Request field scene_count (see demo spec)."}, "has_transcript": {"type": "boolean", "description": "Request field has_transcript (see demo spec)."}, "transcript_words": {"type": "number", "description": "Request field transcript_words (see demo spec)."}, "transcribe_weights_available": {"type": "boolean", "description": "Request field transcribe_weights_available (see demo spec)."}, "has_music_track": {"type": "boolean", "description": "Request field has_music_track (see demo spec)."}, "review_rounds": {"type": "array", "description": "Request field review_rounds (see demo spec)."}, "measured_ms": {"type": "number", "description": "Request field measured_ms (see demo spec)."}, "execute_real": {"type": "boolean", "description": "Run real engine stages (probe/scene-detect/silence-trim/caption-from-SRT/loudness/export/verify) on source_path instead of plan-only; delivery measured from exported file."}, "work_dir": {"type": "string", "description": "Scratch dir for real stage artifacts (execute_real)."}, "output_path": {"type": "string", "description": "Final export path (execute_real)."}, "srt_path": {"type": "string", "description": "Caller-supplied SRT for transcript/caption (execute_real)."}, "overlay_text": {"type": "string", "description": "Caller overlay text (execute_real)."}}), &[]),
-        rf("decorate", "Titles/subtitles/watermark/stabilize/speed-ramp stage over caller media: lower-third + intro/outro cards + animated text (drawtext fade/slide, caller font_path e.g. Vazirmatn), watermark/logo overlay (position/opacity), SRT->ASS subtitle styles (outline|boxed|karaoke, libass burn or labelled drawtext fallback), stabilization (vidstab two-pass when available else deshake, labelled), speed-ramp keyframes (piecewise-constant segments). Result measured from file with applied[] labels; unknown/out-of-range refused input; transcribe never invented.",
+        rf("decorate", "Titles/subtitles/watermark/stabilize/speed-ramp stage over caller media: lower-third + intro/outro cards + animated text (drawtext fade/slide, caller font_path e.g. a fa/ps font file), watermark/logo overlay (position/opacity), SRT->ASS subtitle styles (outline|boxed|karaoke, libass burn or labelled drawtext fallback), stabilization (vidstab two-pass when available else deshake, labelled), speed-ramp keyframes (piecewise-constant segments). Result measured from file with applied[] labels; unknown/out-of-range refused input; transcribe never invented.",
             json!({
                 "source_path": str_prop("Caller media path."),
                 "output_path": str_prop("Output MP4 path (must differ from source)."),
@@ -1885,7 +1885,7 @@ pub fn tools_list() -> Value {
                 "max_gap_ms": num_prop("filler-remove: cut inter-word gaps longer than this ms."),
                 "remove_fillers": bool_prop("filler-remove: remove en/fa filler words (default true)."),
             }), &["action"]),
-        rf("vector-motion", "Native Rust vector/motion renderer (no browser): action=svg renders an SVG subset (shapes/path/gradients/text/SMIL animate) to MP4 or PNG; action=lottie renders a Lottie JSON subset (shape/solid/null/text/precomp layers, animated transforms/paths/colours, bezier easing); action=text renders animated text with bundled Vazirmatn + Persian shaping (fade|slide|typewriter|pop|wave). Unsupported features are named in the result, never faked.",
+        rf("vector-motion", "Native Rust vector/motion renderer (no browser): action=svg renders an SVG subset (shapes/path/gradients/text/SMIL animate) to MP4 or PNG; action=lottie renders a Lottie JSON subset (shape/solid/null/text/precomp layers, animated transforms/paths/colours, bezier easing); action=text renders animated text with bundled Liberation Sans (Latin) + fa/ps shaping (caller font_path for fa/ps glyphs) (fade|slide|typewriter|pop|wave). Unsupported features are named in the result, never faked.",
             json!({
                 "action": str_prop("svg | lottie | text."),
                 "source": str_prop("Input .svg/.json file (svg/lottie)."),
@@ -1901,9 +1901,9 @@ pub fn tools_list() -> Value {
                 "effect": str_prop("Text effect fade|slide|typewriter|pop|wave|none."),
                 "color": str_prop("Text colour."),
                 "font_size": num_prop("Text size px (default auto-fit)."),
-                "font_path": str_prop("Caller font file (default bundled Vazirmatn)."),
+                "font_path": str_prop("Caller font file (default bundled Liberation Sans)."),
             }), &["action", "output"]),
-        rf("scene-3d", "Native Rust software 3D renderer (no GPU/browser): action=obj renders Wavefront OBJ (+.mtl diffuse; textures named unsupported), action=gltf renders a glTF 2.0 subset (.gltf/.glb meshes, node hierarchy, baseColorFactor; skins/animations/textures named unsupported), action=text extrudes glyph outlines (bundled Vazirmatn, fa shaping), action=cube built-in coloured cube. Z-buffer rasteriser, flat|lambert shading, orbit camera keyframes, ground shadow, wireframe. Output MP4 or PNG, ffprobe-verified.",
+        rf("scene-3d", "Native Rust software 3D renderer (no GPU/browser): action=obj renders Wavefront OBJ (+.mtl diffuse; textures named unsupported), action=gltf renders a glTF 2.0 subset (.gltf/.glb meshes, node hierarchy, baseColorFactor; skins/animations/textures named unsupported), action=text extrudes glyph outlines (bundled Liberation Sans; fa/ps shaped, caller font_path for fa/ps glyphs), action=cube built-in coloured cube. Z-buffer rasteriser, flat|lambert shading, orbit camera keyframes, ground shadow, wireframe. Output MP4 or PNG, ffprobe-verified.",
             json!({
                 "action": str_prop("obj | gltf | text | cube."),
                 "source": str_prop("Input .obj/.gltf/.glb file (obj/gltf)."),
@@ -1918,7 +1918,7 @@ pub fn tools_list() -> Value {
                 "background_bottom": str_prop("Background bottom colour (gradient)."),
                 "color": str_prop("Model base colour (cube/text/default material)."),
                 "depth": num_prop("Text extrusion depth in em (default 0.35)."),
-                "font_path": str_prop("Caller font file (default bundled Vazirmatn)."),
+                "font_path": str_prop("Caller font file (default bundled Liberation Sans)."),
                 "shading": str_prop("flat | lambert."),
                 "orbit": bool_prop("Default full 360 orbit (default true; ignored with camera_keys)."),
                 "azimuth_deg": num_prop("Start azimuth degrees (default -35)."),
@@ -2031,7 +2031,7 @@ pub fn tools_list() -> Value {
                 "transcript": str_prop("Caller transcript text (draft)."),
                 "transcript_path": str_prop("Transcript file (draft)."),
                 "language": str_prop("fa | en | auto (default auto)."),
-                "font_path": str_prop("Font file e.g. Vazirmatn (optional)."),
+                "font_path": str_prop("Font file e.g. a fa/ps font file (optional)."),
                 "width": num_prop("Source-less safe-zone canvas width (0 = 1080)."),
                 "height": num_prop("Source-less safe-zone canvas height (0 = 1920)."),
                 "at_ms": num_prop("Safe-zone still / first thumbnail time ms."),
@@ -2430,19 +2430,78 @@ async fn call_tool(
     name: &str,
     args: &Value,
 ) -> (Value, bool) {
-    let name = short_name(name);
-    if !TOOL_NAMES.contains(&name) {
-        let e = VideoError::Unsupported(format!(
-            "unknown tool {name:?} — implemented tools: {}",
-            TOOL_NAMES.join(", ")
-        ));
-        return (error_content(&e), true);
-    }
-    let out = dispatch(engine, name, args).await;
-    match out {
+    match dispatch_tool(engine, name, args).await {
         Ok(v) => (v, false),
         Err(e) => (error_content(&e), true),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Public embeddable dispatch API.
+//
+// The MCP stdio server above is one consumer of `dispatch`; embedders
+// that link this crate in-process (e.g. the unified native tool) need
+// the same per-tool routing without hijacking stdin/stdout. These
+// three functions are that entry point. They add no new tool logic:
+// every name in `TOOL_NAMES` routes to the exact same `dispatch` arm
+// the MCP server uses, with the same arguments shape (`tools/list`
+// inputSchema; flat fields, `spec`, or `spec_file` for rust-form
+// tools) and the same structured `VideoError` failures. A tool being
+// dispatchable means it is *routed*; individual tools can still
+// refuse honestly at runtime (missing ffmpeg/external tool, invalid
+// input, unsupported option) — that refusal is the tool's real
+// result, not a dispatch failure.
+// ---------------------------------------------------------------------------
+
+/// True when `name` (bare `probe` or wire `ali-studio/probe`) is one
+/// of the [`TOOL_NAMES`] routed by [`dispatch_tool`].
+pub fn is_dispatchable_tool(name: &str) -> bool {
+    TOOL_NAMES.contains(&short_name(name))
+}
+
+/// Dispatch one tool by name, in-process. `name` may be bare
+/// (`"probe"`) or wire form (`"ali-studio/probe"`); `args` is the
+/// tool's arguments object exactly as in an MCP `tools/call`.
+/// Unknown names fail with `VideoError::Unsupported` (kind
+/// `unsupported` via [`error_kind`]) — never a panic.
+pub async fn dispatch_tool(
+    engine: &FfmpegEngine,
+    name: &str,
+    args: &Value,
+) -> Result<Value, VideoError> {
+    let name = short_name(name);
+    if !TOOL_NAMES.contains(&name) {
+        return Err(VideoError::Unsupported(format!(
+            "unknown tool {name:?} — implemented tools: {}",
+            TOOL_NAMES.join(", ")
+        )));
+    }
+    dispatch(engine, name, args).await
+}
+
+/// Synchronous form of [`dispatch_tool`] for embedders with no async
+/// runtime of their own: builds a small multi-thread tokio runtime
+/// (dispatch arms use `spawn_blocking` + timeouts), runs the one
+/// call, and drops the runtime. Must NOT be called from inside an
+/// existing tokio runtime — that is refused with
+/// `VideoError::Unsupported` instead of panicking in `block_on`;
+/// async callers use [`dispatch_tool`] directly.
+pub fn dispatch_tool_blocking(name: &str, args: &Value) -> Result<Value, VideoError> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(VideoError::Unsupported(
+            "dispatch_tool_blocking called inside a tokio runtime; use dispatch_tool().await"
+                .into(),
+        ));
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .map_err(|e| {
+            VideoError::EngineUnavailable(format!("cannot start dispatch runtime: {e}"))
+        })?;
+    let engine = FfmpegEngine;
+    runtime.block_on(dispatch_tool(&engine, name, args))
 }
 
 async fn dispatch(
@@ -4503,7 +4562,7 @@ mod tests {
     fn tool_schemas_match_draft_required_fields() {
         // Cross-check against the draft file the schemas were ported
         // from: same 10 names, same required fields per tool.
-        let draft = include_str!("../../../work/skills-port/mcp-tools.json");
+        let draft = include_str!("../tests/fixtures/mcp-tools.json");
         let draft_v: Value = serde_json::from_str(draft).unwrap();
         let draft_tools = draft_v["tools"].as_array().unwrap();
         assert_eq!(draft_tools.len(), 10);
@@ -4573,6 +4632,84 @@ mod tests {
         assert_eq!(result["error"]["kind"], "unsupported");
     }
 
+    // --- public embeddable dispatch API ---
+
+    #[test]
+    fn public_dispatch_covers_whole_catalogue() {
+        assert_eq!(TOOL_NAMES.len(), 179);
+        for short in TOOL_NAMES {
+            assert!(is_dispatchable_tool(short), "{short} not dispatchable");
+            assert!(
+                is_dispatchable_tool(&tool_wire_name(short)),
+                "ali-studio/{short} not dispatchable"
+            );
+        }
+        assert!(!is_dispatchable_tool("nope"));
+        assert!(!is_dispatchable_tool("ali-studio/nope"));
+        assert!(!is_dispatchable_tool(""));
+    }
+
+    #[tokio::test]
+    async fn public_dispatch_unknown_tool_is_unsupported_not_panic() {
+        let engine = FfmpegEngine;
+        let err = dispatch_tool(&engine, "ali-studio/nope", &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error_kind(&err), "unsupported");
+    }
+
+    #[test]
+    fn public_dispatch_blocking_runs_real_tools() {
+        // Cheap, filesystem-only tools with caller-supplied temp paths:
+        // proves the blocking entry routes into real dispatch arms
+        // without ffmpeg or touching the user's real settings/plugins.
+        let dir = std::env::temp_dir().join(format!(
+            "ali-studio-dispatch-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        let r = dispatch_tool_blocking(
+            "ali-studio/templates",
+            &json!({ "action": "list", "dir": dir_s }),
+        )
+        .expect("templates list dispatch");
+        assert_eq!(r["tool"], "ali-studio/templates");
+        assert_eq!(r["status"], "ok");
+
+        let settings_path = dir.join("settings.json").to_string_lossy().into_owned();
+        let r = dispatch_tool_blocking(
+            "settings",
+            &json!({ "action": "path", "settings_path": settings_path }),
+        )
+        .expect("settings path dispatch");
+        assert_eq!(r["tool"], "ali-studio/settings");
+        assert_eq!(r["result"]["path"], settings_path);
+
+        let presets_path = dir.join("presets.json").to_string_lossy().into_owned();
+        let r = dispatch_tool_blocking(
+            "ali-studio/presets",
+            &json!({ "action": "list", "presets_path": presets_path }),
+        )
+        .expect("presets list dispatch");
+        assert_eq!(r["tool"], "ali-studio/presets");
+        assert_eq!(r["status"], "ok");
+
+        let err = dispatch_tool_blocking("ali-studio/nope", &json!({})).unwrap_err();
+        assert_eq!(error_kind(&err), "unsupported");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn public_dispatch_blocking_refused_inside_runtime() {
+        // Must refuse honestly instead of panicking in block_on.
+        let err = dispatch_tool_blocking("ali-studio/templates", &json!({ "action": "list" }))
+            .unwrap_err();
+        assert_eq!(error_kind(&err), "unsupported");
+    }
+
     #[tokio::test]
     async fn call_before_initialize_is_enforced_by_handler() {
         let engine = FfmpegEngine;
@@ -4630,7 +4767,7 @@ mod tests {
         // The Agent U demo spec, embedded at compile time so the test
         // does not depend on the server's cwd.
         let spec: Value = serde_json::from_str(include_str!(
-            "../../../work/merge-rust-form-4/demo/rank-clips.json"
+            "../tests/fixtures/rank-clips.json"
         ))
         .unwrap();
         let engine = FfmpegEngine;
@@ -4703,7 +4840,7 @@ mod tests {
         // The Agent T demo spec declares no eligibility: the licence
         // gate must refuse unsupported, never render.
         let spec: Value = serde_json::from_str(include_str!(
-            "../../../work/merge-rust-form-3/demo/remotion-no-eligibility.json"
+            "../tests/fixtures/remotion-no-eligibility.json"
         ))
         .unwrap();
         let engine = FfmpegEngine;
@@ -4750,7 +4887,7 @@ mod tests {
         // The Agent W demo spec, embedded at compile time so the test
         // does not depend on the server's cwd.
         let spec: Value = serde_json::from_str(include_str!(
-            "../../../work/merge-rust-form-5/demo/montage.json"
+            "../tests/fixtures/montage.json"
         ))
         .unwrap();
         let engine = FfmpegEngine;
@@ -4777,7 +4914,7 @@ mod tests {
         // the session but honestly refused by the timeline — recorded
         // in timeline_refused, never fatal, and the run still delivers.
         let spec: Value = serde_json::from_str(include_str!(
-            "../../../work/merge-rust-form-5/demo/chatcut.json"
+            "../tests/fixtures/chatcut.json"
         ))
         .unwrap();
         let engine = FfmpegEngine;

@@ -1,0 +1,444 @@
+{
+ "counts": {
+  "PASS": 52,
+  "FAIL": 0,
+  "GAP": 35
+ },
+ "results": [
+  {
+   "tier": "PASS",
+   "name": "help lists all 15 commands",
+   "detail": "exit=0"
+  },
+  {
+   "tier": "PASS",
+   "name": "bare invocation prints help, exit 0",
+   "detail": ""
+  },
+  {
+   "tier": "GAP",
+   "name": "--version",
+   "detail": "unknown command, exit=0 (want 'unified v0.1', exit 0)"
+  },
+  {
+   "tier": "GAP",
+   "name": "unknown command exit code",
+   "detail": "exit=0 (want 2 for scripts/agents)"
+  },
+  {
+   "tier": "GAP",
+   "name": "chat --help",
+   "detail": "flag swallowed as prompt: '[builtin-echo] [echo via builtin-echo] --help'"
+  },
+  {
+   "tier": "PASS",
+   "name": "doctor --json parses, exit 0/1",
+   "detail": "exit=1 keys=['checks', 'config_source', 'exit_code', 'exit_meaning', 'lang', 'summary']"
+  },
+  {
+   "tier": "PASS",
+   "name": "doctor --lang=fa",
+   "detail": "exit=1 chars=3977"
+  },
+  {
+   "tier": "PASS",
+   "name": "config init writes template",
+   "detail": "\u0641\u0627\u06cc\u0644 /home/hatch/workspace/projects/unified-rust/tests-live/wave10-cli/.run/home-r2ldoo8b/"
+  },
+  {
+   "tier": "PASS",
+   "name": "config validate (template)",
+   "detail": "exit=0 \u06a9\u0627\u0646\u0641\u06cc\u06af \u0633\u0627\u0644\u0645 \u0627\u0633\u062a (0 \u0647\u0634\u062f\u0627\u0631) \u2014 /home/hatch/workspace/projects/unified-rus"
+  },
+  {
+   "tier": "PASS",
+   "name": "config show is JSON",
+   "detail": "exit=0"
+  },
+  {
+   "tier": "PASS",
+   "name": "config path",
+   "detail": "unified.json (\u0647\u0646\u0648\u0632 \u0633\u0627\u062e\u062a\u0647 \u0646\u0634\u062f\u0647 \u2014 \u0627\u062c\u0631\u0627 \u06a9\u0646\u06cc\u062f: unified config init)"
+  },
+  {
+   "tier": "PASS",
+   "name": "config validate rejects bad JSON with exit 2",
+   "detail": "exit=2"
+  },
+  {
+   "tier": "PASS",
+   "name": "status JSON sections",
+   "detail": "sections=['gateway', 'media', 'news', 'orchestration', 'scanner', 'website'] media_tools=179"
+  },
+  {
+   "tier": "PASS",
+   "name": "sites lists 8, mapped subset labelled",
+   "detail": "mapped=['duckai', 'gemma', 'deepseek'] unmapped=['g4f', 'askai', 't3-chat', 'infinall', 'arena']"
+  },
+  {
+   "tier": "PASS",
+   "name": "chat one-shot (echo provider)",
+   "detail": "[builtin-echo] [echo via builtin-echo] salam wave10"
+  },
+  {
+   "tier": "GAP",
+   "name": "chat with no prompt",
+   "detail": "exit=0 out='[builtin-echo] [echo via builtin-echo]' (want usage error exit 2)"
+  },
+  {
+   "tier": "GAP",
+   "name": "chat --model=",
+   "detail": "flag echoed as prompt text: '[builtin-echo] [echo via builtin-echo] --model=echo-1 hi'"
+  },
+  {
+   "tier": "GAP",
+   "name": "chat reads stdin",
+   "detail": "stdin ignored, out='[builtin-echo] [echo via builtin-echo]'"
+  },
+  {
+   "tier": "PASS",
+   "name": "dag-demo runs plan/build/check",
+   "detail": "dag result: Ok(())"
+  },
+  {
+   "tier": "PASS",
+   "name": "media-tools catalogue",
+   "detail": "179 media tools (native ali-studio crate, 179 dispatchable in-process) listed=179"
+  },
+  {
+   "tier": "PASS",
+   "name": "media-call unknown tool = structured error, exit 1",
+   "detail": "exit=1 {\n  \"error\": {\n    \"kind\": \"unsupported\",\n    \"message\": \"unsupported in v0.1: unknown too"
+  },
+  {
+   "tier": "PASS",
+   "name": "media-call probe missing input = structured error",
+   "detail": "exit=1 {\n  \"error\": {\n    \"kind\": \"input\",\n    \"message\": \"input not found: /nonexistent-wave10.m"
+  },
+  {
+   "tier": "PASS",
+   "name": "media-call bad JSON exit 2",
+   "detail": "exit=2"
+  },
+  {
+   "tier": "PASS",
+   "name": "news-fetch loopback refused by SSRF guard",
+   "detail": "exit=1 news failed: fetcher: target blocked: ssrf: port 48027 is not permitted"
+  },
+  {
+   "tier": "GAP",
+   "name": "news-fetch offline/local proof path",
+   "detail": "no news-parse <file> CLI and no explicit --allow-local; success path needs a public feed or MCP news_parse"
+  },
+  {
+   "tier": "PASS",
+   "name": "news-fetch invalid URL fails nonzero",
+   "detail": "exit=1 news failed: missing scheme: not-a-url"
+  },
+  {
+   "tier": "PASS",
+   "name": "serve /health",
+   "detail": "{\"ok\":true,\"tool\":\"unified\",\"version\":\"0.1\"}"
+  },
+  {
+   "tier": "PASS",
+   "name": "serve /v1/models",
+   "detail": "http=200"
+  },
+  {
+   "tier": "PASS",
+   "name": "serve chat completions (non-stream)",
+   "detail": "http=200"
+  },
+  {
+   "tier": "PASS",
+   "name": "serve chat stream:true SSE",
+   "detail": "http=200 frames=5"
+  },
+  {
+   "tier": "PASS",
+   "name": "serve /v1/messages (Anthropic shape)",
+   "detail": "http=200 {\"content\":[{\"text\":\"[echo via builtin-echo] anthropic shape\",\"type\":\""
+  },
+  {
+   "tier": "GAP",
+   "name": "serve /v1/embeddings",
+   "detail": "http=400 {\"error\":{\"code\":\"embedding_not_supported\",\"message\":\"model echo-1 does not support embedd"
+  },
+  {
+   "tier": "PASS",
+   "name": "console HTML served",
+   "detail": "http=200 chars=18523"
+  },
+  {
+   "tier": "PASS",
+   "name": "admin without token rejected",
+   "detail": "http=401"
+  },
+  {
+   "tier": "PASS",
+   "name": "admin-token show (value not printed)",
+   "detail": "exit=0 token_len=64"
+  },
+  {
+   "tier": "PASS",
+   "name": "admin-token path",
+   "detail": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-cli/.run/home-r2ldoo8b/admin"
+  },
+  {
+   "tier": "PASS",
+   "name": "admin /admin/status with token",
+   "detail": "http=200 chars=1402"
+  },
+  {
+   "tier": "PASS",
+   "name": "admin /admin/models with token",
+   "detail": "http=200 chars=266"
+  },
+  {
+   "tier": "PASS",
+   "name": "admin /admin/usage with token",
+   "detail": "http=200 chars=2776"
+  },
+  {
+   "tier": "PASS",
+   "name": "admin /admin/ledger?group=model with token",
+   "detail": "http=200 chars=953"
+  },
+  {
+   "tier": "PASS",
+   "name": "admin /admin/monitor/issues with token",
+   "detail": "http=200 chars=4765"
+  },
+  {
+   "tier": "PASS",
+   "name": "admin /admin/companion with token",
+   "detail": "http=200 chars=181"
+  },
+  {
+   "tier": "PASS",
+   "name": "admin /metrics with token",
+   "detail": "http=200 chars=4491"
+  },
+  {
+   "tier": "PASS",
+   "name": "scan 127.0.0.1 <serve-port>",
+   "detail": "exit=0 {\n  \"host\": \"127.0.0.1\",\n  \"resolved\": [\n    \"127.0.0.1\"\n  ],\n  \"ports\": [\n    {\n      \"port\": 57883,\n      \"o"
+  },
+  {
+   "tier": "GAP",
+   "name": "scan invalid ports rejected",
+   "detail": "exit=0 (invalid ports silently filtered today)"
+  },
+  {
+   "tier": "PASS",
+   "name": "tls-self-signed writes cert files",
+   "detail": "exit=0 files=['ca-key.pem', 'ca.pem', 'cert.pem', 'key.pem']"
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp initialize",
+   "detail": "exit=0"
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp tools/list core+meta",
+   "detail": "tools=17 ['unified_status', 'gateway_models', 'gateway_chat', 'website_sites', 'website_chat', 'website_snapshot', 'orchestration_verify', 'memory_remember', 'memory_recall', 'news_parse', 'news_fetch', 'scanner_scan', 'media_doctor', 'media_tools', 'unified_tool_search', 'unified_tool_describe', 'unified_tool_call']"
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp resources/list + prompts/list",
+   "detail": ""
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp call gateway_models",
+   "detail": "{\"id\": 5, \"jsonrpc\": \"2.0\", \"result\": {\"content\": [{\"text\": \"{\\\"data\\\":[{\\\"capabilities\\\":[\\\"chat\\\"],\\\"id\\\":\\\""
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp call gateway_chat",
+   "detail": "{\"id\": 6, \"jsonrpc\": \"2.0\", \"result\": {\"content\": [{\"text\": \"{\\\"provider\\\":\\\"builtin-echo\\\",\\\"text\\\":\\\"[echo v"
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp call website_sites",
+   "detail": "{\"id\": 7, \"jsonrpc\": \"2.0\", \"result\": {\"content\": [{\"text\": \"{\\\"sites\\\":[{\\\"id\\\":\\\"duckai\\\",\\\"mapped\\\":true,\\\""
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp call media_doctor",
+   "detail": "{\"id\": 8, \"jsonrpc\": \"2.0\", \"result\": {\"content\": [{\"text\": \"{\\\"dispatch_note\\\":\\\"catalogue, doctor and per-to"
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp call orchestration_verify",
+   "detail": "{\"id\": 9, \"jsonrpc\": \"2.0\", \"result\": {\"content\": [{\"text\": \"{\\\"failures\\\":[],\\\"ok\\\":true}\", \"type\": \"text\"}],"
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp call memory remember+recall",
+   "detail": "{\"id\": 11, \"jsonrpc\": \"2.0\", \"result\": {\"content\": [{\"text\": \"{\\\"memories\\\":[{\\\"category\\\":\\\"wave10\\\",\\\"source"
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp call news_parse",
+   "detail": "{\"id\": 12, \"jsonrpc\": \"2.0\", \"result\": {\"content\": [{\"text\": \"{\\\"items\\\":[{\\\"category\\\":\\\"general\\\",\\\"fetched_"
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp call unified_tool_search",
+   "detail": "{\"id\": 13, \"jsonrpc\": \"2.0\", \"result\": {\"content\": [{\"text\": \"{\\\"query\\\":\\\"trim video\\\",\\\"results\\\":[{\\\"arg_na"
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp call scanner_scan",
+   "detail": "{\"id\": 14, \"jsonrpc\": \"2.0\", \"result\": {\"content\": [{\"text\": \"{\\\"confidence\\\":0.43782349911420193,\\\"host\\\":\\\"1"
+  },
+  {
+   "tier": "PASS",
+   "name": "mcp bad profile exit 2",
+   "detail": "exit=2 mcp: unknown tool profile \"bogus\" (expected core|website|media|all)"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified version",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified models",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified providers",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified repl",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified agent hi",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified sessions list",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified memory recall x",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified monitor tail",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified usage",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified ledger",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified keys list",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified embed hi",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified website-chat duckai hi",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified companion status",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified news list",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified news-search kabul",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified scan-audit 127.0.0.1",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified media-doctor",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified media-search trim",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified tool list",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified verify done",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified templates",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified eval",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified completion bash",
+   "detail": "unknown command today"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified chat --stream hi",
+   "detail": "flag echoed as prompt text"
+  },
+  {
+   "tier": "GAP",
+   "name": "proposed: unified chat --json hi",
+   "detail": "flag echoed as prompt text"
+  },
+  {
+   "tier": "PASS",
+   "name": "proposed: unified status --json",
+   "detail": "accepted (already JSON; flag tolerated/ignored)"
+  },
+  {
+   "tier": "PASS",
+   "name": "proposed: unified sites --json",
+   "detail": "accepted (already JSON; flag tolerated/ignored)"
+  }
+ ]
+}

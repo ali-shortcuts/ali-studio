@@ -1,3 +1,74 @@
-/target
+# Build output (the local target tree is tens of gigabytes; never commit it)
+/target/
+**/.target/
+
+# Release packages are published as release assets, not committed to git
+/dist/
+*.tar.gz
+*.tgz
+*.zip
+*.msi
+*.dmg
+*.AppImage
+*.exe
+*.dll
+*.so
+*.dylib
+*.rlib
+*.rmeta
+*.o
+*.a
+
+# Local run state, scratch space and generated evidence/media.
+# evidence/ also contains local browser profiles (cookies / login data)
+# and token-named run files, so it must never be committed.
+/.tmp*/
+.tmp-build/
+.tmp-wave15/
+**/.unified/
+.unified/
+/evidence/
+/live-proof-media/
+tests-live/.run/
+tests-live/**/work/fixture-test-bin
+tests-live/**/work/checkpoint*.json
+**/one-browser-profile/
+**/*-browser-profile/
+**/__pycache__/
+*.pyc
 *.log
-ali-studio-pipeline-work/
+**/bugs.jsonl
+**/usage.jsonl
+
+# Generated media from live tests (source fixtures belong in crates/*/tests)
+tests-live/**/*.mp4
+tests-live/**/*.wav
+tests-live/**/*.png
+tests-live/**/*.jpg
+
+# Secrets and local credentials: never commit real values.
+# (.env.example, if one is ever added, is the only exception.)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+id_rsa*
+id_ed25519*
+credentials*.json
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~

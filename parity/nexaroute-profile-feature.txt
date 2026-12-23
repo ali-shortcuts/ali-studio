@@ -1,0 +1,38 @@
+goos: linux
+goarch: amd64
+pkg: github.com/ali-shortcuts/nexaroute/internal/feature
+cpu: AMD EPYC 9D25 126-Core Processor               
+BenchmarkExtractor_TinyChat-4    	   94281	     16554 ns/op
+BenchmarkExtractor_Coding-4      	   37492	     46937 ns/op
+BenchmarkExtractor_ToolHeavy-4   	   29720	     39893 ns/op
+BenchmarkExtractor_ScanLimit-4   	     480	   2129801 ns/op
+PASS
+ok  	github.com/ali-shortcuts/nexaroute/internal/feature	8.912s
+# Profile: `go test -run ^$ -bench . ./internal/feature/`
+
+3420 ms in all; 4% of it in the repository's own code.
+
+| Function | File | Total | Self | Calls | Unit | Ceiling |
+| --- | --- | ---: | ---: | ---: | --- | ---: |
+| `Extract` | `internal/feature/extractor.go:33` | 81% (2780 ms) | 60 ms | - | `internal/feature/` | 5.34x |
+| `BenchmarkExtractor_ScanLimit` | `internal/feature/bench_test.go:59` | 27% (920 ms) | 0 ms | - | - | 1.37x |
+| `analyzeLexical` | `internal/feature/extractor.go:630` | 26% (900 ms) | 60 ms | - | `internal/feature/` | 1.36x |
+| `BenchmarkExtractor_Coding` | `internal/feature/bench_test.go:30` | 22% (750 ms) | 0 ms | - | - | 1.28x |
+| `BenchmarkExtractor_TinyChat` | `internal/feature/bench_test.go:14` | 17% (570 ms) | 0 ms | - | - | 1.20x |
+| `containsAny` | `internal/feature/extractor.go:756` | 16% (550 ms) | 0 ms | - | `internal/feature/` | 1.19x |
+| `BenchmarkExtractor_ToolHeavy` | `internal/feature/bench_test.go:46` | 16% (540 ms) | 0 ms | - | - | 1.19x |
+| `collectRelevantText` | `internal/feature/extractor.go:401` | 3% (90 ms) | 0 ms | - | `internal/feature/` | 1.03x |
+| `collectRelevantOpenAI` | `internal/feature/extractor.go:413` | 3% (90 ms) | 0 ms | - | `internal/feature/` | 1.03x |
+| `WriteString` | `internal/feature/extractor.go:353` | 2% (70 ms) | 0 ms | - | `internal/feature/` | 1.02x |
+
+Ceiling: how much faster the whole run could get if that function took no time at all (Amdahl's law, child-process waits excluded). A port lands below it, never above.
+
+## What to port
+
+- **`Extract`** (`internal/feature/extractor.go:33`) (81%): Hot inside `internal/feature/`: port the exported function that calls it, with it.
+- **`analyzeLexical`** (`internal/feature/extractor.go:630`) (26%): Hot inside `internal/feature/`: port the exported function that calls it, with it.
+- **`containsAny`** (`internal/feature/extractor.go:756`) (16%): Hot inside `internal/feature/`: port the exported function that calls it, with it.
+- **`collectRelevantText`** (`internal/feature/extractor.go:401`) (3%): Hot inside `internal/feature/`: port the exported function that calls it, with it.
+- **`collectRelevantOpenAI`** (`internal/feature/extractor.go:413`) (3%): Hot inside `internal/feature/`: port the exported function that calls it, with it.
+- **`WriteString`** (`internal/feature/extractor.go:353`) (2%): Hot inside `internal/feature/`: port the exported function that calls it, with it.
+

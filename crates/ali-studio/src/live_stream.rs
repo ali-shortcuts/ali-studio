@@ -374,7 +374,7 @@ pub fn run_live_stream(req: &LiveStreamRequest) -> Result<LiveStreamResult> {
             "brb" => {
                 c.text(if scene_title.is_empty() { "Be right back" } else { &scene_title },
                     cx, h as f32 * 0.44, h as f32 * 0.09, [255, 255, 255]);
-                c.text(if scene.subtitle.is_empty() { "برمی‌گردیم" } else { &scene.subtitle },
+                c.text(if scene.subtitle.is_empty() { "We will be right back" } else { &scene.subtitle },
                     cx, h as f32 * 0.58, h as f32 * 0.05, [200, 210, 255]);
             }
             "title" => {

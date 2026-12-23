@@ -1,0 +1,1446 @@
+{
+  "all_checks_pass": true,
+  "checks": [
+    {
+      "detail": "status=Completed",
+      "name": "loop_completed",
+      "pass": true
+    },
+    {
+      "detail": "FIX_COMPLETE tests green: checkout_total now applies the percentage discount first and charges tax on the discounted amount; first test run FAILED, second run passed; FIX-NOTES.md written.",
+      "name": "final_text_fix_complete",
+      "pass": true
+    },
+    {
+      "detail": "executed=[\"call-list\", \"call-read\", \"call-search\", \"call-edit-1\", \"call-test-1\", \"call-edit-2\", \"call-test-2\", \"call-write-note\"]",
+      "name": "tool_sequence",
+      "pass": true
+    },
+    {
+      "detail": "executions_per_id={\"call-edit-1\": 1, \"call-edit-2\": 1, \"call-list\": 1, \"call-read\": 1, \"call-search\": 1, \"call-test-1\": 1, \"call-test-2\": 1, \"call-write-note\": 1}",
+      "name": "exactly_once_per_call_id",
+      "pass": true
+    },
+    {
+      "detail": "dispatches=8 cache_hits=1 (9 tool calls emitted, 8 executed)",
+      "name": "duplicate_after_retry_cache_hit",
+      "pass": true
+    },
+    {
+      "detail": "upstream_sends=10 gateway_requests=10 model_calls=10",
+      "name": "timeout_injected_and_retried",
+      "pass": true
+    },
+    {
+      "detail": "sends=10 gateway=10 model_calls=10 (9 served + 1 timed-out attempt)",
+      "name": "send_counts_agree",
+      "pass": true
+    },
+    {
+      "detail": "statuses=[200, 200, 200, 200, 200, 504, 200, 200, 200, 200]",
+      "name": "gateway_statuses",
+      "pass": true
+    },
+    {
+      "detail": "run_tests verdicts=[\"red\", \"green\"]",
+      "name": "tests_red_then_green",
+      "pass": true
+    },
+    {
+      "detail": "both fixes present in work/fixture/src/lib.rs",
+      "name": "fixture_fixed_in_copy",
+      "pass": true
+    },
+    {
+      "detail": "work/fixture/FIX-NOTES.md exists",
+      "name": "fix_notes_written",
+      "pass": true
+    },
+    {
+      "detail": "pristine sha256=a57cf9d055b5da130c135513d5905d47f4aeb9c9fed1866c305e7dd1790a423c",
+      "name": "pristine_fixture_untouched",
+      "pass": true
+    },
+    {
+      "detail": "checkpoint=/home/hatch/workspace/projects/unified-rust/tests-live/wave10-agent-e2e/work/checkpoint.json",
+      "name": "checkpoint_written",
+      "pass": true
+    },
+    {
+      "detail": "events=64 seq 1..=64",
+      "name": "monitor_seq_contiguous_ordered",
+      "pass": true
+    },
+    {
+      "detail": "malformed=0 gaps=0 dup=[] ooo=0 orphan=[] open=[] taxonomy={}",
+      "name": "monitor_summary_clean",
+      "pass": true
+    },
+    {
+      "detail": "one agent-run start/finish pair",
+      "name": "monitor_agent_run_pair",
+      "pass": true
+    },
+    {
+      "detail": "model-call start=10 finish=9 error=1",
+      "name": "monitor_model_call_pairs",
+      "pass": true
+    },
+    {
+      "detail": "openai_chat start=10 finish=9 error=1",
+      "name": "monitor_gateway_pairs",
+      "pass": true
+    },
+    {
+      "detail": "dispatch start=8 finish=9 dispatched_finishes=8 cache_hit_points=1 edit1_starts=1",
+      "name": "monitor_tool_dispatch_timeline",
+      "pass": true
+    },
+    {
+      "detail": "verifier-gate start=1 finish=1",
+      "name": "monitor_verifier_gate",
+      "pass": true
+    },
+    {
+      "detail": "seq test1=Some(31) cache_hit=Some(42) edit2=Some(43) test2=Some(49)",
+      "name": "monitor_timeline_order",
+      "pass": true
+    },
+    {
+      "detail": "bugs.jsonl carries ids/counts/fingerprints only",
+      "name": "monitor_no_message_or_source_text",
+      "pass": true
+    }
+  ],
+  "counts": {
+    "duration_ms": 13498,
+    "executions_per_call_id": {
+      "call-edit-1": 1,
+      "call-edit-2": 1,
+      "call-list": 1,
+      "call-read": 1,
+      "call-search": 1,
+      "call-test-1": 1,
+      "call-test-2": 1,
+      "call-write-note": 1
+    },
+    "gateway_requests": 10,
+    "gateway_statuses": [
+      200,
+      200,
+      200,
+      200,
+      200,
+      504,
+      200,
+      200,
+      200,
+      200
+    ],
+    "model_calls": 10,
+    "monitor_events": 64,
+    "tool_cache_hits": 1,
+    "tool_calls_emitted": 9,
+    "tool_dispatches": 8,
+    "upstream_sends": 10
+  },
+  "fixture": {
+    "fix_notes_sha256": "369c49845e204a69cc0ef3d493245b4aa159361b56e9dd2ef82fa6683b7e7a0f",
+    "fixed_lib_sha256": "e97cbd56f3525f7abf6a1b56d318780d8d54dc3a44cdb64632160297c66e95a5",
+    "pristine_lib_sha256": "a57cf9d055b5da130c135513d5905d47f4aeb9c9fed1866c305e7dd1790a423c"
+  },
+  "label": "fixture model (deterministic local mock, OpenAI-compatible); real gateway crate + orchestration agent loop + tool dispatch; NOT a live website/API model, no browser",
+  "lane": "wave10-agent-e2e",
+  "loop": {
+    "budget_tokens": 11899,
+    "evidence": [
+      {
+        "detail": "plan steps=1 provider=gateway-http",
+        "kind": "run_started",
+        "seq": 1,
+        "step_id": null
+      },
+      {
+        "detail": "Fix checkout_total",
+        "kind": "step_started",
+        "seq": 2,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "provider=gateway-http attempt=0 messages=2 tools=6",
+        "kind": "model_call",
+        "seq": 3,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tokens in=453 out=24 estimated=false cost_micro_usd=0 priced=false                  totals tokens=477 cost_micro_usd=0",
+        "kind": "budget_charge",
+        "seq": 4,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tool=list_files call_id=call-list args={\"path\":\".\"} -> files: README.md src/lib.rs",
+        "kind": "tool_dispatch",
+        "seq": 5,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "provider=gateway-http attempt=0 messages=4 tools=6",
+        "kind": "model_call",
+        "seq": 6,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tokens in=514 out=24 estimated=false cost_micro_usd=0 priced=false                  totals tokens=1015 cost_micro_usd=0",
+        "kind": "budget_charge",
+        "seq": 7,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tool=read_file call_id=call-read args={\"path\":\"src/lib.rs\"} -> --- src/lib.rs --- //! Fixture project for the wave-10 agent end-to-end proof. //! Pristine copy: the harness copies this tree to `work/fixture/` //! and the agent edits only the copy. This file must …",
+        "kind": "tool_dispatch",
+        "seq": 8,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "provider=gateway-http attempt=0 messages=6 tools=6",
+        "kind": "model_call",
+        "seq": 9,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tokens in=909 out=24 estimated=false cost_micro_usd=0 priced=false                  totals tokens=1948 cost_micro_usd=0",
+        "kind": "budget_charge",
+        "seq": 10,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tool=search_code call_id=call-search args={\"query\":\"TAX_PERCENT\"} -> src/lib.rs:6: pub const TAX_PERCENT: i64 = 9; src/lib.rs:11: /// add TAX_PERCENT tax on the discounted amount. Integer cents, src/lib.rs:15: discounted + subtotal_cents * TAX_PERCENT / 100 README.md:1…",
+        "kind": "tool_dispatch",
+        "seq": 11,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "provider=gateway-http attempt=0 messages=8 tools=6",
+        "kind": "model_call",
+        "seq": 12,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tokens in=1033 out=24 estimated=false cost_micro_usd=0 priced=false                  totals tokens=3005 cost_micro_usd=0",
+        "kind": "budget_charge",
+        "seq": 13,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tool=edit_file call_id=call-edit-1 args={\"new\":\"let discounted = subtotal_cents - subtotal_cents * discount_percent / 100;\",\"old\":\"let discounted = subtotal_cen… -> edited src/lib.rs: replaced 1 occurrence",
+        "kind": "tool_dispatch",
+        "seq": 14,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "provider=gateway-http attempt=0 messages=10 tools=6",
+        "kind": "model_call",
+        "seq": 15,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tokens in=1139 out=24 estimated=false cost_micro_usd=0 priced=false                  totals tokens=4168 cost_micro_usd=0",
+        "kind": "budget_charge",
+        "seq": 16,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tool=run_tests call_id=call-test-1 args={} -> RUN_TESTS exit=101 running 4 tests test tests::quarter_discount_then_tax ... FAILED test tests::ten_percent_discount_then_tax ... FAILED test tests::no_discount_only_tax ... ok test tests::zero_subtot…",
+        "kind": "tool_dispatch",
+        "seq": 17,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "provider=gateway-http attempt=0 messages=12 tools=6",
+        "kind": "model_call",
+        "seq": 18,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tokens in=1007 out=0 estimated=true cost_micro_usd=0 priced=false                  totals tokens=5175 cost_micro_usd=0",
+        "kind": "budget_charge",
+        "seq": 19,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "retry 1/2 after: provider HTTP 504: {\"error\":{\"code\":\"upstream_timeout\",\"message\":\"upstream timeout: read from 127.0.0.1:45895: Resource temporarily unavailable (os error 11)\",\"param\":null,\"type\":\"api_error\"}}",
+        "kind": "provider_retry",
+        "seq": 20,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "provider=gateway-http attempt=0 messages=12 tools=6",
+        "kind": "model_call",
+        "seq": 21,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tokens in=1419 out=24 estimated=false cost_micro_usd=0 priced=false                  totals tokens=6618 cost_micro_usd=0",
+        "kind": "budget_charge",
+        "seq": 22,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tool=edit_file call_id=call-edit-1 not re-dispatched; cached result reused",
+        "kind": "tool_cache_hit",
+        "seq": 23,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tool=edit_file call_id=call-edit-2 args={\"new\":\"discounted + discounted * TAX_PERCENT / 100\",\"old\":\"discounted + subtotal_cents * TAX_PERCENT / 100\",\"path\":\"src… -> edited src/lib.rs: replaced 1 occurrence",
+        "kind": "tool_dispatch",
+        "seq": 24,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "provider=gateway-http attempt=0 messages=15 tools=6",
+        "kind": "model_call",
+        "seq": 25,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tokens in=1608 out=24 estimated=false cost_micro_usd=0 priced=false                  totals tokens=8250 cost_micro_usd=0",
+        "kind": "budget_charge",
+        "seq": 26,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tool=run_tests call_id=call-test-2 args={} -> RUN_TESTS exit=0  running 4 tests test tests::no_discount_only_tax ... ok test tests::quarter_discount_then_tax ... ok test tests::ten_percent_discount_then_tax ... ok test tests::zero_subtotal_is_zer…",
+        "kind": "tool_dispatch",
+        "seq": 27,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "provider=gateway-http attempt=0 messages=17 tools=6",
+        "kind": "model_call",
+        "seq": 28,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tokens in=1738 out=24 estimated=false cost_micro_usd=0 priced=false                  totals tokens=10012 cost_micro_usd=0",
+        "kind": "budget_charge",
+        "seq": 29,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tool=write_file call_id=call-write-note args={\"content\":\"# Fix notes\\n\\n1. Discount is a percentage of the subtotal, not a cent amount.\\n2. Tax is charged on the dis… -> wrote FIX-NOTES.md (198 bytes)",
+        "kind": "tool_dispatch",
+        "seq": 30,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "provider=gateway-http attempt=0 messages=19 tools=6",
+        "kind": "model_call",
+        "seq": 31,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "tokens in=1863 out=24 estimated=false cost_micro_usd=0 priced=false                  totals tokens=11899 cost_micro_usd=0",
+        "kind": "budget_charge",
+        "seq": 32,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "attempt=0 result: FIX_COMPLETE tests green: checkout_total now applies the percentage discount first and charges tax on the discounted amount; first test run FAILED, second run passed; FIX-NOTES.md written.",
+        "kind": "verifier_passed",
+        "seq": 33,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "FIX_COMPLETE tests green: checkout_total now applies the percentage discount first and charges tax on the discounted amount; first test run FAILED, second run passed; FIX-NOTES.md written.",
+        "kind": "step_completed",
+        "seq": 34,
+        "step_id": "fix-checkout"
+      },
+      {
+        "detail": "all steps completed and verified",
+        "kind": "run_completed",
+        "seq": 35,
+        "step_id": null
+      }
+    ],
+    "final_text": "FIX_COMPLETE tests green: checkout_total now applies the percentage discount first and charges tax on the discounted amount; first test run FAILED, second run passed; FIX-NOTES.md written.",
+    "repairs": 0,
+    "status": "Completed"
+  },
+  "mock_send_log": [
+    {
+      "action": "tool:list_files",
+      "messages_count": 2,
+      "model_requested": "fixture-model-1",
+      "send": 1,
+      "tool_result_ids_seen": [],
+      "tools_offered": 6
+    },
+    {
+      "action": "tool:read_file",
+      "messages_count": 4,
+      "model_requested": "fixture-model-1",
+      "send": 2,
+      "tool_result_ids_seen": [
+        "call-list"
+      ],
+      "tools_offered": 6
+    },
+    {
+      "action": "tool:search_code",
+      "messages_count": 6,
+      "model_requested": "fixture-model-1",
+      "send": 3,
+      "tool_result_ids_seen": [
+        "call-list",
+        "call-read"
+      ],
+      "tools_offered": 6
+    },
+    {
+      "action": "tool:edit_file#1",
+      "messages_count": 8,
+      "model_requested": "fixture-model-1",
+      "send": 4,
+      "tool_result_ids_seen": [
+        "call-list",
+        "call-read",
+        "call-search"
+      ],
+      "tools_offered": 6
+    },
+    {
+      "action": "tool:run_tests#1",
+      "messages_count": 10,
+      "model_requested": "fixture-model-1",
+      "send": 5,
+      "tool_result_ids_seen": [
+        "call-list",
+        "call-read",
+        "call-search",
+        "call-edit-1"
+      ],
+      "tools_offered": 6
+    },
+    {
+      "action": "timeout_injection_stall",
+      "messages_count": 12,
+      "model_requested": "fixture-model-1",
+      "send": 6,
+      "tool_result_ids_seen": [
+        "call-list",
+        "call-read",
+        "call-search",
+        "call-edit-1",
+        "call-test-1"
+      ],
+      "tools_offered": 6
+    },
+    {
+      "action": "tool:duplicate_edit1+edit2_after_retry",
+      "messages_count": 12,
+      "model_requested": "fixture-model-1",
+      "send": 7,
+      "tool_result_ids_seen": [
+        "call-list",
+        "call-read",
+        "call-search",
+        "call-edit-1",
+        "call-test-1"
+      ],
+      "tools_offered": 6
+    },
+    {
+      "action": "tool:run_tests#2",
+      "messages_count": 15,
+      "model_requested": "fixture-model-1",
+      "send": 8,
+      "tool_result_ids_seen": [
+        "call-list",
+        "call-read",
+        "call-search",
+        "call-edit-1",
+        "call-test-1",
+        "call-edit-1",
+        "call-edit-2"
+      ],
+      "tools_offered": 6
+    },
+    {
+      "action": "tool:write_file",
+      "messages_count": 17,
+      "model_requested": "fixture-model-1",
+      "send": 9,
+      "tool_result_ids_seen": [
+        "call-list",
+        "call-read",
+        "call-search",
+        "call-edit-1",
+        "call-test-1",
+        "call-edit-1",
+        "call-edit-2",
+        "call-test-2"
+      ],
+      "tools_offered": 6
+    },
+    {
+      "action": "final_text",
+      "messages_count": 19,
+      "model_requested": "fixture-model-1",
+      "send": 10,
+      "tool_result_ids_seen": [
+        "call-list",
+        "call-read",
+        "call-search",
+        "call-edit-1",
+        "call-test-1",
+        "call-edit-1",
+        "call-edit-2",
+        "call-test-2",
+        "call-write-note"
+      ],
+      "tools_offered": 6
+    }
+  ],
+  "monitor": {
+    "audit_healthy": false,
+    "audit_verdict_en": "Monitor blind spots: 0 missed event(s), 0 orphan close(s), 0 start/finish pairing violation(s), 0 stale open operation(s), 0 stream(s) missing terminal event, 0 taxonomy violation(s), 1 low-confidence cause(s) — upgrade the monitor first, then trust its diagnosis.",
+    "monitor_finding": "audit_healthy=false only because the gateway provider_failed error event carries a low-confidence legacy cause (code=provider_failed, category=unknown) although its detail says category=timeout; timeline itself is complete and ordered (see monitor_summary_clean). Fix belongs in crates/gateway or crates/core cause taxonomy, outside this lane's ownership.",
+    "summary": {
+      "by_phase": {
+        "error": 3,
+        "finish": 30,
+        "start": 31
+      },
+      "by_section": {
+        "gateway": 21,
+        "orchestration": 43
+      },
+      "duplicate_seqs": [],
+      "errors": 3,
+      "malformed_lines": 0,
+      "open_operations": [],
+      "orphan_closes": [],
+      "out_of_order_events": 0,
+      "seq_gap_count": 0,
+      "taxonomy_violations": {},
+      "total_events": 64
+    },
+    "timeline": [
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "orchestration",
+        "operation": "agent-run",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 1,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "orchestration",
+        "operation": "agent-task",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 2,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 3,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": null,
+        "phase": "start",
+        "section": "gateway",
+        "seq": 4,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": 200,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "gateway",
+        "seq": 5,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 6,
+        "tool_name": null
+      },
+      {
+        "cache_hit": false,
+        "call_id": "call-list",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 7,
+        "tool_name": "list_files"
+      },
+      {
+        "cache_hit": null,
+        "call_id": "call-list",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 8,
+        "tool_name": "list_files"
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 9,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": null,
+        "phase": "start",
+        "section": "gateway",
+        "seq": 10,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": 200,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "gateway",
+        "seq": 11,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 12,
+        "tool_name": null
+      },
+      {
+        "cache_hit": false,
+        "call_id": "call-read",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 13,
+        "tool_name": "read_file"
+      },
+      {
+        "cache_hit": null,
+        "call_id": "call-read",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 14,
+        "tool_name": "read_file"
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 15,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": null,
+        "phase": "start",
+        "section": "gateway",
+        "seq": 16,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": 200,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "gateway",
+        "seq": 17,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 18,
+        "tool_name": null
+      },
+      {
+        "cache_hit": false,
+        "call_id": "call-search",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 19,
+        "tool_name": "search_code"
+      },
+      {
+        "cache_hit": null,
+        "call_id": "call-search",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 20,
+        "tool_name": "search_code"
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 21,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": null,
+        "phase": "start",
+        "section": "gateway",
+        "seq": 22,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": 200,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "gateway",
+        "seq": 23,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 24,
+        "tool_name": null
+      },
+      {
+        "cache_hit": false,
+        "call_id": "call-edit-1",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 25,
+        "tool_name": "edit_file"
+      },
+      {
+        "cache_hit": null,
+        "call_id": "call-edit-1",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 26,
+        "tool_name": "edit_file"
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 27,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": null,
+        "phase": "start",
+        "section": "gateway",
+        "seq": 28,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": 200,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "gateway",
+        "seq": 29,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 30,
+        "tool_name": null
+      },
+      {
+        "cache_hit": false,
+        "call_id": "call-test-1",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 31,
+        "tool_name": "run_tests"
+      },
+      {
+        "cache_hit": null,
+        "call_id": "call-test-1",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 32,
+        "tool_name": "run_tests"
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 33,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": null,
+        "phase": "start",
+        "section": "gateway",
+        "seq": 34,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": "provider_failed",
+        "http_status": null,
+        "kind": "error",
+        "operation": "provider_failed",
+        "outcome": "failed",
+        "phase": "error",
+        "section": "gateway",
+        "seq": 35,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": "GATEWAY_HTTP_504",
+        "http_status": 504,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": "failed",
+        "phase": "error",
+        "section": "gateway",
+        "seq": 36,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": "TASK_PROVIDER_HTTP_504",
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": "failed",
+        "phase": "error",
+        "section": "orchestration",
+        "seq": 37,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 38,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": null,
+        "phase": "start",
+        "section": "gateway",
+        "seq": 39,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": 200,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "gateway",
+        "seq": 40,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 41,
+        "tool_name": null
+      },
+      {
+        "cache_hit": true,
+        "call_id": "call-edit-1",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": "observed",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 42,
+        "tool_name": "edit_file"
+      },
+      {
+        "cache_hit": false,
+        "call_id": "call-edit-2",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 43,
+        "tool_name": "edit_file"
+      },
+      {
+        "cache_hit": null,
+        "call_id": "call-edit-2",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 44,
+        "tool_name": "edit_file"
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 45,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": null,
+        "phase": "start",
+        "section": "gateway",
+        "seq": 46,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": 200,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "gateway",
+        "seq": 47,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 48,
+        "tool_name": null
+      },
+      {
+        "cache_hit": false,
+        "call_id": "call-test-2",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 49,
+        "tool_name": "run_tests"
+      },
+      {
+        "cache_hit": null,
+        "call_id": "call-test-2",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 50,
+        "tool_name": "run_tests"
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 51,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": null,
+        "phase": "start",
+        "section": "gateway",
+        "seq": 52,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": 200,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "gateway",
+        "seq": 53,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 54,
+        "tool_name": null
+      },
+      {
+        "cache_hit": false,
+        "call_id": "call-write-note",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 55,
+        "tool_name": "write_file"
+      },
+      {
+        "cache_hit": null,
+        "call_id": "call-write-note",
+        "cause_code": null,
+        "http_status": null,
+        "kind": "dispatch",
+        "operation": "tool-dispatch",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 56,
+        "tool_name": "write_file"
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 57,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": null,
+        "phase": "start",
+        "section": "gateway",
+        "seq": 58,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": 200,
+        "kind": "gateway",
+        "operation": "openai_chat",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "gateway",
+        "seq": 59,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "reply",
+        "operation": "model-call",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 60,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "orchestration",
+        "operation": "verifier-gate",
+        "outcome": null,
+        "phase": "start",
+        "section": "orchestration",
+        "seq": 61,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "orchestration",
+        "operation": "verifier-gate",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 62,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "orchestration",
+        "operation": "agent-task",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 63,
+        "tool_name": null
+      },
+      {
+        "cache_hit": null,
+        "call_id": null,
+        "cause_code": null,
+        "http_status": null,
+        "kind": "orchestration",
+        "operation": "agent-run",
+        "outcome": "ok",
+        "phase": "finish",
+        "section": "orchestration",
+        "seq": 64,
+        "tool_name": null
+      }
+    ]
+  },
+  "paths": {
+    "agent_loop": "unified-orchestration run_agent_loop + GatewayProvider",
+    "gateway": "unified-gateway Gateway::handle_http behind loopback HTTP shim mirroring the unified binary openai_chat monitor wrapper",
+    "monitor": "one shared work/bugs.jsonl (gateway + orchestration)",
+    "tools": "list_files/read_file/search_code/edit_file/write_file/run_tests (real rustc --test) on work/fixture copy",
+    "upstream": "fixture mock provider (this harness), OpenAI chat-completions + tool_calls"
+  },
+  "tool_executions": [
+    {
+      "call_id": "call-list",
+      "duration_ms": 0,
+      "ok": true,
+      "summary": "files:",
+      "test_verdict": null,
+      "tool": "list_files"
+    },
+    {
+      "call_id": "call-read",
+      "duration_ms": 0,
+      "ok": true,
+      "summary": "--- src/lib.rs ---",
+      "test_verdict": null,
+      "tool": "read_file"
+    },
+    {
+      "call_id": "call-search",
+      "duration_ms": 0,
+      "ok": true,
+      "summary": "src/lib.rs:6: pub const TAX_PERCENT: i64 = 9;",
+      "test_verdict": null,
+      "tool": "search_code"
+    },
+    {
+      "call_id": "call-edit-1",
+      "duration_ms": 0,
+      "ok": true,
+      "summary": "edited src/lib.rs: replaced 1 occurrence",
+      "test_verdict": null,
+      "tool": "edit_file"
+    },
+    {
+      "call_id": "call-test-1",
+      "duration_ms": 1717,
+      "ok": true,
+      "summary": "RUN_TESTS exit=101",
+      "test_verdict": "red",
+      "tool": "run_tests"
+    },
+    {
+      "call_id": "call-edit-2",
+      "duration_ms": 0,
+      "ok": true,
+      "summary": "edited src/lib.rs: replaced 1 occurrence",
+      "test_verdict": null,
+      "tool": "edit_file"
+    },
+    {
+      "call_id": "call-test-2",
+      "duration_ms": 1298,
+      "ok": true,
+      "summary": "RUN_TESTS exit=0",
+      "test_verdict": "green",
+      "tool": "run_tests"
+    },
+    {
+      "call_id": "call-write-note",
+      "duration_ms": 0,
+      "ok": true,
+      "summary": "wrote FIX-NOTES.md (198 bytes)",
+      "test_verdict": null,
+      "tool": "write_file"
+    }
+  ],
+  "unproven": [
+    "live website model (Duck.ai/Gemma/Arena/...) as the agent brain: not run, no browser in this lane",
+    "live API provider model: fixture mock only, by design",
+    "unified binary serve socket code: gateway crate exercised via mirroring shim, binary not rebuilt/run here",
+    "model intelligence: the fixture model is a deterministic state machine; this proves loop/gateway/dispatch/monitor plumbing, not reasoning quality"
+  ],
+  "version": "v0.1"
+}

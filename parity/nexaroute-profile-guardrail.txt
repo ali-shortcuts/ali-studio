@@ -1,0 +1,12 @@
+goos: linux
+goarch: amd64
+pkg: github.com/ali-shortcuts/nexaroute/internal/guardrail
+cpu: AMD EPYC 9D25 126-Core Processor               
+BenchmarkScanCleanBody-4          	     397	   2998994 ns/op	     225 B/op	       1 allocs/op
+--- FAIL: BenchmarkScanBodyWithFindings
+    bench_test.go:27: findings = [{pii_email false} {pii_phone false} {pii_credit_card false} {prompt_injection false}]
+FAIL
+exit status 1
+FAIL	github.com/ali-shortcuts/nexaroute/internal/guardrail	1.719s
+FAIL
+error: the workload failed (exit status: 1)
