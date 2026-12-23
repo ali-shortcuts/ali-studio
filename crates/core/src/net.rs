@@ -1,0 +1,572 @@
+//! Product-wide network error classification and TCP connect.
+//!
+//! Two platform traps this module exists to close:
+//!
+//! 1. **Windows loopback refusal is slow.** Connecting to a closed
+//!    `127.0.0.1`/`::1` port, Windows retransmits the SYN twice
+//!    before surfacing `WSAECONNREFUSED` — about two seconds. Any
+//!    caller timeout shorter than that (scanner probes use
+//!    200–500 ms) expires first, so a *closed* port was reported as
+//!    *timed out / filtered* on Windows while Linux reported it
+//!    refused instantly. [`connect_timeout`] disables SYN
+//!    retransmissions for loopback targets on Windows
+//!    (`SIO_TCP_INITIAL_RTO` with `MaxSynRetransmissions = 0`, the
+//!    same approach libuv uses), so refusal arrives immediately and
+//!    the caller's timeout means the same thing on every platform.
+//!    Non-loopback targets keep the OS retransmission behaviour: on
+//!    a real network a lost SYN is a real possibility, and disabling
+//!    retries there would manufacture false "filtered" results.
+//!
+//! 2. **Error kinds and message text differ per platform.** The same
+//!    refusal is `ConnectionRefused` / "Connection refused (os error
+//!    111)" on Linux and `WSAECONNREFUSED` / "No connection could be
+//!    made because the target machine actively refused it. (os error
+//!    10061)" on Windows; a read deadline is `WouldBlock` on Unix and
+//!    `TimedOut` on Windows. [`classify_io_error`] maps kind *and*
+//!    raw OS code, and [`classify_error_text`] recognises both
+//!    platforms' phrasings and `(os error N)` codes, so a monitor
+//!    string produced on either OS classifies identically.
+
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+/// Platform-independent class of a network I/O failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetErrorClass {
+    /// Peer actively refused (closed port): host reachable,
+    /// nothing listening. Never a timeout, never "filtered".
+    Refused,
+    /// Deadline expired with no answer (filtered port, host down,
+    /// or a read/write that outlived its budget).
+    Timeout,
+    /// Non-blocking operation would block. For a socket with a
+    /// read/write deadline on Unix this is how a timeout surfaces;
+    /// callers that set a deadline treat it as [`Self::Timeout`].
+    WouldBlock,
+    /// Network/host unreachable (no route).
+    Unreachable,
+    /// Connection reset by peer.
+    Reset,
+    /// Connection aborted (locally or by peer).
+    Aborted,
+    /// Broken pipe / connection closed while writing.
+    BrokenPipe,
+    /// Socket not connected.
+    NotConnected,
+    /// Address already in use.
+    AddrInUse,
+    /// Address not available (e.g. bind/connect to a non-local IP).
+    AddrNotAvailable,
+    /// Permission denied (firewall policy, privileged port, …).
+    PermissionDenied,
+    /// Anything else.
+    Other,
+}
+
+impl NetErrorClass {
+    /// True when this class means "no answer within the budget"
+    /// for a caller that set a deadline (Unix surfaces that as
+    /// `WouldBlock`, Windows as `TimedOut`).
+    pub fn is_timeout_like(self) -> bool {
+        matches!(self, NetErrorClass::Timeout | NetErrorClass::WouldBlock)
+    }
+}
+
+/// Raw OS error code → class. `windows` selects the Winsock table
+/// (100xx) vs the Unix errno table; the tables are kept separate
+/// because the same number means different things per platform.
+/// Pure and platform-independent so both tables are unit-tested on
+/// every CI OS.
+fn class_from_raw_code(code: i32, windows: bool) -> Option<NetErrorClass> {
+    use NetErrorClass as C;
+    let class = if windows {
+        match code {
+            10061 => C::Refused,          // WSAECONNREFUSED
+            10060 => C::Timeout,          // WSAETIMEDOUT
+            10035 => C::WouldBlock,       // WSAEWOULDBLOCK
+            10051 | 10065 => C::Unreachable, // WSAENETUNREACH | WSAEHOSTUNREACH
+            10054 => C::Reset,            // WSAECONNRESET
+            10053 => C::Aborted,          // WSAECONNABORTED
+            10058 => C::BrokenPipe,       // WSAESHUTDOWN (send after shutdown)
+            10057 => C::NotConnected,     // WSAENOTCONN
+            10048 => C::AddrInUse,        // WSAEADDRINUSE
+            10049 => C::AddrNotAvailable, // WSAEADDRNOTAVAIL
+            10013 => C::PermissionDenied, // WSAEACCES
+            _ => return None,
+        }
+    } else {
+        match code {
+            111 | 61 => C::Refused,       // ECONNREFUSED (Linux | macOS/BSD)
+            110 | 60 => C::Timeout,       // ETIMEDOUT (Linux | macOS/BSD)
+            11 | 35 => C::WouldBlock,     // EAGAIN/EWOULDBLOCK (Linux | macOS/BSD)
+            101 | 113 | 51 | 65 => C::Unreachable, // ENETUNREACH/EHOSTUNREACH
+            104 | 54 => C::Reset,         // ECONNRESET
+            103 | 53 => C::Aborted,       // ECONNABORTED
+            32 => C::BrokenPipe,          // EPIPE
+            107 | 57 => C::NotConnected,  // ENOTCONN
+            98 | 48 => C::AddrInUse,      // EADDRINUSE
+            99 | 49 => C::AddrNotAvailable, // EADDRNOTAVAIL
+            13 | 1 => C::PermissionDenied, // EACCES | EPERM
+            _ => return None,
+        }
+    };
+    Some(class)
+}
+
+/// Classify an `io::Error` by raw OS code first (exact on both
+/// platforms, including errors whose `ErrorKind` is a generic
+/// bucket), then by `ErrorKind`.
+pub fn classify_io_error(err: &io::Error) -> NetErrorClass {
+    if let Some(code) = err.raw_os_error() {
+        if let Some(class) = class_from_raw_code(code, cfg!(windows)) {
+            return class;
+        }
+    }
+    use io::ErrorKind as K;
+    use NetErrorClass as C;
+    match err.kind() {
+        K::ConnectionRefused => C::Refused,
+        K::TimedOut => C::Timeout,
+        K::WouldBlock => C::WouldBlock,
+        K::ConnectionReset => C::Reset,
+        K::ConnectionAborted => C::Aborted,
+        K::BrokenPipe => C::BrokenPipe,
+        K::NotConnected => C::NotConnected,
+        K::AddrInUse => C::AddrInUse,
+        K::AddrNotAvailable => C::AddrNotAvailable,
+        K::PermissionDenied => C::PermissionDenied,
+        // Newer std kinds (stable since 1.83): match by name via
+        // the raw-code path above on platforms that produce them;
+        // anything unrecognised stays Other, never guessed.
+        _ => C::Other,
+    }
+}
+
+/// Classify an error *string* (monitor particles, wrapped transport
+/// errors) from either platform. Recognises `(os error N)` codes
+/// from both tables (Winsock codes are ≥10000, Unix errnos are
+/// small, so a recorded string classifies the same wherever it is
+/// read back) and both platforms' message phrasings. Returns
+/// `None` when the text carries no recognisable network cause —
+/// callers must not guess.
+pub fn classify_error_text(text: &str) -> Option<NetErrorClass> {
+    let lower = text.to_ascii_lowercase();
+    // "(os error 10061)" / "(os error 111)": exact code wins.
+    if let Some(pos) = lower.find("os error ") {
+        let digits: String = lower[pos + "os error ".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(code) = digits.parse::<i32>() {
+            let windows = code >= 10_000;
+            if let Some(class) = class_from_raw_code(code, windows) {
+                return Some(class);
+            }
+        }
+    }
+    use NetErrorClass as C;
+    // Refusal first: the Windows phrasing contains neither
+    // "connection refused" nor "timed out", and must never fall
+    // through to a generic bucket.
+    if lower.contains("actively refused")
+        || lower.contains("connection refused")
+        || lower.contains("refused it")
+    {
+        return Some(C::Refused);
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("did not properly respond")
+        || lower.contains("failed to respond")
+        || lower.contains("deadline exceeded")
+    {
+        return Some(C::Timeout);
+    }
+    if lower.contains("would block") || lower.contains("temporarily unavailable") {
+        return Some(C::WouldBlock);
+    }
+    if lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("host is unreachable")
+        || lower.contains("network unreachable")
+    {
+        return Some(C::Unreachable);
+    }
+    if lower.contains("connection reset") || lower.contains("forcibly closed") {
+        return Some(C::Reset);
+    }
+    if lower.contains("connection aborted") || lower.contains("software caused connection abort") {
+        return Some(C::Aborted);
+    }
+    if lower.contains("broken pipe") {
+        return Some(C::BrokenPipe);
+    }
+    None
+}
+
+/// Connect with a timeout, with identical semantics on every
+/// platform: a closed loopback port is `ConnectionRefused`
+/// immediately (see module docs for the Windows SYN-retransmission
+/// trap), a silent target is `TimedOut` after `timeout`.
+pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    #[cfg(windows)]
+    {
+        if addr.ip().is_loopback() {
+            return win::connect_loopback_no_syn_retries(addr, timeout);
+        }
+    }
+    TcpStream::connect_timeout(addr, timeout)
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::io;
+    use std::net::{IpAddr, SocketAddr, TcpStream};
+    use std::os::windows::io::FromRawSocket;
+    use std::sync::Once;
+    use std::time::Duration;
+
+    type Socket = usize;
+    const INVALID_SOCKET: Socket = !0;
+    const AF_INET: i32 = 2;
+    const AF_INET6: i32 = 23;
+    const SOCK_STREAM: i32 = 1;
+    const IPPROTO_TCP: i32 = 6;
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_ERROR: i32 = 0x1007;
+    const FIONBIO: i32 = 0x8004_667e_u32 as i32;
+    const SIO_TCP_INITIAL_RTO: u32 = 0x9800_0011;
+    const WSAEWOULDBLOCK: i32 = 10035;
+
+    #[repr(C)]
+    struct TcpInitialRtoParameters {
+        /// TCP_INITIAL_RTO_UNSPECIFIED_RTT: keep the system RTO.
+        rtt: u16,
+        /// TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS.
+        max_syn_retransmissions: u8,
+    }
+
+    #[repr(C)]
+    struct FdSet {
+        count: u32,
+        array: [Socket; 64],
+    }
+
+    #[repr(C)]
+    struct Timeval {
+        sec: i32,
+        usec: i32,
+    }
+
+    #[repr(C)]
+    struct SockaddrIn {
+        family: u16,
+        port: u16, // network byte order
+        addr: [u8; 4],
+        zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct SockaddrIn6 {
+        family: u16,
+        port: u16, // network byte order
+        flowinfo: u32,
+        addr: [u8; 16],
+        scope_id: u32,
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAStartup(version: u16, data: *mut u8) -> i32;
+        fn WSAGetLastError() -> i32;
+        fn socket(af: i32, ty: i32, protocol: i32) -> Socket;
+        fn closesocket(s: Socket) -> i32;
+        fn connect(s: Socket, addr: *const c_void, len: i32) -> i32;
+        fn ioctlsocket(s: Socket, cmd: i32, arg: *mut u32) -> i32;
+        fn WSAIoctl(
+            s: Socket,
+            code: u32,
+            in_buf: *const c_void,
+            in_len: u32,
+            out_buf: *mut c_void,
+            out_len: u32,
+            bytes_returned: *mut u32,
+            overlapped: *mut c_void,
+            completion: *mut c_void,
+        ) -> i32;
+        fn select(
+            nfds: i32,
+            read: *mut FdSet,
+            write: *mut FdSet,
+            except: *mut FdSet,
+            timeout: *const Timeval,
+        ) -> i32;
+        fn getsockopt(s: Socket, level: i32, name: i32, val: *mut c_void, len: *mut i32) -> i32;
+    }
+
+    fn ensure_winsock() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            // WSADATA is 408 bytes on 64-bit; over-allocate.
+            let mut data = [0u8; 512];
+            unsafe {
+                let _ = WSAStartup(0x0202, data.as_mut_ptr());
+            }
+        });
+    }
+
+    fn last_error() -> io::Error {
+        io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+    }
+
+    pub fn connect_loopback_no_syn_retries(
+        addr: &SocketAddr,
+        timeout: Duration,
+    ) -> io::Result<TcpStream> {
+        ensure_winsock();
+        let (family, sockaddr, sockaddr_len): (i32, Vec<u8>, i32) = match addr.ip() {
+            IpAddr::V4(ip) => {
+                let sa = SockaddrIn {
+                    family: AF_INET as u16,
+                    port: addr.port().to_be(),
+                    addr: ip.octets(),
+                    zero: [0; 8],
+                };
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        &sa as *const SockaddrIn as *const u8,
+                        std::mem::size_of::<SockaddrIn>(),
+                    )
+                }
+                .to_vec();
+                (AF_INET, bytes, std::mem::size_of::<SockaddrIn>() as i32)
+            }
+            IpAddr::V6(ip) => {
+                let sa = SockaddrIn6 {
+                    family: AF_INET6 as u16,
+                    port: addr.port().to_be(),
+                    flowinfo: 0,
+                    addr: ip.octets(),
+                    scope_id: 0,
+                };
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        &sa as *const SockaddrIn6 as *const u8,
+                        std::mem::size_of::<SockaddrIn6>(),
+                    )
+                }
+                .to_vec();
+                (AF_INET6, bytes, std::mem::size_of::<SockaddrIn6>() as i32)
+            }
+        };
+
+        unsafe {
+            let sock = socket(family, SOCK_STREAM, IPPROTO_TCP);
+            if sock == INVALID_SOCKET {
+                return Err(last_error());
+            }
+            // The whole point: no SYN retransmissions, so a closed
+            // loopback port refuses at once instead of after ~2 s.
+            // Best-effort (Windows 10 1703+): if the ioctl is
+            // refused the connect still works, only slower.
+            let params = TcpInitialRtoParameters {
+                rtt: u16::MAX,
+                max_syn_retransmissions: 0,
+            };
+            let mut returned: u32 = 0;
+            let _ = WSAIoctl(
+                sock,
+                SIO_TCP_INITIAL_RTO,
+                &params as *const TcpInitialRtoParameters as *const c_void,
+                std::mem::size_of::<TcpInitialRtoParameters>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            // Non-blocking connect + select so the caller timeout
+            // bounds the wait exactly (std connect_timeout shape).
+            let mut nonblocking: u32 = 1;
+            if ioctlsocket(sock, FIONBIO, &mut nonblocking) != 0 {
+                let e = last_error();
+                closesocket(sock);
+                return Err(e);
+            }
+            let rc = connect(sock, sockaddr.as_ptr() as *const c_void, sockaddr_len);
+            if rc != 0 {
+                let err = WSAGetLastError();
+                if err != WSAEWOULDBLOCK {
+                    closesocket(sock);
+                    return Err(io::Error::from_raw_os_error(err));
+                }
+                let mut write_set = FdSet { count: 1, array: [0; 64] };
+                write_set.array[0] = sock;
+                let mut except_set = FdSet { count: 1, array: [0; 64] };
+                except_set.array[0] = sock;
+                let tv = Timeval {
+                    sec: timeout.as_secs().min(i32::MAX as u64) as i32,
+                    usec: timeout.subsec_micros() as i32,
+                };
+                let ready = select(
+                    0,
+                    std::ptr::null_mut(),
+                    &mut write_set,
+                    &mut except_set,
+                    &tv,
+                );
+                if ready == 0 {
+                    closesocket(sock);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "connection timed out",
+                    ));
+                }
+                if ready < 0 {
+                    let e = last_error();
+                    closesocket(sock);
+                    return Err(e);
+                }
+                // Writable or exception: SO_ERROR carries the exact
+                // outcome (0 = connected, 10061 = refused, …).
+                let mut so_error: i32 = 0;
+                let mut len: i32 = std::mem::size_of::<i32>() as i32;
+                if getsockopt(
+                    sock,
+                    SOL_SOCKET,
+                    SO_ERROR,
+                    &mut so_error as *mut i32 as *mut c_void,
+                    &mut len,
+                ) != 0
+                {
+                    let e = last_error();
+                    closesocket(sock);
+                    return Err(e);
+                }
+                if so_error != 0 {
+                    closesocket(sock);
+                    return Err(io::Error::from_raw_os_error(so_error));
+                }
+            }
+            // Back to blocking mode: callers set their own
+            // read/write timeouts on the returned stream.
+            let mut blocking: u32 = 0;
+            if ioctlsocket(sock, FIONBIO, &mut blocking) != 0 {
+                let e = last_error();
+                closesocket(sock);
+                return Err(e);
+            }
+            Ok(TcpStream::from_raw_socket(sock as std::os::windows::io::RawSocket))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    #[test]
+    fn raw_code_tables_both_platforms() {
+        use NetErrorClass as C;
+        // Winsock.
+        assert_eq!(class_from_raw_code(10061, true), Some(C::Refused));
+        assert_eq!(class_from_raw_code(10060, true), Some(C::Timeout));
+        assert_eq!(class_from_raw_code(10035, true), Some(C::WouldBlock));
+        assert_eq!(class_from_raw_code(10051, true), Some(C::Unreachable));
+        assert_eq!(class_from_raw_code(10065, true), Some(C::Unreachable));
+        assert_eq!(class_from_raw_code(10054, true), Some(C::Reset));
+        assert_eq!(class_from_raw_code(10053, true), Some(C::Aborted));
+        // Unix (Linux + macOS/BSD spellings).
+        assert_eq!(class_from_raw_code(111, false), Some(C::Refused));
+        assert_eq!(class_from_raw_code(61, false), Some(C::Refused));
+        assert_eq!(class_from_raw_code(110, false), Some(C::Timeout));
+        assert_eq!(class_from_raw_code(11, false), Some(C::WouldBlock));
+        assert_eq!(class_from_raw_code(101, false), Some(C::Unreachable));
+        assert_eq!(class_from_raw_code(104, false), Some(C::Reset));
+        assert_eq!(class_from_raw_code(9999, true), None);
+        assert_eq!(class_from_raw_code(9999, false), None);
+    }
+
+    #[test]
+    fn error_text_both_platforms() {
+        use NetErrorClass as C;
+        // Windows phrasings (the exact strings Winsock produces).
+        assert_eq!(
+            classify_error_text(
+                "connect 127.0.0.1:9: No connection could be made because the target \
+                 machine actively refused it. (os error 10061)"
+            ),
+            Some(C::Refused)
+        );
+        assert_eq!(
+            classify_error_text(
+                "A connection attempt failed because the connected party did not \
+                 properly respond after a period of time (os error 10060)"
+            ),
+            Some(C::Timeout)
+        );
+        assert_eq!(
+            classify_error_text("An existing connection was forcibly closed by the remote host. (os error 10054)"),
+            Some(C::Reset)
+        );
+        // Unix phrasings.
+        assert_eq!(
+            classify_error_text("connect 127.0.0.1:9: Connection refused (os error 111)"),
+            Some(C::Refused)
+        );
+        assert_eq!(
+            classify_error_text("Connection timed out (os error 110)"),
+            Some(C::Timeout)
+        );
+        assert_eq!(
+            classify_error_text("Resource temporarily unavailable (os error 11)"),
+            Some(C::WouldBlock)
+        );
+        assert_eq!(classify_error_text("dns example.af: no addresses"), None);
+    }
+
+    #[test]
+    fn io_error_kinds() {
+        use NetErrorClass as C;
+        assert_eq!(
+            classify_io_error(&io::Error::new(io::ErrorKind::ConnectionRefused, "x")),
+            C::Refused
+        );
+        assert_eq!(
+            classify_io_error(&io::Error::new(io::ErrorKind::TimedOut, "x")),
+            C::Timeout
+        );
+        assert!(C::WouldBlock.is_timeout_like() && C::Timeout.is_timeout_like());
+        assert!(!C::Refused.is_timeout_like());
+    }
+
+    #[test]
+    fn closed_loopback_is_refused_within_short_timeout() {
+        // The Windows CI failure this fixes: a 500 ms probe of a
+        // closed localhost port must classify Refused, not Timeout,
+        // on every platform.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let started = Instant::now();
+        let err = connect_timeout(&addr, Duration::from_millis(500)).unwrap_err();
+        assert_eq!(classify_io_error(&err), NetErrorClass::Refused, "{err}");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn open_loopback_connects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+    }
+}

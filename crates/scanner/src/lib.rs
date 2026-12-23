@@ -140,7 +140,7 @@ pub(crate) fn probe_port_detailed(
         let f = monitor::classify_scanner_error(&format!("bad address {ip}:{port}"));
         return (PortResult { port, open: false, banner: None, latency_ms: 0 }, Some(f));
     };
-    match TcpStream::connect_timeout(&sock, timeout) {
+    match unified_core::net::connect_timeout(&sock, timeout) {
         Ok(mut stream) => {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
             // HTTP probe for web ports; passive banner read otherwise.
@@ -154,7 +154,7 @@ pub(crate) fn probe_port_detailed(
             (PortResult { port, open: true, banner, latency_ms: started.elapsed().as_millis() }, None)
         }
         Err(e) => {
-            let f = monitor::classify_connect_kind(e.kind(), format!("connect {ip}:{port}: {e}"));
+            let f = monitor::classify_connect_error(&e, format!("connect {ip}:{port}: {e}"));
             (
                 PortResult { port, open: false, banner: None, latency_ms: started.elapsed().as_millis() },
                 Some(f),

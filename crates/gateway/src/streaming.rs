@@ -2955,7 +2955,10 @@ where
                 // timeout before anything was written), not a
                 // generic upstream error — the monitor must say so.
                 let lower = message.to_ascii_lowercase();
-                let timed_out = lower.contains("timed out")
+                let timed_out = unified_core::net::classify_error_text(&message)
+                        .map(|c| c.is_timeout_like())
+                        .unwrap_or(false)
+                    || lower.contains("timed out")
                     || lower.contains("timeout")
                     || lower.contains("would block")
                     || lower.contains("deadline")
@@ -3337,17 +3340,15 @@ pub fn open_upstream_stream_cancellable(
             } else {
                 remaining
             };
-            match TcpStream::connect_timeout(addr, slice) {
+            match unified_core::net::connect_timeout(addr, slice) {
                 Ok(s) => {
                     sock = Some(s);
                     break;
                 }
                 Err(e) => {
                     last_err = format!("connect {host}:{port}: {e}");
-                    let timed_out = matches!(
-                        e.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    );
+                    let timed_out =
+                        unified_core::net::classify_io_error(&e).is_timeout_like();
                     if request_cancel.is_none() || !timed_out {
                         break;
                     }

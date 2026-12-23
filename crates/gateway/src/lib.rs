@@ -4954,7 +4954,10 @@ impl Gateway {
     /// `GatewayError::timeout` / kept short for upstream.
     fn transport_error(&self, message: String) -> AttemptError {
         let lower = message.to_ascii_lowercase();
-        let timed_out = lower.contains("timed out")
+        let timed_out = unified_core::net::classify_error_text(&message)
+                .map(|c| c.is_timeout_like())
+                .unwrap_or(false)
+            || lower.contains("timed out")
             || lower.contains("timeout")
             || lower.contains("would block")
             || lower.contains("deadline")
