@@ -1,0 +1,602 @@
+[
+ {
+  "id": "eval5-video-1",
+  "request": "Film a short welcome piece showing visitors around a glassblowing studio",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval5-video-2",
+  "request": "For the orchard irrigation open day shoot arrivals first then demonstrations and only publish after captions are checked",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval5-video-3",
+  "request": "Make the clock repair shop welcome film \"open day\" within 2 minutes in mp4 format",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval5-video-4",
+  "request": "The evening literacy classes film rendered but its title card is blank rebuild that card and re-export only the opening",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval5-video-5",
+  "request": "Captions alone will not do the deliverable is a watchable glassblowing studio film with scenes",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval5-video-6",
+  "request": "Check the exported orchard irrigation clip on a phone for dark scenes and muffled sound",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval5-code-1",
+  "request": "Receipts for a clock repair shop sometimes print the previous customer name",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "reproduce",
+   "test",
+   "diff"
+  ]
+ },
+ {
+  "id": "eval5-code-2",
+  "request": "When evening literacy classes totals drift after a refund reproduce with one receipt fix the rounding then rerun every related test",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "reproduce",
+   "test",
+   "diff"
+  ]
+ },
+ {
+  "id": "eval5-code-3",
+  "request": "Show the first 6 failing glassblowing studio tests within 3 minutes",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "reproduce",
+   "test",
+   "diff"
+  ]
+ },
+ {
+  "id": "eval5-code-4",
+  "request": "The orchard irrigation patch fixed receipts but broke refunds read the new failure before touching more code",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "reproduce",
+   "test",
+   "diff"
+  ]
+ },
+ {
+  "id": "eval5-code-5",
+  "request": "This is not a health summary the clock repair shop program itself must be repaired",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "reproduce",
+   "test",
+   "diff"
+  ]
+ },
+ {
+  "id": "eval5-code-6",
+  "request": "Let staff search evening literacy classes records by phone number as well as name",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "reproduce",
+   "test",
+   "diff"
+  ]
+ },
+ {
+  "id": "eval5-news-1",
+  "request": "Round up what local papers reported about a glassblowing studio since yesterday",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "feeds",
+   "sources",
+   "dates"
+  ]
+ },
+ {
+  "id": "eval5-news-2",
+  "request": "Each morning collect orchard irrigation coverage overnight remove repeats and send the brief only after sources are attached",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "feeds",
+   "sources",
+   "dates"
+  ]
+ },
+ {
+  "id": "eval5-news-3",
+  "request": "Collect clock repair shop headlines from the last 4 days up to 18 stories in markdown format",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "feeds",
+   "sources",
+   "dates"
+  ]
+ },
+ {
+  "id": "eval5-news-4",
+  "request": "One evening literacy classes outlet recycled last week stories as new mark it and rebuild the brief from the rest",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "feeds",
+   "sources",
+   "dates"
+  ]
+ },
+ {
+  "id": "eval5-news-5",
+  "request": "Not our audience numbers gather what papers published about a glassblowing studio with sources",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "feeds",
+   "sources",
+   "dates"
+  ]
+ },
+ {
+  "id": "eval5-news-6",
+  "request": "Which orchard irrigation news sources have gone quiet this month",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "feeds",
+   "sources",
+   "dates"
+  ]
+ },
+ {
+  "id": "eval5-scanner-1",
+  "request": "Check shared clock repair shop drives for passwords stored in plain text",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "severity",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-scanner-2",
+  "request": "Before the evening literacy classes handover sweep shared folders rank exposed secrets and pause the transfer if a live key appears",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "severity",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-scanner-3",
+  "request": "Sweep glassblowing studio folders and list up to 25 findings in json format",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "severity",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-scanner-4",
+  "request": "The orchard irrigation sweep skipped the archive drive say so plainly and scan the remainder before reporting clean",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "severity",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-scanner-5",
+  "request": "Not a written summary search clock repair shop folders for secrets that must stay private",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "severity",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-scanner-6",
+  "request": "Tell me which evening literacy classes audit warnings need action this week",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "severity",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-telegram-1",
+  "request": "How many members joined the glassblowing studio channel during the holiday",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "evidence",
+   "human"
+  ]
+ },
+ {
+  "id": "eval5-telegram-2",
+  "request": "For the quarterly review chart orchard irrigation member growth note which posts drew joins and compare with the prior quarter",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "evidence",
+   "human"
+  ]
+ },
+ {
+  "id": "eval5-telegram-3",
+  "request": "Show clock repair shop channel growth over the last 21 days first 5 posts",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "evidence",
+   "human"
+  ]
+ },
+ {
+  "id": "eval5-telegram-4",
+  "request": "Member counts for evening literacy classes fell overnight check bot access before calling it real churn",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "evidence",
+   "human"
+  ]
+ },
+ {
+  "id": "eval5-telegram-5",
+  "request": "Press coverage aside show how our glassblowing studio channel audience changed this month",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "evidence",
+   "human"
+  ]
+ },
+ {
+  "id": "eval5-telegram-6",
+  "request": "Gather dated proof about the seller copying our orchard irrigation channel",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "evidence",
+   "human"
+  ]
+ },
+ {
+  "id": "eval5-gateway-1",
+  "request": "Pick a model that translates clock repair shop notices well for little money",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval5-gateway-2",
+  "request": "Translate evening literacy classes notices in batches cheapest capable model first and stop if quality checks start failing",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval5-gateway-3",
+  "request": "Summarise glassblowing studio notices in no more than 450 tokens in text format",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval5-gateway-4",
+  "request": "The chosen model returned an empty orchard irrigation translation check usage and ask me before trying again",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval5-gateway-5",
+  "request": "Skip the browser page choose a provider model for clock repair shop by price and quality",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval5-gateway-6",
+  "request": "Estimate the bill before summarising the evening literacy classes archive",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval5-media-1",
+  "request": "Subtitles under the glassblowing studio lesson run ahead of the voice",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval5-media-2",
+  "request": "Retime orchard irrigation lesson captions check reading speed on the longest lines and verify the final minute matches the voice",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval5-media-3",
+  "request": "Caption the clock repair shop lesson \"first session\" in srt format",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval5-media-4",
+  "request": "Captions match early in the evening literacy classes lesson but drift later realign the whole track and check both ends",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval5-media-5",
+  "request": "No new film only the glassblowing studio lesson subtitles need retiming",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval5-media-6",
+  "request": "Fans drown out the teacher in the orchard irrigation recording",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval5-website-1",
+  "request": "Ask the assistant page already open about clock repair shop opening times",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "browser",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval5-website-2",
+  "request": "Ask the open page about evening literacy classes fees save its reply and if it refuses report the wording without asking again",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "browser",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval5-website-3",
+  "request": "Ask the open page \"what are the charges\" about a glassblowing studio within 1 minutes",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "browser",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval5-website-4",
+  "request": "The page never answered about orchard irrigation and timed out state that clearly and do not submit again",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "browser",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval5-website-5",
+  "request": "Not a provider call ask the signed in page about clock repair shop in its tab",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "browser",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval5-website-6",
+  "request": "Keep a dated copy of the page answer about evening literacy classes",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "browser",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval5-orchestration-1",
+  "request": "Sequence the glassblowing studio opening so public steps follow every check",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "approval"
+  ]
+ },
+ {
+  "id": "eval5-orchestration-2",
+  "request": "Stage the orchard irrigation rollout preparation then verification then public release with approval gating the last stage",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "approval"
+  ]
+ },
+ {
+  "id": "eval5-orchestration-3",
+  "request": "Plan up to 10 clock repair shop stages over the last 30 days",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "approval"
+  ]
+ },
+ {
+  "id": "eval5-orchestration-4",
+  "request": "Stage two of evening literacy classes failed its gate repair that stage or return to the checkpoint before it",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "approval"
+  ]
+ },
+ {
+  "id": "eval5-orchestration-5",
+  "request": "More than a single action sequence the glassblowing studio stages with gates between them",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "approval"
+  ]
+ },
+ {
+  "id": "eval5-orchestration-6",
+  "request": "Hold the orchard irrigation announcement until I give the word",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "approval"
+  ]
+ },
+ {
+  "id": "eval5-core-1",
+  "request": "Is everything ready before we start on a clock repair shop today",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-core-2",
+  "request": "Before evening literacy classes work begins confirm each section is healthy and explain any monitor fault before we proceed",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-core-3",
+  "request": "Show glassblowing studio faults from the last 12 days first 9 errors",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-core-4",
+  "request": "Status shows green while orchard irrigation keeps failing compare monitor records before trusting it",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-core-5",
+  "request": "Not one section alone tell me whether everything is ready for a clock repair shop",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval5-core-6",
+  "request": "Why does the same evening literacy classes fault appear in the records weekly",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ }
+]

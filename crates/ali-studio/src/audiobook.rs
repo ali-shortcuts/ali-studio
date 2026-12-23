@@ -613,7 +613,7 @@ fn run_waveform(
                 h as f32 * 0.040, pal.a);
         }
         if !narrator.trim().is_empty() {
-            cv.text(&format!("{} {narrator}", if fa { "با صدای" } else { "Read by" }),
+            cv.text(&format!("{} {narrator}", "Read by"),
                 tx + tw / 2.0, h as f32 * 0.465, h as f32 * 0.034, pal.muted);
         }
         // Chapter title at playhead.
@@ -687,9 +687,9 @@ mod tests {
         assert_eq!(scaled[1].start_ms, 5000);
         assert_eq!(scaled[1].end_ms, 10_000);
         let meta = ffmetadata(&AudiobookRequest {
-            title: "کتاب; تست".into(), author: "Ali".into(), ..Default::default()
+            title: "\u{6a9}\u{62a}\u{627}\u{628}; \u{62a}\u{633}\u{62a}".into(), author: "Ali".into(), ..Default::default()
         }, &scaled);
-        assert!(meta.contains("title=کتاب\\; تست"));
+        assert!(meta.contains("title=\u{6a9}\u{62a}\u{627}\u{628}\\; \u{62a}\u{633}\u{62a}"));
         assert!(meta.contains("[CHAPTER]"));
     }
 

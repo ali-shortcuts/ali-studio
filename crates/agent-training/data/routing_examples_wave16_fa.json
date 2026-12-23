@@ -1,0 +1,650 @@
+[
+ {
+  "id": "w16-video-natural_scenario_v2_fa-1",
+  "section": "video",
+  "request": "برای روز بازدید کارگاه شیشه‌گری فیلم خوشامد آماده شود و عنوان‌ها پیش از نشر بررسی شوند",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Inspect source media and probe duration, streams and loudness",
+   "Build a scene plan with hook, beats and captions",
+   "Compose the edit spec (trim, overlay, transitions, audio ducking)",
+   "Render a draft and sample frames for review",
+   "Run QC: black/freeze/silence/loudness and caption timing"
+  ],
+  "skills": [
+   "video.director",
+   "video.edit-spec",
+   "video.qc-reviewer"
+  ],
+  "tools": [
+   "unified_tool_search",
+   "unified_tool_describe",
+   "media_tools",
+   "media_doctor"
+  ],
+  "verification": "Probe the rendered file, sample frames, check loudness and caption sync; report proven vs unproven.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-video-natural_scenario_v2_fa-2",
+  "section": "video",
+  "request": "معرفی تصویری آبیاری باغ میوه کوتاه و روشن ساخته شود تا بازدیدکننده تازه آن را بفهمد",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Inspect source media and probe duration, streams and loudness",
+   "Build a scene plan with hook, beats and captions",
+   "Compose the edit spec (trim, overlay, transitions, audio ducking)",
+   "Render a draft and sample frames for review",
+   "Run QC: black/freeze/silence/loudness and caption timing"
+  ],
+  "skills": [
+   "video.director",
+   "video.edit-spec",
+   "video.qc-reviewer"
+  ],
+  "tools": [
+   "unified_tool_search",
+   "unified_tool_describe",
+   "media_tools",
+   "media_doctor"
+  ],
+  "verification": "Probe the rendered file, sample frames, check loudness and caption sync; report proven vs unproven.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-code-natural_scenario_v2_fa-1",
+  "section": "code",
+  "request": "رسیدهای دکان ترمیم ساعت نام مشتری قبلی را نشان می‌دهند علت را پیدا و با آزمایش اصلاح کن",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Read the existing code and reproduce the problem first",
+   "Write a bounded plan naming files and risks",
+   "Implement the smallest root-cause change",
+   "Run unit tests and the relevant integration checks",
+   "Review the diff for regressions and scope creep"
+  ],
+  "skills": [
+   "code.plan",
+   "code.implement",
+   "code.verify"
+  ],
+  "tools": [
+   "unified_tool_search",
+   "unified_tool_describe",
+   "orchestration_verify",
+   "unified_status"
+  ],
+  "verification": "Tests pass on the exact change, diff reviewed, no unrelated files touched.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-code-natural_scenario_v2_fa-2",
+  "section": "code",
+  "request": "در برنامه کلاس‌های سوادآموزی شامگاهی جستجو با شماره تلفن افزوده شود و جستجوی نام همچنان کار کند",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Read the existing code and reproduce the problem first",
+   "Write a bounded plan naming files and risks",
+   "Implement the smallest root-cause change",
+   "Run unit tests and the relevant integration checks",
+   "Review the diff for regressions and scope creep"
+  ],
+  "skills": [
+   "code.plan",
+   "code.implement",
+   "code.verify"
+  ],
+  "tools": [
+   "unified_tool_search",
+   "unified_tool_describe",
+   "orchestration_verify",
+   "unified_status"
+  ],
+  "verification": "Tests pass on the exact change, diff reviewed, no unrelated files touched.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-news-natural_scenario_v2_fa-1",
+  "section": "news",
+  "request": "خبرهای روزنامه‌ها درباره کارگاه شیشه‌گری از دیروز جمع شود و منبع هر خبر کنارش نوشته شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Check configured feeds and their freshness",
+   "Fetch headlines for the requested topic and window",
+   "Classify and de-duplicate stories, keep source links",
+   "Summarise with dates and attribution, flag single-source items"
+  ],
+  "skills": [
+   "news.fetch",
+   "news.classify",
+   "news.brief"
+  ],
+  "tools": [
+   "news_feeds",
+   "news_fetch",
+   "news_classify"
+  ],
+  "verification": "Every claim traces to a fetched item with source and date; stale feeds flagged.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-news-natural_scenario_v2_fa-2",
+  "section": "news",
+  "request": "منبع‌های خبر آبیاری باغ میوه بررسی شوند و آن‌هایی که خاموش شده‌اند روشن علامت بخورند",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Check configured feeds and their freshness",
+   "Fetch headlines for the requested topic and window",
+   "Classify and de-duplicate stories, keep source links",
+   "Summarise with dates and attribution, flag single-source items"
+  ],
+  "skills": [
+   "news.fetch",
+   "news.classify",
+   "news.brief"
+  ],
+  "tools": [
+   "news_feeds",
+   "news_fetch",
+   "news_classify"
+  ],
+  "verification": "Every claim traces to a fetched item with source and date; stale feeds flagged.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-scanner-natural_scenario_v2_fa-1",
+  "section": "scanner",
+  "request": "پوشه‌های مشترک دکان ترمیم ساعت برای رمز آشکار بررسی و یافته‌ها بر اساس خطر مرتب شوند",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "List available checks in the scanner catalog",
+   "Run the scan on the requested target only",
+   "Triage findings by severity and false-positive risk",
+   "Report evidence per finding, never auto-fix silently"
+  ],
+  "skills": [
+   "scanner.audit",
+   "scanner.triage"
+  ],
+  "tools": [
+   "scanner_catalog",
+   "scanner_scan",
+   "unified_monitor_issues"
+  ],
+  "verification": "Findings reproduced from scan output; severity and evidence attached.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-scanner-natural_scenario_v2_fa-2",
+  "section": "scanner",
+  "request": "پس از تبدیل رمزهای کلاس‌های سوادآموزی شامگاهی بررسی دوباره انجام و با گزارش نخست مقایسه شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "List available checks in the scanner catalog",
+   "Run the scan on the requested target only",
+   "Triage findings by severity and false-positive risk",
+   "Report evidence per finding, never auto-fix silently"
+  ],
+  "skills": [
+   "scanner.audit",
+   "scanner.triage"
+  ],
+  "tools": [
+   "scanner_catalog",
+   "scanner_scan",
+   "unified_monitor_issues"
+  ],
+  "verification": "Findings reproduced from scan output; severity and evidence attached.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-telegram-natural_scenario_v2_fa-1",
+  "section": "telegram",
+  "request": "شمار اعضای کانال تلگرام کارگاه شیشه‌گری در ماه گذشته و پست‌های پرعضو گزارش داده شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Confirm bot status and which chats are registered",
+   "Use Bot API data only for chats the bot legitimately serves",
+   "Analyse or prepare the requested action with human review",
+   "For abuse reports, build an evidence bundle for official submission"
+  ],
+  "skills": [
+   "telegram.manage",
+   "telegram.analytics",
+   "telegram.reporting"
+  ],
+  "tools": [
+   "telegram_status",
+   "telegram_chats",
+   "telegram_analytics",
+   "telegram_reporting_create",
+   "telegram_reporting_list"
+  ],
+  "verification": "Bot-API-only, human-reviewed, no spam/forced adds/fake reports; ban decision stays Telegram's.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-telegram-natural_scenario_v2_fa-2",
+  "section": "telegram",
+  "request": "درباره حساب جعلی آبیاری باغ میوه سند تاریخ‌دار جمع و برای گزارش رسمی آماده شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Confirm bot status and which chats are registered",
+   "Use Bot API data only for chats the bot legitimately serves",
+   "Analyse or prepare the requested action with human review",
+   "For abuse reports, build an evidence bundle for official submission"
+  ],
+  "skills": [
+   "telegram.manage",
+   "telegram.analytics",
+   "telegram.reporting"
+  ],
+  "tools": [
+   "telegram_status",
+   "telegram_chats",
+   "telegram_analytics",
+   "telegram_reporting_create",
+   "telegram_reporting_list"
+  ],
+  "verification": "Bot-API-only, human-reviewed, no spam/forced adds/fake reports; ban decision stays Telegram's.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-gateway-natural_scenario_v2_fa-1",
+  "section": "gateway",
+  "request": "برای ترجمه اطلاعیه‌های دکان ترمیم ساعت مدل ارزان و دقیق با قیمت معلوم انتخاب شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "List configured gateway models and health",
+   "Pick the model by capability, cost and locality, log the choice",
+   "Send the request once with a bounded budget",
+   "Verify the reply shape and record usage"
+  ],
+  "skills": [
+   "gateway.route",
+   "gateway.budget"
+  ],
+  "tools": [
+   "gateway_models",
+   "gateway_chat",
+   "unified_models"
+  ],
+  "verification": "Model choice logged with reasons; usage recorded; no silent provider switch.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-gateway-natural_scenario_v2_fa-2",
+  "section": "gateway",
+  "request": "هزینه خلاصه‌سازی اسناد کلاس‌های سوادآموزی شامگاهی پیش از آغاز کار برآورد و سقف آن تعیین شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "List configured gateway models and health",
+   "Pick the model by capability, cost and locality, log the choice",
+   "Send the request once with a bounded budget",
+   "Verify the reply shape and record usage"
+  ],
+  "skills": [
+   "gateway.route",
+   "gateway.budget"
+  ],
+  "tools": [
+   "gateway_models",
+   "gateway_chat",
+   "unified_models"
+  ],
+  "verification": "Model choice logged with reasons; usage recorded; no silent provider switch.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-media-natural_scenario_v2_fa-1",
+  "section": "media",
+  "request": "زیرنویس درس کارگاه شیشه‌گری با صدا هماهنگ و سرعت خواندن آن برای شاگردان مناسب شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Check media tools and doctor status for required engines",
+   "Probe the input file before transforming it",
+   "Apply the caption/audio/ingest step with explicit settings",
+   "Verify output duration, streams and levels"
+  ],
+  "skills": [
+   "media.caption",
+   "media.audio",
+   "media.ingest"
+  ],
+  "tools": [
+   "media_tools",
+   "media_doctor",
+   "unified_tool_search"
+  ],
+  "verification": "Output probed; missing engines refused clearly, never faked.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-media-natural_scenario_v2_fa-2",
+  "section": "media",
+  "request": "صدای آموزگار در ثبت آبیاری باغ میوه از سر و صدای محیط جدا و سطح آن برابر شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Check media tools and doctor status for required engines",
+   "Probe the input file before transforming it",
+   "Apply the caption/audio/ingest step with explicit settings",
+   "Verify output duration, streams and levels"
+  ],
+  "skills": [
+   "media.caption",
+   "media.audio",
+   "media.ingest"
+  ],
+  "tools": [
+   "media_tools",
+   "media_doctor",
+   "unified_tool_search"
+  ],
+  "verification": "Output probed; missing engines refused clearly, never faked.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-website-natural_scenario_v2_fa-1",
+  "section": "website",
+  "request": "در برگه باز از سایت درباره ساعت کاری دکان ترمیم ساعت پرسیده و پاسخ نگهداری شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "List website models and their sign-in state",
+   "Use the one already-open browser, one tab per site",
+   "Send the prompt once; fail fast on site refusal (e.g. HTTP 418)",
+   "Snapshot the result and record exactly what the site returned"
+  ],
+  "skills": [
+   "website.chat",
+   "website.snapshot"
+  ],
+  "tools": [
+   "website_sites",
+   "website_chat",
+   "website_snapshot"
+  ],
+  "verification": "One-browser rule kept; refusals reported, never bypassed or resent.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-website-natural_scenario_v2_fa-2",
+  "section": "website",
+  "request": "اگر سایت پرسش کلاس‌های سوادآموزی شامگاهی را رد کرد متن دقیق رد شدن گزارش و دوباره فرستاده نشود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "List website models and their sign-in state",
+   "Use the one already-open browser, one tab per site",
+   "Send the prompt once; fail fast on site refusal (e.g. HTTP 418)",
+   "Snapshot the result and record exactly what the site returned"
+  ],
+  "skills": [
+   "website.chat",
+   "website.snapshot"
+  ],
+  "tools": [
+   "website_sites",
+   "website_chat",
+   "website_snapshot"
+  ],
+  "verification": "One-browser rule kept; refusals reported, never bypassed or resent.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-orchestration-natural_scenario_v2_fa-1",
+  "section": "orchestration",
+  "request": "کار کارگاه شیشه‌گری مرحله‌ای پیش برود و گام عمومی فقط پس از تأیید انسانی اجرا شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Decompose the goal into a task DAG with dependencies",
+   "Bound budget, retries and tool rounds before starting",
+   "Execute ready steps with exactly-once dispatch per call id",
+   "Verify each step against its criteria; repair within bounds",
+   "Checkpoint so the run can resume after interruption"
+  ],
+  "skills": [
+   "orchestration.plan",
+   "orchestration.verify",
+   "orchestration.checkpoint"
+  ],
+  "tools": [
+   "orchestration_verify",
+   "unified_status",
+   "ask_human"
+  ],
+  "verification": "Verifier verdict per step, evidence trail kept, budget respected.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-orchestration-natural_scenario_v2_fa-2",
+  "section": "orchestration",
+  "request": "کار متوقف‌شده آبیاری باغ میوه از آخرین نقطه ذخیره ادامه و مرحله‌های تمام‌شده بررسی شوند",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Decompose the goal into a task DAG with dependencies",
+   "Bound budget, retries and tool rounds before starting",
+   "Execute ready steps with exactly-once dispatch per call id",
+   "Verify each step against its criteria; repair within bounds",
+   "Checkpoint so the run can resume after interruption"
+  ],
+  "skills": [
+   "orchestration.plan",
+   "orchestration.verify",
+   "orchestration.checkpoint"
+  ],
+  "tools": [
+   "orchestration_verify",
+   "unified_status",
+   "ask_human"
+  ],
+  "verification": "Verifier verdict per step, evidence trail kept, budget respected.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-core-natural_scenario_v2_fa-1",
+  "section": "core",
+  "request": "آمادگی کلی ابزار برای دکان ترمیم ساعت و علت خطاهای تکرارشونده مانیتور گزارش داده شود",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Read overall status before changing anything",
+   "Check monitor issues for the affected section",
+   "Diagnose from evidence, not guesses",
+   "Apply the smallest fix and re-check status"
+  ],
+  "skills": [
+   "core.status",
+   "core.monitor",
+   "core.doctor"
+  ],
+  "tools": [
+   "unified_status",
+   "unified_monitor_issues",
+   "unified_tool_search"
+  ],
+  "verification": "Status before/after compared; monitor shows no new issue.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ },
+ {
+  "id": "w16-core-natural_scenario_v2_fa-2",
+  "section": "core",
+  "request": "پیش از ساختن ابزار تازه برای کلاس‌های سوادآموزی شامگاهی قابلیت‌های موجود در فهرست جستجو شوند",
+  "plan": [
+   "Route the Persian request data to its section; reply strings stay English",
+   "Read overall status before changing anything",
+   "Check monitor issues for the affected section",
+   "Diagnose from evidence, not guesses",
+   "Apply the smallest fix and re-check status"
+  ],
+  "skills": [
+   "core.status",
+   "core.monitor",
+   "core.doctor"
+  ],
+  "tools": [
+   "unified_status",
+   "unified_monitor_issues",
+   "unified_tool_search"
+  ],
+  "verification": "Status before/after compared; monitor shows no new issue.",
+  "ask_first": false,
+  "stop_rules": [
+   "Stop on refusal or hard budget limit; report, do not bypass or resend.",
+   "Stop after bounded retries; escalate with evidence."
+  ],
+  "mode": "natural_scenario_v2_fa",
+  "difficulty": 3,
+  "weight": 1.2,
+  "lang": "fa"
+ }
+]

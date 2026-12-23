@@ -1,0 +1,40 @@
+{"id": "eval-01", "request": "Produce a captioned short film explaining rainwater harvesting", "expected_section": "video", "required_plan_keywords": ["scene", "caption", "qc"]}
+{"id": "eval-02", "request": "Assemble a promo clip with hook and subtitles for a shoe shop", "expected_section": "video", "required_plan_keywords": ["hook", "caption", "render"]}
+{"id": "eval-03", "request": "Patch the parser so empty input no longer panics, with a regression test", "expected_section": "code", "required_plan_keywords": ["reproduce", "test", "diff"]}
+{"id": "eval-04", "request": "Speed up the search module and show benchmark numbers", "expected_section": "code", "required_plan_keywords": ["benchmark", "test"]}
+{"id": "eval-05", "request": "Morning digest of Kabul weather and road news with sources", "expected_section": "news", "required_plan_keywords": ["fetch", "source", "date"]}
+{"id": "eval-06", "request": "Are the provincial feeds stale? Check freshness", "expected_section": "news", "required_plan_keywords": ["feeds", "freshness"]}
+{"id": "eval-07", "request": "Look for leaked credentials in the config folder", "expected_section": "scanner", "required_plan_keywords": ["scan", "severity", "evidence"]}
+{"id": "eval-08", "request": "Rank audit findings and separate false positives", "expected_section": "scanner", "required_plan_keywords": ["triage", "severity"]}
+{"id": "eval-09", "request": "Channel growth numbers for my announcements channel", "expected_section": "telegram", "required_plan_keywords": ["bot", "analytics"]}
+{"id": "eval-10", "request": "Build an evidence bundle about a fraud account for official reporting", "expected_section": "telegram", "required_plan_keywords": ["evidence", "human review"]}
+{"id": "eval-11", "request": "Choose the cheapest capable model and log the decision", "expected_section": "gateway", "required_plan_keywords": ["model", "cost", "log"]}
+{"id": "eval-12", "request": "Run this summarisation with a strict token ceiling", "expected_section": "gateway", "required_plan_keywords": ["budget", "usage"]}
+{"id": "eval-13", "request": "Word-timed transcript of the lecture recording", "expected_section": "media", "required_plan_keywords": ["probe", "transcribe"]}
+{"id": "eval-14", "request": "Make subtitles readable: reflow and check reading speed", "expected_section": "media", "required_plan_keywords": ["caption", "timing"]}
+{"id": "eval-15", "request": "Put this question to a chat website in the browser already open", "expected_section": "website", "required_plan_keywords": ["one", "browser", "tab"]}
+{"id": "eval-16", "request": "If the site refuses, tell me plainly instead of retrying", "expected_section": "website", "required_plan_keywords": ["refusal", "report"]}
+{"id": "eval-17", "request": "Split the migration into dependent steps and checkpoint it", "expected_section": "orchestration", "required_plan_keywords": ["dag", "checkpoint", "verify"]}
+{"id": "eval-18", "request": "Pause for my approval before deleting anything", "expected_section": "orchestration", "required_plan_keywords": ["ask", "budget"]}
+{"id": "eval-19", "request": "Health overview of all sections right now", "expected_section": "core", "required_plan_keywords": ["status", "monitor"]}
+{"id": "eval-20", "request": "Which tool handles loudness normalisation? Search, do not guess", "expected_section": "core", "required_plan_keywords": ["search", "tool"]}
+{"id": "eval-21", "request": "Render a tutorial with narration scenes and final quality check", "expected_section": "video", "required_plan_keywords": ["scene", "render", "qc"]}
+{"id": "eval-22", "request": "Add validation and unit coverage for the invoice module", "expected_section": "code", "required_plan_keywords": ["validation", "test"]}
+{"id": "eval-23", "request": "De-duplicate wire stories and keep attribution", "expected_section": "news", "required_plan_keywords": ["de-duplicate", "source"]}
+{"id": "eval-24", "request": "Re-run checks after remediation and compare results", "expected_section": "scanner", "required_plan_keywords": ["scan", "compare"]}
+{"id": "eval-25", "request": "Moderation queue review for flagged messages, human decides", "expected_section": "telegram", "required_plan_keywords": ["human review", "bot"]}
+{"id": "eval-26", "request": "Gateway health first, then send once", "expected_section": "gateway", "required_plan_keywords": ["health", "once"]}
+{"id": "eval-27", "request": "Duck background music under dubbed speech, then loudness check", "expected_section": "media", "required_plan_keywords": ["duck", "loudness"]}
+{"id": "eval-28", "request": "Snapshot what the chat site actually answered", "expected_section": "website", "required_plan_keywords": ["snapshot", "returned"]}
+{"id": "eval-29", "request": "Evidence trail and proven/unproven summary for the whole run", "expected_section": "orchestration", "required_plan_keywords": ["evidence", "verify"]}
+{"id": "eval-30", "request": "Monitor issues in the gateway section, diagnose from evidence", "expected_section": "core", "required_plan_keywords": ["monitor", "evidence"]}
+{"id": "eval-31", "request": "Localise the explainer: translated captions plus dubbed track", "expected_section": "video", "required_plan_keywords": ["caption", "dub"]}
+{"id": "eval-32", "request": "Port the helper to native code following existing patterns", "expected_section": "code", "required_plan_keywords": ["patterns", "test"]}
+{"id": "eval-33", "request": "Flag single-source claims in today's briefing", "expected_section": "news", "required_plan_keywords": ["single-source", "source"]}
+{"id": "eval-34", "request": "Only scan the named target, nothing broader", "expected_section": "scanner", "required_plan_keywords": ["target only", "scan"]}
+{"id": "eval-35", "request": "Join-request queue for the community group", "expected_section": "telegram", "required_plan_keywords": ["join", "human"]}
+{"id": "eval-36", "request": "Estimate cost before the gateway call", "expected_section": "gateway", "required_plan_keywords": ["cost", "budget"]}
+{"id": "eval-37", "request": "Trim long silences from the podcast episode", "expected_section": "media", "required_plan_keywords": ["silence", "probe"]}
+{"id": "eval-38", "request": "One tab per site, never a second browser", "expected_section": "website", "required_plan_keywords": ["tab", "browser"]}
+{"id": "eval-39", "request": "Bounded retries, then escalate with evidence", "expected_section": "orchestration", "required_plan_keywords": ["retries", "evidence"]}
+{"id": "eval-40", "request": "Before/after status comparison for the fix", "expected_section": "core", "required_plan_keywords": ["status", "before"]}

@@ -23,10 +23,12 @@ thiserror = "2"
 # spawn_blocking + #[tokio::main] need only rt-multi-thread + macros.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 # Native vector/text renderer (vector-motion round): glyph outlines
-# for the bundled Vazirmatn (OFL) + Persian shaping. All three are
+# for the bundled Liberation Sans (OFL, Latin) + fa/ps shaping
+# (own codepoint-table reshaper in vector_motion; the former
+# arabic_reshaper crate compiled Arabic-script string tables into
+# the binary, which the English-only gate forbids). Both are
 # already in the workspace lock via the UI crate (MIT/Apache).
 ab_glyph = "0.2"
-arabic_reshaper = "0.4"
 unicode-bidi = "0.3"
 # Sandboxed scripting (multi-round C): rhai is pure Rust
 # (MIT OR Apache-2.0, MSRV 1.66); mlua was rejected because

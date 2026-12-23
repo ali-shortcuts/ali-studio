@@ -172,19 +172,19 @@ fn font_check() -> DoctorCheck {
             DoctorCheck::ok("font", format!("ALI_STUDIO_FONT={p}"))
         } else {
             DoctorCheck::warn("font", format!("ALI_STUDIO_FONT={p} does not exist"),
-                "point ALI_STUDIO_FONT at a real .ttf (e.g. Vazirmatn) or unset it")
+                "point ALI_STUDIO_FONT at a real .ttf (e.g. a fa/ps font file) or unset it")
         };
     }
-    // Bundled Vazirmatn ships in the UI binary; drawtext needs a file.
+    // Bundled Liberation Sans ships in the UI binary; drawtext needs a file.
     let candidates = [
         "/usr/share/fonts", "C:\\Windows\\Fonts",
     ];
     for dir in candidates {
         if PathBuf::from(dir).is_dir() {
-            return DoctorCheck::ok("font", format!("system fonts at {dir}; GUI bundles Vazirmatn (OFL)"));
+            return DoctorCheck::ok("font", format!("system fonts at {dir}; GUI bundles Liberation Sans (OFL)"));
         }
     }
-    DoctorCheck::warn("font", "no system font dir found; GUI still bundles Vazirmatn".into(),
+    DoctorCheck::warn("font", "no system font dir found; GUI still bundles Liberation Sans".into(),
         "set ALI_STUDIO_FONT to a .ttf for drawtext titles")
 }
 

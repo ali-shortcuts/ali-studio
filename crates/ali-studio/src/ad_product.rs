@@ -35,12 +35,12 @@ pub struct AdProductRequest {
     pub product: String,
     #[serde(default)]
     pub tagline: String,
-    /// Caller price text, e.g. "۹۹۹٬۰۰۰ تومان" or "$49".
+    /// Caller price text, e.g. "$49" or "999,000".
     #[serde(default)]
     pub price: String,
     #[serde(default)]
     pub old_price: String,
-    /// Caller call-to-action, e.g. "همین حالا سفارش بده".
+    /// Caller call-to-action, e.g. "Order now".
     #[serde(default)]
     pub cta: String,
     #[serde(default)]

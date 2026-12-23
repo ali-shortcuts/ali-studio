@@ -3208,7 +3208,7 @@ fn write_ass_subs(cues: &[SubCue]) -> (String, Vec<String>) {
             .collect();
         let style = if style.trim().is_empty() { "Default".to_string() } else { style };
         out.push_str(&format!(
-            "Style: {style},Vazirmatn,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,36,1\n"
+            "Style: {style},Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,36,1\n"
         ));
     }
     out.push_str("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");

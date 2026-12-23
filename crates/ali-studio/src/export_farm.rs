@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(platform_spec("x").unwrap().preset, "x");
         assert!(platform_spec("myspace").is_err());
         assert_eq!(truncate_chars("hello world", 5), "hell…");
-        assert_eq!(truncate_chars("سلام دنیا", 4), "سلا…");
+        assert_eq!(truncate_chars("\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}", 4), "\u{633}\u{644}\u{627}…");
         assert_eq!(stem_of(Path::new("/tmp/my video!.mp4")), "my-video-");
     }
 

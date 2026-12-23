@@ -1,0 +1,102 @@
+[
+ {
+  "id": "eval3-video-fa-1",
+  "request": "برای یک ورکشاپ بایسکل اول فیلم را بررسی کن بعد صحنه بساز و زیرنویس را کنترل کن",
+  "expected_section": "video",
+  "required_plan_keywords": [
+   "scene",
+   "caption",
+   "qc"
+  ]
+ },
+ {
+  "id": "eval3-code-fa-1",
+  "request": "خطای برنامه تعاونی عسل را پیدا کن اصلاح کن و آزمایش‌ها را دوباره بگیر",
+  "expected_section": "code",
+  "required_plan_keywords": [
+   "reproduce",
+   "test",
+   "diff"
+  ]
+ },
+ {
+  "id": "eval3-news-fa-1",
+  "request": "خبرهای عضویت کتابخانه را از منبع معتبر جمع کن و با تاریخ خلاصه کن",
+  "expected_section": "news",
+  "required_plan_keywords": [
+   "feeds",
+   "sources",
+   "dates"
+  ]
+ },
+ {
+  "id": "eval3-scanner-fa-1",
+  "request": "فایل‌های کارگاه قالین را برای کلید افشاشده بررسی کن و نتیجه را مرتب کن",
+  "expected_section": "scanner",
+  "required_plan_keywords": [
+   "scan",
+   "severity",
+   "evidence"
+  ]
+ },
+ {
+  "id": "eval3-telegram-fa-1",
+  "request": "آمار کانال تلگرام یک ورکشاپ بایسکل و پیام‌های علامت‌خورده را نشان بده",
+  "expected_section": "telegram",
+  "required_plan_keywords": [
+   "bot",
+   "evidence",
+   "human"
+  ]
+ },
+ {
+  "id": "eval3-gateway-fa-1",
+  "request": "برای تعاونی عسل مدل ارزان و توانمند انتخاب کن و هزینه را ثبت کن",
+  "expected_section": "gateway",
+  "required_plan_keywords": [
+   "model",
+   "budget",
+   "usage"
+  ]
+ },
+ {
+  "id": "eval3-media-fa-1",
+  "request": "زیرنویس و صدای عضویت کتابخانه را اصلاح کن و خروجی را بررسی کن",
+  "expected_section": "media",
+  "required_plan_keywords": [
+   "probe",
+   "caption",
+   "verify"
+  ]
+ },
+ {
+  "id": "eval3-website-fa-1",
+  "request": "در برگه باز مرورگر از سایت گفتگو درباره کارگاه قالین بپرس و پاسخ را نگه دار",
+  "expected_section": "website",
+  "required_plan_keywords": [
+   "browser",
+   "tab",
+   "snapshot"
+  ]
+ },
+ {
+  "id": "eval3-orchestration-fa-1",
+  "request": "کار یک ورکشاپ بایسکل را مرحله‌ای پیش ببر و پیش از نشر تأیید بگیر",
+  "expected_section": "orchestration",
+  "required_plan_keywords": [
+   "checkpoint",
+   "verify",
+   "budget"
+  ]
+ },
+ {
+  "id": "eval3-core-fa-1",
+  "request": "وضعیت کلی سیستم و خطاهای ثبت‌شده تعاونی عسل را گزارش بده",
+  "expected_section": "core",
+  "required_plan_keywords": [
+   "status",
+   "monitor",
+   "evidence"
+  ]
+ }
+]
