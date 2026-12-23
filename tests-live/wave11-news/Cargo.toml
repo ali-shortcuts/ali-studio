@@ -1,0 +1,11 @@
+[package]
+name = "wave11-news-harness"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+unified-news = { path = "../../crates/news" }
+unified-core = { path = "../../crates/core" }
+serde_json = "1"

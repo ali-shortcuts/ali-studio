@@ -1,0 +1,2 @@
+cannot use -cpuprofile flag with multiple packages
+error: the workload failed (exit status: 1)

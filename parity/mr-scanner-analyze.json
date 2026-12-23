@@ -1,0 +1,1857 @@
+{
+  "schema": "rust-anything/analyze@1",
+  "language": "kotlin",
+  "summary": {
+    "packages": 3,
+    "source_files": 46,
+    "test_files": 11,
+    "ui_files": 0,
+    "loc": 5809,
+    "units": 18,
+    "ready": 11,
+    "caution": 5,
+    "blocked": 2,
+    "keep": 0,
+    "parse_errors": 3
+  },
+  "packages": [
+    {
+      "name": "app",
+      "dir": "app",
+      "order": 1,
+      "runtime": "portable",
+      "workspace_deps": [],
+      "test_files": 0,
+      "units": [
+        "app/src/main/java/com/mrscanner/omega/",
+        "app/src/main/java/com/mrscanner/omega/network/"
+      ]
+    },
+    {
+      "name": "cli",
+      "dir": "cli",
+      "order": 2,
+      "runtime": "portable",
+      "workspace_deps": [],
+      "test_files": 0,
+      "units": [
+        "cli/src/main/kotlin/com/mrscanner/omega/cli/"
+      ]
+    },
+    {
+      "name": "core",
+      "dir": "core",
+      "order": 3,
+      "runtime": "portable",
+      "workspace_deps": [],
+      "test_files": 11,
+      "units": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/cli/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/db/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/export/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/metrics/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/model/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/security/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/settings/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/update/"
+      ]
+    }
+  ],
+  "units": [
+    {
+      "id": "app/src/main/java/com/mrscanner/omega/",
+      "package": "app",
+      "files": [
+        "app/src/main/java/com/mrscanner/omega/MainActivity.kt",
+        "app/src/main/java/com/mrscanner/omega/OmegaApp.kt",
+        "app/src/main/java/com/mrscanner/omega/service/ScanForegroundService.kt",
+        "app/src/main/java/com/mrscanner/omega/work/ReverifyScheduler.kt",
+        "app/src/main/java/com/mrscanner/omega/work/ReverifyWorker.kt"
+      ],
+      "loc": 879,
+      "wave": 8,
+      "readiness": 0,
+      "status": "blocked",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 4,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:182",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:188",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:196"
+          ]
+        },
+        {
+          "risk": "integer-semantics",
+          "severity": "medium",
+          "count": 15,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:291",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:297",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:298"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 15,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:58",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:59",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:60"
+          ]
+        },
+        {
+          "risk": "dynamic-typing",
+          "severity": "medium",
+          "count": 13,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:375",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:378",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:382"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 13,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:94",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:135",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:246"
+          ]
+        },
+        {
+          "risk": "concurrency",
+          "severity": "medium",
+          "count": 10,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:42",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:43",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:44"
+          ]
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 9,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/OmegaApp.kt:87",
+            "app/src/main/java/com/mrscanner/omega/OmegaApp.kt:97",
+            "app/src/main/java/com/mrscanner/omega/OmegaApp.kt:98"
+          ]
+        },
+        {
+          "risk": "class-inheritance",
+          "severity": "medium",
+          "count": 5,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:55",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:307",
+            "app/src/main/java/com/mrscanner/omega/OmegaApp.kt:31"
+          ]
+        },
+        {
+          "risk": "division-semantics",
+          "severity": "medium",
+          "count": 5,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:379",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:448",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:541"
+          ]
+        },
+        {
+          "risk": "app-state",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/work/ReverifyScheduler.kt:21",
+            "app/src/main/java/com/mrscanner/omega/work/ReverifyScheduler.kt:29"
+          ]
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:623"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 22,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:74",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:82",
+            "app/src/main/java/com/mrscanner/omega/MainActivity.kt:103"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 1,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/work/ReverifyWorker.kt:21"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "app/src/main/java/com/mrscanner/omega/network/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/cli/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/db/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/settings/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/update/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "android.app",
+        "android.content",
+        "android.graphics",
+        "android.net",
+        "android.os",
+        "android.provider",
+        "android.util",
+        "android.view",
+        "android.widget",
+        "androidx.appcompat",
+        "androidx.core",
+        "androidx.work",
+        "kotlinx.coroutines"
+      ],
+      "direct_tests": 0,
+      "fan_in": 0,
+      "density": 0.6,
+      "priority": 5,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "`android.app` has no Rust equivalent.",
+        "`android.content` has no Rust equivalent.",
+        "`android.graphics` has no Rust equivalent.",
+        "`android.net` has no Rust equivalent.",
+        "`android.os` has no Rust equivalent.",
+        "`android.provider` has no Rust equivalent.",
+        "`android.util` has no Rust equivalent.",
+        "`android.view` has no Rust equivalent.",
+        "`android.widget` has no Rust equivalent.",
+        "`androidx.appcompat` has no Rust equivalent.",
+        "`androidx.core` has no Rust equivalent.",
+        "`androidx.work` has no Rust equivalent.",
+        "One unit with `app/src/main/java/com/mrscanner/omega/service/`, `app/src/main/java/com/mrscanner/omega/work/`: they import each other, so they are ported together.",
+        "No tests found: write characterization tests against the original code first.",
+        "Check the runtime boundary with `app/src/main/java/com/mrscanner/omega/network/`, `core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/`, `core/src/main/kotlin/com/mrscanner/omega/core/cli/`, `core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/`, `core/src/main/kotlin/com/mrscanner/omega/core/db/`, `core/src/main/kotlin/com/mrscanner/omega/core/eventbus/`, `core/src/main/kotlin/com/mrscanner/omega/core/network/`, `core/src/main/kotlin/com/mrscanner/omega/core/scheduler/`, `core/src/main/kotlin/com/mrscanner/omega/core/settings/`, `core/src/main/kotlin/com/mrscanner/omega/core/update/` before porting."
+      ],
+      "merged": [
+        "app/src/main/java/com/mrscanner/omega/service/",
+        "app/src/main/java/com/mrscanner/omega/work/"
+      ]
+    },
+    {
+      "id": "app/src/main/java/com/mrscanner/omega/network/",
+      "package": "app",
+      "files": [
+        "app/src/main/java/com/mrscanner/omega/network/AndroidNetworkProfile.kt",
+        "app/src/main/java/com/mrscanner/omega/network/AndroidTrafficMeter.kt",
+        "app/src/main/java/com/mrscanner/omega/network/CellularNetworkBinder.kt",
+        "app/src/main/java/com/mrscanner/omega/network/SimOperatorDetector.kt"
+      ],
+      "loc": 134,
+      "wave": 2,
+      "readiness": 23,
+      "status": "blocked",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 3,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/network/SimOperatorDetector.kt:24",
+            "app/src/main/java/com/mrscanner/omega/network/SimOperatorDetector.kt:25"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 8,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/network/CellularNetworkBinder.kt:21",
+            "app/src/main/java/com/mrscanner/omega/network/CellularNetworkBinder.kt:34",
+            "app/src/main/java/com/mrscanner/omega/network/SimOperatorDetector.kt:12"
+          ]
+        },
+        {
+          "risk": "dynamic-typing",
+          "severity": "medium",
+          "count": 4,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/network/AndroidNetworkProfile.kt:9",
+            "app/src/main/java/com/mrscanner/omega/network/CellularNetworkBinder.kt:25",
+            "app/src/main/java/com/mrscanner/omega/network/CellularNetworkBinder.kt:70"
+          ]
+        },
+        {
+          "risk": "class-inheritance",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/network/AndroidTrafficMeter.kt:18",
+            "app/src/main/java/com/mrscanner/omega/network/CellularNetworkBinder.kt:39"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 3,
+          "samples": [
+            "app/src/main/java/com/mrscanner/omega/network/CellularNetworkBinder.kt:45",
+            "app/src/main/java/com/mrscanner/omega/network/CellularNetworkBinder.kt:64",
+            "app/src/main/java/com/mrscanner/omega/network/CellularNetworkBinder.kt:71"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "android.content",
+        "android.net",
+        "android.os",
+        "android.telephony"
+      ],
+      "direct_tests": 0,
+      "fan_in": 1,
+      "density": 2.2,
+      "priority": 21,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "`android.content` has no Rust equivalent.",
+        "`android.net` has no Rust equivalent.",
+        "`android.os` has no Rust equivalent.",
+        "`android.telephony` has no Rust equivalent.",
+        "No tests found: write characterization tests against the original code first.",
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/network/` before porting."
+      ]
+    },
+    {
+      "id": "cli/src/main/kotlin/com/mrscanner/omega/cli/",
+      "package": "cli",
+      "files": [
+        "cli/src/main/kotlin/com/mrscanner/omega/cli/Main.kt"
+      ],
+      "loc": 46,
+      "wave": 8,
+      "readiness": 94,
+      "status": "caution",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "concurrency",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "cli/src/main/kotlin/com/mrscanner/omega/cli/Main.kt:13"
+          ]
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "cli/src/main/kotlin/com/mrscanner/omega/cli/Main.kt:17"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 1,
+          "samples": [
+            "cli/src/main/kotlin/com/mrscanner/omega/cli/Main.kt:44"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/cli/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/db/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/settings/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "kotlinx.coroutines"
+      ],
+      "direct_tests": 0,
+      "fan_in": 0,
+      "density": 2.2,
+      "priority": 57,
+      "exports": 1,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "No export can be bridged: `main` stays in Kotlin: reads the environment (`System.getProperty`): the recording would hold this machine's value. Pass what it reads in as a parameter, or change the signature, an API change.",
+        "No tests found: write characterization tests against the original code first.",
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/cli/`, `core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/`, `core/src/main/kotlin/com/mrscanner/omega/core/db/`, `core/src/main/kotlin/com/mrscanner/omega/core/network/`, `core/src/main/kotlin/com/mrscanner/omega/core/scheduler/`, `core/src/main/kotlin/com/mrscanner/omega/core/settings/` before porting."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/AxmlParser.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/DexHeaderReader.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/SignatureInspector.kt"
+      ],
+      "loc": 486,
+      "wave": 0,
+      "readiness": 39,
+      "status": "caution",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 7,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:82",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:121",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:126"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 25,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:25",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:28",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:29"
+          ]
+        },
+        {
+          "risk": "integer-semantics",
+          "severity": "medium",
+          "count": 17,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:269",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/AxmlParser.kt:51",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/AxmlParser.kt:61"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 16,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:82",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:99",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:135"
+          ]
+        },
+        {
+          "risk": "app-state",
+          "severity": "medium",
+          "count": 4,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:119",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/ApkStaticAnalyzer.kt:124",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/SignatureInspector.kt:47"
+          ]
+        },
+        {
+          "risk": "dynamic-typing",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/AxmlParser.kt:35",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/AxmlParser.kt:36"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 3,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/AxmlParser.kt:42",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/SignatureInspector.kt:46",
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/SignatureInspector.kt:74"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/SignatureInspector.kt:51"
+          ]
+        }
+      ],
+      "internal_deps": [],
+      "workspace_deps": [],
+      "external_deps": [],
+      "direct_tests": 0,
+      "fan_in": 2,
+      "density": 2.9,
+      "priority": 40,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Leaf: imports no other unit."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/cli/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/cli/CliCore.kt"
+      ],
+      "loc": 76,
+      "wave": 6,
+      "readiness": 82,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/CliCore.kt:21"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/CliCore.kt:53",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/CliCore.kt:65"
+          ]
+        },
+        {
+          "risk": "concurrency",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/CliCore.kt:5",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/CliCore.kt:6"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/CliCore.kt:42"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/CliCore.kt:35"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/settings/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "kotlinx.coroutines"
+      ],
+      "direct_tests": 0,
+      "fan_in": 3,
+      "density": 5.3,
+      "priority": 63,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/eventbus/`, `core/src/main/kotlin/com/mrscanner/omega/core/scheduler/`, `core/src/main/kotlin/com/mrscanner/omega/core/settings/` before porting."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt"
+      ],
+      "loc": 352,
+      "wave": 7,
+      "readiness": 35,
+      "status": "caution",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 11,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:142",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:144",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:172"
+          ]
+        },
+        {
+          "risk": "class-inheritance",
+          "severity": "medium",
+          "count": 20,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:44",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:53",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:89"
+          ]
+        },
+        {
+          "risk": "dynamic-typing",
+          "severity": "medium",
+          "count": 12,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:65",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:69",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:73"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 9,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:63",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:109",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:163"
+          ]
+        },
+        {
+          "risk": "integer-semantics",
+          "severity": "medium",
+          "count": 9,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:70",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:153",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:163"
+          ]
+        },
+        {
+          "risk": "concurrency",
+          "severity": "medium",
+          "count": 5,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:11",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:12",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:13"
+          ]
+        },
+        {
+          "risk": "division-semantics",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:70",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:326"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 6,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:58",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:81",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:126"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:59",
+            "core/src/main/kotlin/com/mrscanner/omega/core/cli/commands/Commands.kt:314"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/cli/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/metrics/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/update/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "kotlinx.coroutines"
+      ],
+      "direct_tests": 0,
+      "fan_in": 2,
+      "density": 4.3,
+      "priority": 37,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/apkanalyzer/`, `core/src/main/kotlin/com/mrscanner/omega/core/cli/`, `core/src/main/kotlin/com/mrscanner/omega/core/eventbus/`, `core/src/main/kotlin/com/mrscanner/omega/core/intelligence/`, `core/src/main/kotlin/com/mrscanner/omega/core/metrics/`, `core/src/main/kotlin/com/mrscanner/omega/core/network/`, `core/src/main/kotlin/com/mrscanner/omega/core/scheduler/`, `core/src/main/kotlin/com/mrscanner/omega/core/update/` before porting."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/db/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/db/RoomLikeDatabase.kt"
+      ],
+      "loc": 372,
+      "wave": 3,
+      "readiness": 56,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 14,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:35",
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:41",
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:125"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 13,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:8",
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:29",
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:49"
+          ]
+        },
+        {
+          "risk": "integer-semantics",
+          "severity": "medium",
+          "count": 5,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:90"
+          ]
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/RoomLikeDatabase.kt:46",
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/RoomLikeDatabase.kt:55"
+          ]
+        },
+        {
+          "risk": "app-state",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:32",
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/RoomLikeDatabase.kt:210"
+          ]
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/RoomLikeDatabase.kt:56"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 6,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:110",
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:124",
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/RoomLikeDatabase.kt:35"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 5,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:12",
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:53",
+            "core/src/main/kotlin/com/mrscanner/omega/core/db/InMemoryStores.kt:79"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/model/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [],
+      "direct_tests": 0,
+      "fan_in": 3,
+      "density": 0.5,
+      "priority": 47,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/model/`, `core/src/main/kotlin/com/mrscanner/omega/core/network/` before porting."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/EventBus.kt"
+      ],
+      "loc": 23,
+      "wave": 2,
+      "readiness": 83,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "class-inheritance",
+          "severity": "medium",
+          "count": 9,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/EventBus.kt:8",
+            "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/EventBus.kt:10",
+            "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/EventBus.kt:12"
+          ]
+        },
+        {
+          "risk": "concurrency",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/EventBus.kt:4",
+            "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/EventBus.kt:5"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/EventBus.kt:10",
+            "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/EventBus.kt:12"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/EventBus.kt:8"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "kotlinx.coroutines"
+      ],
+      "direct_tests": 0,
+      "fan_in": 4,
+      "density": 0.0,
+      "priority": 52,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/network/` before porting."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/export/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/export/ResultCsvCodec.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/export/ResultJsonCodec.kt"
+      ],
+      "loc": 47,
+      "wave": 4,
+      "readiness": 100,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/model/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/security/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/settings/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "kotlinx.serialization"
+      ],
+      "direct_tests": 0,
+      "fan_in": 1,
+      "density": 2.1,
+      "priority": 68,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/model/`, `core/src/main/kotlin/com/mrscanner/omega/core/security/`, `core/src/main/kotlin/com/mrscanner/omega/core/settings/` before porting."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/FaviconHasher.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt"
+      ],
+      "loc": 389,
+      "wave": 0,
+      "readiness": 55,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 3,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:377",
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:404"
+          ]
+        },
+        {
+          "risk": "integer-semantics",
+          "severity": "medium",
+          "count": 19,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/FaviconHasher.kt:37",
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/FaviconHasher.kt:38",
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/FaviconHasher.kt:42"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 9,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:56",
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:67",
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:98"
+          ]
+        },
+        {
+          "risk": "division-semantics",
+          "severity": "medium",
+          "count": 9,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/FaviconHasher.kt:40",
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:109",
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:117"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:325"
+          ]
+        },
+        {
+          "risk": "app-state",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:402"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 4,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:65",
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:73",
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:285"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:86",
+            "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/JarmProbe.kt:237"
+          ]
+        }
+      ],
+      "internal_deps": [],
+      "workspace_deps": [],
+      "external_deps": [],
+      "direct_tests": 0,
+      "fan_in": 1,
+      "density": 2.8,
+      "priority": 49,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Leaf: imports no other unit."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/ConfidenceEngineV3.kt"
+      ],
+      "loc": 53,
+      "wave": 2,
+      "readiness": 84,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/ConfidenceEngineV3.kt:50",
+            "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/ConfidenceEngineV3.kt:51"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 8,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/ConfidenceEngineV3.kt:8",
+            "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/ConfidenceEngineV3.kt:25",
+            "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/ConfidenceEngineV3.kt:30"
+          ]
+        },
+        {
+          "risk": "division-semantics",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/ConfidenceEngineV3.kt:15"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [],
+      "direct_tests": 0,
+      "fan_in": 2,
+      "density": 3.8,
+      "priority": 56,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/network/` before porting."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/metrics/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/metrics/LocalMetricsStore.kt"
+      ],
+      "loc": 23,
+      "wave": 0,
+      "readiness": 82,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/metrics/LocalMetricsStore.kt:16",
+            "core/src/main/kotlin/com/mrscanner/omega/core/metrics/LocalMetricsStore.kt:21"
+          ]
+        },
+        {
+          "risk": "integer-semantics",
+          "severity": "medium",
+          "count": 5,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/metrics/LocalMetricsStore.kt:16",
+            "core/src/main/kotlin/com/mrscanner/omega/core/metrics/LocalMetricsStore.kt:19"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/metrics/LocalMetricsStore.kt:16"
+          ]
+        },
+        {
+          "risk": "division-semantics",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/metrics/LocalMetricsStore.kt:18"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/metrics/LocalMetricsStore.kt:5"
+          ]
+        }
+      ],
+      "internal_deps": [],
+      "workspace_deps": [],
+      "external_deps": [],
+      "direct_tests": 0,
+      "fan_in": 2,
+      "density": 8.7,
+      "priority": 51,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Leaf: imports no other unit."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/model/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/model/ScanModels.kt"
+      ],
+      "loc": 38,
+      "wave": 2,
+      "readiness": 91,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 4,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/model/ScanModels.kt:7",
+            "core/src/main/kotlin/com/mrscanner/omega/core/model/ScanModels.kt:27",
+            "core/src/main/kotlin/com/mrscanner/omega/core/model/ScanModels.kt:28"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/model/ScanModels.kt:36",
+            "core/src/main/kotlin/com/mrscanner/omega/core/model/ScanModels.kt:49"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "kotlinx.serialization"
+      ],
+      "direct_tests": 0,
+      "fan_in": 4,
+      "density": 0.0,
+      "priority": 58,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/network/` before porting."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/network/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/AfghanOperators.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsPerformanceStore.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsSupport.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/DoTClient.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/FragmentingSocket.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/SharedOkHttpFactory.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/TlsProbe.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/TrafficMeter.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/ZeroRatePacks.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/plugin/AllPlugins.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/plugin/PluginRegistry.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/plugin/Types.kt"
+      ],
+      "loc": 2352,
+      "wave": 1,
+      "readiness": 0,
+      "status": "caution",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/TlsProbe.kt:123"
+          ]
+        },
+        {
+          "risk": "integer-semantics",
+          "severity": "medium",
+          "count": 98,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsSupport.kt:80",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsSupport.kt:81",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsSupport.kt:179"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 66,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/AfghanOperators.kt:17",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/AfghanOperators.kt:29",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/AfghanOperators.kt:32"
+          ]
+        },
+        {
+          "risk": "class-inheritance",
+          "severity": "medium",
+          "count": 51,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DoTClient.kt:33",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/FragmentingSocket.kt:279",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/TlsProbe.kt:109"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 44,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/AfghanOperators.kt:29",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsPerformanceStore.kt:69",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsPerformanceStore.kt:81"
+          ]
+        },
+        {
+          "risk": "dynamic-typing",
+          "severity": "medium",
+          "count": 9,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DoTClient.kt:40",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/FragmentingSocket.kt:111",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/FragmentingSocket.kt:120"
+          ]
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 7,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/TlsProbe.kt:106",
+            "core/src/main/kotlin/com/mrscanner/omega/core/plugin/AllPlugins.kt:1170",
+            "core/src/main/kotlin/com/mrscanner/omega/core/plugin/AllPlugins.kt:1174"
+          ]
+        },
+        {
+          "risk": "division-semantics",
+          "severity": "medium",
+          "count": 7,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsPerformanceStore.kt:27",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsPerformanceStore.kt:28",
+            "core/src/main/kotlin/com/mrscanner/omega/core/plugin/AllPlugins.kt:703"
+          ]
+        },
+        {
+          "risk": "concurrency",
+          "severity": "medium",
+          "count": 7,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsPerformanceStore.kt:40",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/SharedOkHttpFactory.kt:7",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/SharedOkHttpFactory.kt:10"
+          ]
+        },
+        {
+          "risk": "app-state",
+          "severity": "medium",
+          "count": 5,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DoTClient.kt:38",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/FragmentingSocket.kt:109",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/FragmentingSocket.kt:272"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 122,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsSupport.kt:56",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsSupport.kt:59",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsSupport.kt:61"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 35,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsPerformanceStore.kt:67",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsPerformanceStore.kt:80",
+            "core/src/main/kotlin/com/mrscanner/omega/core/network/DnsSupport.kt:46"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/settings/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "kotlinx.coroutines",
+        "kotlinx.serialization",
+        "okhttp3.ConnectionPool",
+        "okhttp3.MediaType",
+        "okhttp3.OkHttpClient",
+        "okhttp3.Request",
+        "okhttp3.RequestBody"
+      ],
+      "direct_tests": 4,
+      "fan_in": 10,
+      "density": 0.8,
+      "priority": 21,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 1,
+      "parse_error_files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/plugin/Types.kt"
+      ],
+      "notes": [
+        "1 parse error: results for this unit are partial.",
+        "5 Maven dependencies not in the crate table: check them by hand.",
+        "One unit with `core/src/main/kotlin/com/mrscanner/omega/core/plugin/`: they import each other, so they are ported together.",
+        "4 test files import it directly.",
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/fingerprint/`, `core/src/main/kotlin/com/mrscanner/omega/core/settings/` before porting."
+      ],
+      "merged": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/plugin/"
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/AliasPrefixDeduper.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/BudgetGuard.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/CidrRangeEngine.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/PluginDagExecutor.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/ScanEngine.kt"
+      ],
+      "loc": 404,
+      "wave": 5,
+      "readiness": 32,
+      "status": "caution",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 13,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/ScanEngine.kt:109",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/ScanEngine.kt:122",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/ScanEngine.kt:123"
+          ]
+        },
+        {
+          "risk": "integer-semantics",
+          "severity": "medium",
+          "count": 29,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/AliasPrefixDeduper.kt:12",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/BudgetGuard.kt:26",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/BudgetGuard.kt:27"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 18,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/AliasPrefixDeduper.kt:6",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/PluginDagExecutor.kt:18",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/PluginDagExecutor.kt:20"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 8,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/BudgetGuard.kt:24",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/CidrRangeEngine.kt:26",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/ScanEngine.kt:37"
+          ]
+        },
+        {
+          "risk": "concurrency",
+          "severity": "medium",
+          "count": 7,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/PluginDagExecutor.kt:3",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/PluginDagExecutor.kt:4",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/PluginDagExecutor.kt:5"
+          ]
+        },
+        {
+          "risk": "division-semantics",
+          "severity": "medium",
+          "count": 3,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/ScanEngine.kt:127",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/ScanEngine.kt:212",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/ScanEngine.kt:215"
+          ]
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 16,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/BudgetGuard.kt:7",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/BudgetGuard.kt:11",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/PluginDagExecutor.kt:46"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 4,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/PluginDagExecutor.kt:53",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/PluginDagExecutor.kt:54",
+            "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/ScanEngine.kt:52"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/db/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/eventbus/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/export/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/intelligence/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/metrics/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/model/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/settings/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "kotlinx.coroutines"
+      ],
+      "direct_tests": 0,
+      "fan_in": 4,
+      "density": 4.0,
+      "priority": 35,
+      "exports": 1,
+      "bridgeable": 0,
+      "parse_errors": 2,
+      "parse_error_files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/PluginDagExecutor.kt",
+        "core/src/main/kotlin/com/mrscanner/omega/core/scheduler/ScanEngine.kt"
+      ],
+      "notes": [
+        "No export can be bridged: `topologicalLayers` stays in Kotlin: uses the class `ScanPlugin`. Pass what it reads in as a parameter, or change the signature, an API change.",
+        "2 parse errors: results for this unit are partial.",
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/db/`, `core/src/main/kotlin/com/mrscanner/omega/core/eventbus/`, `core/src/main/kotlin/com/mrscanner/omega/core/export/`, `core/src/main/kotlin/com/mrscanner/omega/core/intelligence/`, `core/src/main/kotlin/com/mrscanner/omega/core/metrics/`, `core/src/main/kotlin/com/mrscanner/omega/core/model/`, `core/src/main/kotlin/com/mrscanner/omega/core/network/`, `core/src/main/kotlin/com/mrscanner/omega/core/settings/` before porting."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/security/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/security/ExportRedactor.kt"
+      ],
+      "loc": 26,
+      "wave": 3,
+      "readiness": 98,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/security/ExportRedactor.kt:9"
+          ]
+        },
+        {
+          "risk": "app-state",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/security/ExportRedactor.kt:26"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/model/",
+        "core/src/main/kotlin/com/mrscanner/omega/core/settings/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [],
+      "direct_tests": 0,
+      "fan_in": 1,
+      "density": 0.0,
+      "priority": 60,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/model/`, `core/src/main/kotlin/com/mrscanner/omega/core/settings/` before porting."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/settings/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/settings/ConsoleSettings.kt"
+      ],
+      "loc": 77,
+      "wave": 0,
+      "readiness": 79,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "integer-semantics",
+          "severity": "medium",
+          "count": 6,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/settings/ConsoleSettings.kt:65",
+            "core/src/main/kotlin/com/mrscanner/omega/core/settings/ConsoleSettings.kt:66",
+            "core/src/main/kotlin/com/mrscanner/omega/core/settings/ConsoleSettings.kt:67"
+          ]
+        },
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 3,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/settings/ConsoleSettings.kt:37",
+            "core/src/main/kotlin/com/mrscanner/omega/core/settings/ConsoleSettings.kt:44",
+            "core/src/main/kotlin/com/mrscanner/omega/core/settings/ConsoleSettings.kt:48"
+          ]
+        },
+        {
+          "risk": "app-state",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/settings/ConsoleSettings.kt:60"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/settings/ConsoleSettings.kt:63"
+          ]
+        }
+      ],
+      "internal_deps": [],
+      "workspace_deps": [],
+      "external_deps": [],
+      "direct_tests": 0,
+      "fan_in": 7,
+      "density": 0.0,
+      "priority": 57,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "Leaf: imports no other unit."
+      ]
+    },
+    {
+      "id": "core/src/main/kotlin/com/mrscanner/omega/core/update/",
+      "package": "core",
+      "files": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/update/UpdateChecker.kt"
+      ],
+      "loc": 32,
+      "wave": 2,
+      "readiness": 86,
+      "status": "ready",
+      "bridge": "jni",
+      "platforms": [],
+      "risks": [
+        {
+          "risk": "null-references",
+          "severity": "medium",
+          "count": 3,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/update/UpdateChecker.kt:7",
+            "core/src/main/kotlin/com/mrscanner/omega/core/update/UpdateChecker.kt:10"
+          ]
+        },
+        {
+          "risk": "concurrency",
+          "severity": "medium",
+          "count": 2,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/update/UpdateChecker.kt:4",
+            "core/src/main/kotlin/com/mrscanner/omega/core/update/UpdateChecker.kt:5"
+          ]
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/update/UpdateChecker.kt:15"
+          ]
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 1,
+          "samples": [
+            "core/src/main/kotlin/com/mrscanner/omega/core/update/UpdateChecker.kt:11"
+          ]
+        }
+      ],
+      "internal_deps": [
+        "core/src/main/kotlin/com/mrscanner/omega/core/network/"
+      ],
+      "workspace_deps": [],
+      "external_deps": [
+        "kotlinx.coroutines",
+        "okhttp3.Request"
+      ],
+      "direct_tests": 0,
+      "fan_in": 2,
+      "density": 3.1,
+      "priority": 61,
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "notes": [
+        "1 Maven dependency not in the crate table: check it by hand.",
+        "Check the runtime boundary with `core/src/main/kotlin/com/mrscanner/omega/core/network/` before porting."
+      ]
+    }
+  ],
+  "start_here": [],
+  "dependencies": [
+    {
+      "name": "android.content",
+      "used_by": 2,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "android.net",
+      "used_by": 2,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "android.os",
+      "used_by": 2,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "android.app",
+      "used_by": 1,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "android.graphics",
+      "used_by": 1,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "android.provider",
+      "used_by": 1,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "android.telephony",
+      "used_by": 1,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "android.util",
+      "used_by": 1,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "android.view",
+      "used_by": 1,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "android.widget",
+      "used_by": 1,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "androidx.appcompat",
+      "used_by": 1,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "androidx.core",
+      "used_by": 1,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "androidx.work",
+      "used_by": 1,
+      "crates": "-",
+      "fit": "none",
+      "note": "The Android framework is the platform the port runs under, not a library it replaces."
+    },
+    {
+      "name": "okhttp3.Request",
+      "used_by": 2,
+      "crates": null,
+      "fit": "unknown",
+      "note": ""
+    },
+    {
+      "name": "okhttp3.ConnectionPool",
+      "used_by": 1,
+      "crates": null,
+      "fit": "unknown",
+      "note": ""
+    },
+    {
+      "name": "okhttp3.MediaType",
+      "used_by": 1,
+      "crates": null,
+      "fit": "unknown",
+      "note": ""
+    },
+    {
+      "name": "okhttp3.OkHttpClient",
+      "used_by": 1,
+      "crates": null,
+      "fit": "unknown",
+      "note": ""
+    },
+    {
+      "name": "okhttp3.RequestBody",
+      "used_by": 1,
+      "crates": null,
+      "fit": "unknown",
+      "note": ""
+    },
+    {
+      "name": "kotlinx.coroutines",
+      "used_by": 8,
+      "crates": "tokio, rayon",
+      "fit": "partial",
+      "note": "suspend functions stay in Kotlin in phase 1"
+    },
+    {
+      "name": "kotlinx.serialization",
+      "used_by": 3,
+      "crates": "serde, serde_json",
+      "fit": "good",
+      "note": "Kotlinx serialization maps to serde"
+    }
+  ],
+  "scope": {
+    "mode": "published",
+    "planned_files": 46,
+    "left_out": []
+  }
+}

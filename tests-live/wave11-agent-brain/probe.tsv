@@ -1,0 +1,35 @@
+# Hand-written probe set v2: novel phrasings, NOT in training templates.
+# v1 was retired after extra training templates were written with similar
+# wording, which contaminated it as an independent check. This v2 wording
+# was written after the dataset was frozen and is not used for training.
+# Format: expected_section<TAB>request
+video	Put together a ninety second visual story with voiceover for the bakery
+video	Reorder the scenes in this recording and add fades between them
+video	Before we ship the film, look for black gaps and audio spikes
+code	Checkout crashes whenever the basket is empty, investigate
+code	Teach the importer to reject rows with missing prices
+code	Make the nightly aggregation finish in half the time
+news	What are the papers saying about the harvest this morning
+news	Three outlets ran the identical agency story, collapse them into one
+news	The regional wire has not refreshed since Monday, confirm
+scanner	Hunt through the repository history for exposed private keys
+scanner	Sort these audit warnings so the dangerous ones come first
+scanner	After the cleanup, prove the leaked token is really gone
+telegram	Member growth on the community channel, show me the trend
+telegram	An impostor account is collecting money in our name, compile proof
+telegram	Which chats does our bot currently administer
+gateway	Find the most economical model that can still translate well
+gateway	Put a hard ceiling on token spend for this job
+gateway	Confirm the provider is reachable before dispatching
+media	These captions flash by unreadably, slow them down
+media	Dialogue is buried under the soundtrack, rebalance it
+media	Pull a timestamped transcript out of this seminar audio
+website	Use the already open chat tab to ask about visa rules
+website	The page threw a refusal at us, relay exactly what it said
+website	Archive the answer the site gave us as evidence
+orchestration	Arrange this multi phase rollout so dependent stages wait their turn
+orchestration	Nothing gets removed until I give the go ahead
+orchestration	Pick up the interrupted long running job where it left off
+core	Overall condition of the system, anything broken right now
+core	Look in the registry for an existing image resize capability
+core	Recurring faults in the monitor, summarise them for me

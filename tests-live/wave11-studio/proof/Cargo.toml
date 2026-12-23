@@ -1,0 +1,15 @@
+[package]
+name = "wave11-studio-proof"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone proof harness: compiles the exact shipped studio modules
+# (via #[path] includes in main.rs) without the full ali-studio crate,
+# so the live render proof is not blocked by unrelated build load.
+# The modules also build inside unified-media (cargo test -p unified-media).
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace]

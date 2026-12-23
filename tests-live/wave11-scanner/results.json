@@ -1,0 +1,144 @@
+{
+  "wave": 11,
+  "lane": "scanner",
+  "catalog_before": 62,
+  "catalog_after": 78,
+  "categories": {
+    "Headers": 21,
+    "Tls": 22,
+    "Dns": 15,
+    "Ports": 8,
+    "Cookies": 8,
+    "Watch": 4
+  },
+  "pass": 25,
+  "fail": 0,
+  "gap": 0,
+  "results": [
+    {
+      "tier": "PASS",
+      "name": "catalog total is 78 (was 62 in wave 10)",
+      "detail": "found 78"
+    },
+    {
+      "tier": "PASS",
+      "name": "catalog ids unique",
+      "detail": "0 duplicates"
+    },
+    {
+      "tier": "PASS",
+      "name": "catalog categories are the expected 6 with wave-11 counts",
+      "detail": "found {'Headers': 21, 'Tls': 22, 'Dns': 15, 'Ports': 8, 'Cookies': 8, 'Watch': 4}"
+    },
+    {
+      "tier": "PASS",
+      "name": "every catalog title parsed",
+      "detail": "78 titles for 78 checks"
+    },
+    {
+      "tier": "PASS",
+      "name": "catalog titles English-only (ASCII)",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: headers.csp-incomplete-directives",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: headers.cache-control-sensitive",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: headers.content-type-missing",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: tls.no-san",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: tls.weak-key",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: tls.eku-not-serverauth",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: tls.chain-cert-expired",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: dns.reserved-address",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: dns.spf-lookup-limit",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: dns.dmarc-multiple",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: dns.dmarc-partial",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: ports.database-open",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: ports.remote-access-open",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: ports.banner-mismatch",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: cookies.samesite-invalid",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave-11 check present: cookies.duplicate-name",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "doc states 62 -> 78 checks",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "doc is English-only (ASCII)",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "doc names unproven scope",
+      "detail": ""
+    },
+    {
+      "tier": "PASS",
+      "name": "wave11 Rust tests pass (fixtures + 127.0.0.1 only)",
+      "detail": "13 passed, 0 failed, exit 0"
+    }
+  ]
+}

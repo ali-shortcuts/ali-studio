@@ -1,0 +1,1294 @@
+{
+  "schema": "rust-anything/analyze-summary@1",
+  "language": "ts",
+  "summary": {
+    "packages": 1,
+    "source_files": 79,
+    "test_files": 152,
+    "ui_files": 0,
+    "loc": 38321,
+    "units": 10,
+    "ready": 5,
+    "caution": 4,
+    "blocked": 1,
+    "keep": 0,
+    "parse_errors": 0
+  },
+  "packages": [
+    {
+      "name": "maxrouter",
+      "dir": "",
+      "order": 1,
+      "runtime": "node",
+      "workspace_deps": [],
+      "test_files": 152,
+      "unit_count": 10,
+      "at": "/packages/0"
+    }
+  ],
+  "units": [
+    {
+      "id": "src/core/",
+      "at": "/units/8",
+      "package": "maxrouter",
+      "wave": 0,
+      "status": "ready",
+      "readiness": 84,
+      "priority": 61,
+      "loc": 37,
+      "bridge": "napi-rs",
+      "exports": 3,
+      "bridgeable": 2,
+      "parse_errors": 0,
+      "direct_tests": 1,
+      "fan_in": 2,
+      "seam": 1,
+      "file_count": 1,
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 2
+        },
+        {
+          "risk": "regex-syntax",
+          "severity": "high",
+          "count": 2
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 3
+        },
+        {
+          "risk": "web-apis",
+          "severity": "medium",
+          "count": 2
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 2
+        },
+        {
+          "risk": "json",
+          "severity": "low",
+          "count": 1
+        }
+      ],
+      "note_count": 2
+    },
+    {
+      "id": "opencode.mjs",
+      "at": "/units/3",
+      "package": "maxrouter",
+      "wave": 3,
+      "status": "ready",
+      "readiness": 100,
+      "priority": 68,
+      "loc": 20,
+      "bridge": "napi-rs",
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "direct_tests": 3,
+      "fan_in": 0,
+      "file_count": 1,
+      "risks": [],
+      "note_count": 2
+    },
+    {
+      "id": "src/config.ts",
+      "at": "/units/7",
+      "package": "maxrouter",
+      "wave": 2,
+      "status": "ready",
+      "readiness": 97,
+      "priority": 62,
+      "loc": 45,
+      "bridge": "napi-rs",
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "direct_tests": 0,
+      "fan_in": 0,
+      "file_count": 1,
+      "risks": [
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 6
+        }
+      ],
+      "note_count": 1
+    },
+    {
+      "id": "index.mjs",
+      "at": "/units/1",
+      "package": "maxrouter",
+      "wave": 2,
+      "status": "ready",
+      "readiness": 68,
+      "priority": 60,
+      "loc": 336,
+      "bridge": "napi-rs",
+      "exports": 3,
+      "bridgeable": 2,
+      "parse_errors": 0,
+      "direct_tests": 9,
+      "fan_in": 2,
+      "seam": 2,
+      "file_count": 1,
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 4
+        },
+        {
+          "risk": "regex-syntax",
+          "severity": "high",
+          "count": 1
+        },
+        {
+          "risk": "async",
+          "severity": "medium",
+          "count": 9
+        },
+        {
+          "risk": "ordered-collections",
+          "severity": "medium",
+          "count": 5
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 6
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 3
+        },
+        {
+          "risk": "json",
+          "severity": "low",
+          "count": 1
+        }
+      ],
+      "note_count": 2
+    },
+    {
+      "id": "src/plugin.ts",
+      "at": "/units/9",
+      "package": "maxrouter",
+      "wave": 4,
+      "status": "ready",
+      "readiness": 100,
+      "priority": 59,
+      "loc": 10,
+      "bridge": "napi-rs",
+      "exports": 0,
+      "bridgeable": 0,
+      "parse_errors": 0,
+      "direct_tests": 0,
+      "fan_in": 0,
+      "file_count": 1,
+      "risks": [
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 1
+        }
+      ],
+      "note_count": 1
+    },
+    {
+      "id": "opencode2.mjs",
+      "at": "/units/4",
+      "package": "maxrouter",
+      "wave": 3,
+      "status": "caution",
+      "readiness": 50,
+      "priority": 53,
+      "loc": 545,
+      "bridge": "napi-rs",
+      "exports": 6,
+      "bridgeable": 4,
+      "parse_errors": 0,
+      "direct_tests": 10,
+      "fan_in": 1,
+      "seam": 4,
+      "file_count": 1,
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 7
+        },
+        {
+          "risk": "async",
+          "severity": "medium",
+          "count": 66
+        },
+        {
+          "risk": "ordered-collections",
+          "severity": "medium",
+          "count": 9
+        },
+        {
+          "risk": "dynamic-typing",
+          "severity": "medium",
+          "count": 1
+        },
+        {
+          "risk": "web-apis",
+          "severity": "medium",
+          "count": 1
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 1
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 16
+        },
+        {
+          "risk": "json",
+          "severity": "low",
+          "count": 8
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 6
+        }
+      ],
+      "note_count": 2
+    },
+    {
+      "id": "bin/",
+      "at": "/units/0",
+      "package": "maxrouter",
+      "wave": 2,
+      "status": "caution",
+      "readiness": 0,
+      "priority": 25,
+      "loc": 2130,
+      "bridge": "napi-rs",
+      "exports": 21,
+      "bridgeable": 18,
+      "parse_errors": 0,
+      "direct_tests": 7,
+      "fan_in": 0,
+      "file_count": 6,
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 28
+        },
+        {
+          "risk": "regex-syntax",
+          "severity": "high",
+          "count": 28
+        },
+        {
+          "risk": "intl",
+          "severity": "high",
+          "count": 4
+        },
+        {
+          "risk": "date-parsing",
+          "severity": "high",
+          "count": 3
+        },
+        {
+          "risk": "async",
+          "severity": "medium",
+          "count": 60
+        },
+        {
+          "risk": "ordered-collections",
+          "severity": "medium",
+          "count": 44
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 18
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 11
+        },
+        {
+          "risk": "web-apis",
+          "severity": "medium",
+          "count": 4
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 30
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 15
+        },
+        {
+          "risk": "json",
+          "severity": "low",
+          "count": 9
+        }
+      ],
+      "note_count": 3
+    },
+    {
+      "id": "scripts/",
+      "at": "/units/5",
+      "package": "maxrouter",
+      "wave": 2,
+      "status": "blocked",
+      "readiness": 0,
+      "priority": 25,
+      "loc": 2476,
+      "bridge": "napi-rs",
+      "exports": 24,
+      "bridgeable": 12,
+      "parse_errors": 0,
+      "direct_tests": 5,
+      "fan_in": 0,
+      "file_count": 16,
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 80
+        },
+        {
+          "risk": "regex-syntax",
+          "severity": "high",
+          "count": 52
+        },
+        {
+          "risk": "dynamic-code",
+          "severity": "high",
+          "count": 11
+        },
+        {
+          "risk": "dynamic-regex",
+          "severity": "high",
+          "count": 3
+        },
+        {
+          "risk": "async",
+          "severity": "medium",
+          "count": 365
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 94
+        },
+        {
+          "risk": "ordered-collections",
+          "severity": "medium",
+          "count": 31
+        },
+        {
+          "risk": "web-apis",
+          "severity": "medium",
+          "count": 10
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 9
+        },
+        {
+          "risk": "dynamic-typing",
+          "severity": "medium",
+          "count": 1
+        },
+        {
+          "risk": "class-inheritance",
+          "severity": "medium",
+          "count": 1
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 137
+        },
+        {
+          "risk": "json",
+          "severity": "low",
+          "count": 55
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 22
+        }
+      ],
+      "notes": [
+        "Uses dynamic code (eval, code built at runtime or computed imports).",
+        "5 test files import it directly.",
+        "Check the runtime boundary with `src/browser/` before porting."
+      ]
+    },
+    {
+      "id": "integrations/deepseek-harness/",
+      "at": "/units/2",
+      "package": "maxrouter",
+      "wave": 2,
+      "status": "caution",
+      "readiness": 3,
+      "priority": 23,
+      "loc": 1266,
+      "bridge": "napi-rs",
+      "exports": 23,
+      "bridgeable": 9,
+      "parse_errors": 0,
+      "direct_tests": 9,
+      "fan_in": 0,
+      "file_count": 2,
+      "risks": [
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 6
+        },
+        {
+          "risk": "regex-syntax",
+          "severity": "high",
+          "count": 6
+        },
+        {
+          "risk": "date-parsing",
+          "severity": "high",
+          "count": 1
+        },
+        {
+          "risk": "ordered-collections",
+          "severity": "medium",
+          "count": 23
+        },
+        {
+          "risk": "async",
+          "severity": "medium",
+          "count": 23
+        },
+        {
+          "risk": "callbacks",
+          "severity": "medium",
+          "count": 5
+        },
+        {
+          "risk": "generators",
+          "severity": "medium",
+          "count": 2
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 2
+        },
+        {
+          "risk": "class-inheritance",
+          "severity": "medium",
+          "count": 1
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 55
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 7
+        },
+        {
+          "risk": "json",
+          "severity": "low",
+          "count": 2
+        }
+      ],
+      "note_count": 3
+    },
+    {
+      "id": "src/browser/",
+      "at": "/units/6",
+      "package": "maxrouter",
+      "wave": 1,
+      "status": "caution",
+      "readiness": 0,
+      "priority": 23,
+      "loc": 31456,
+      "bridge": "napi-rs",
+      "exports": 442,
+      "bridgeable": 388,
+      "parse_errors": 0,
+      "direct_tests": 139,
+      "fan_in": 6,
+      "seam": 2,
+      "file_count": 49,
+      "risks": [
+        {
+          "risk": "regex-syntax",
+          "severity": "high",
+          "count": 219
+        },
+        {
+          "risk": "string-offsets",
+          "severity": "high",
+          "count": 204
+        },
+        {
+          "risk": "dynamic-regex",
+          "severity": "high",
+          "count": 17
+        },
+        {
+          "risk": "intl",
+          "severity": "high",
+          "count": 14
+        },
+        {
+          "risk": "date-parsing",
+          "severity": "high",
+          "count": 8
+        },
+        {
+          "risk": "async",
+          "severity": "medium",
+          "count": 1817
+        },
+        {
+          "risk": "ordered-collections",
+          "severity": "medium",
+          "count": 473
+        },
+        {
+          "risk": "reflection",
+          "severity": "medium",
+          "count": 448
+        },
+        {
+          "risk": "shared-state",
+          "severity": "medium",
+          "count": 51
+        },
+        {
+          "risk": "dynamic-typing",
+          "severity": "medium",
+          "count": 28
+        },
+        {
+          "risk": "web-apis",
+          "severity": "medium",
+          "count": 25
+        },
+        {
+          "risk": "class-inheritance",
+          "severity": "medium",
+          "count": 1
+        },
+        {
+          "risk": "exceptions",
+          "severity": "low",
+          "count": 1812
+        },
+        {
+          "risk": "clock-and-random",
+          "severity": "low",
+          "count": 228
+        },
+        {
+          "risk": "json",
+          "severity": "low",
+          "count": 153
+        },
+        {
+          "risk": "number-semantics",
+          "severity": "low",
+          "count": 57
+        }
+      ],
+      "note_count": 9
+    }
+  ],
+  "start_here": [
+    "src/core/"
+  ],
+  "dependencies": [
+    {
+      "name": "@modelcontextprotocol/sdk",
+      "used_by": 2,
+      "crates": null,
+      "fit": "unknown",
+      "note": "",
+      "at": "/dependencies/0"
+    },
+    {
+      "name": "@deepseek-ai/dsh-llm",
+      "used_by": 1,
+      "crates": null,
+      "fit": "unknown",
+      "note": "",
+      "at": "/dependencies/1"
+    },
+    {
+      "name": "@deepseek-ai/schemastery",
+      "used_by": 1,
+      "crates": null,
+      "fit": "unknown",
+      "note": "",
+      "at": "/dependencies/2"
+    },
+    {
+      "name": "playwright-core",
+      "used_by": 2,
+      "crates": "chromiumoxide",
+      "fit": "partial",
+      "note": "drives Chrome over CDP; the page API differs",
+      "at": "/dependencies/3"
+    }
+  ],
+  "scope": {
+    "mode": "published",
+    "planned_files": 79,
+    "packages": [
+      {
+        "name": "maxrouter",
+        "published": true,
+        "entries": [
+          "bin/maxrouter-mcp.mjs",
+          "bin/maxrouter.mjs",
+          "bin/multiverse-mcp.mjs",
+          "bin/opencode-multiverse-auth.mjs",
+          "index.mjs",
+          "opencode.mjs",
+          "opencode2.mjs",
+          "src/browser/harness.mjs",
+          "src/config.ts",
+          "src/plugin.ts"
+        ],
+        "entries_from": [
+          "package.json"
+        ],
+        "planned": "whole package: it imports code by computed names",
+        "at": "/scope/packages/0"
+      }
+    ],
+    "left_out": []
+  },
+  "seam": [
+    {
+      "package": "maxrouter",
+      "name": "BrowserHarness",
+      "kind": "class",
+      "at": "src/browser/harness.mjs:261",
+      "unit": "src/browser/",
+      "bridgeable": false,
+      "reason": "public field `connections`, async or generator method `resolveBaseModel`, async or generator method `run`, async or generator method `models`, async or generator method `chat`, async or generator method `modelTest`, async or generator method `status`, async or generator method `closeConversation`, async or generator method `accounts`"
+    },
+    {
+      "package": "maxrouter",
+      "name": "accountSitePlugins",
+      "kind": "function",
+      "at": "index.mjs:395",
+      "unit": "index.mjs",
+      "bridgeable": true
+    },
+    {
+      "package": "maxrouter",
+      "name": "accountSlotPlugin",
+      "kind": "function",
+      "at": "index.mjs:415",
+      "unit": "index.mjs",
+      "bridgeable": false,
+      "reason": "prints (`console.error`): the recording only compares return values, not output"
+    },
+    {
+      "package": "maxrouter",
+      "name": "banner",
+      "kind": "function",
+      "at": "src/core/version.mjs:81",
+      "unit": "src/core/",
+      "bridgeable": true
+    },
+    {
+      "package": "maxrouter",
+      "name": "buildInfo",
+      "kind": "function",
+      "at": "src/core/version.mjs:42",
+      "unit": "src/core/",
+      "bridgeable": false,
+      "reason": "reads the environment (`process.versions`): the recording would hold this machine's value"
+    },
+    {
+      "package": "maxrouter",
+      "name": "connectionsFile",
+      "kind": "function",
+      "at": "src/browser/harness.mjs:172",
+      "unit": "src/browser/",
+      "bridgeable": true
+    },
+    {
+      "package": "maxrouter",
+      "name": "createAccountBrowserHarness",
+      "kind": "function",
+      "at": "src/browser/harness.mjs:1215",
+      "unit": "src/browser/",
+      "bridgeable": false,
+      "reason": "takes or returns a function"
+    },
+    {
+      "package": "maxrouter",
+      "name": "credentialOf",
+      "kind": "function",
+      "at": "opencode2.mjs:815",
+      "unit": "opencode2.mjs",
+      "bridgeable": true
+    },
+    {
+      "package": "maxrouter",
+      "name": "defineBrowserProvider",
+      "kind": "function",
+      "at": "src/browser/provider.mjs:756",
+      "unit": "src/browser/",
+      "bridgeable": false,
+      "reason": "checks `instanceof`: class identity does not survive the bridge"
+    },
+    {
+      "package": "maxrouter",
+      "name": "forgetConnection",
+      "kind": "function",
+      "at": "src/browser/harness.mjs:219",
+      "unit": "src/browser/",
+      "bridgeable": false,
+      "reason": "uses `SiteId`, a type the bridge cannot see through: a class or library type crosses as a plain JSON object"
+    },
+    {
+      "package": "maxrouter",
+      "name": "legacyConnectionsFile",
+      "kind": "function",
+      "at": "src/browser/harness.mjs:173",
+      "unit": "src/browser/",
+      "bridgeable": true
+    },
+    {
+      "package": "maxrouter",
+      "name": "modelsFrom",
+      "kind": "function",
+      "at": "opencode2.mjs:129",
+      "unit": "opencode2.mjs",
+      "bridgeable": true
+    },
+    {
+      "package": "maxrouter",
+      "name": "optionsFor",
+      "kind": "function",
+      "at": "opencode2.mjs:239",
+      "unit": "opencode2.mjs",
+      "bridgeable": true
+    },
+    {
+      "package": "maxrouter",
+      "name": "pluginsOf",
+      "kind": "function",
+      "at": "opencode2.mjs:161",
+      "unit": "opencode2.mjs",
+      "bridgeable": true
+    },
+    {
+      "package": "maxrouter",
+      "name": "projectModelRecords",
+      "kind": "function",
+      "at": "index.mjs:231",
+      "unit": "index.mjs",
+      "bridgeable": true
+    },
+    {
+      "package": "maxrouter",
+      "name": "readHarnessConnections",
+      "kind": "function",
+      "at": "src/browser/harness.mjs:205",
+      "unit": "src/browser/",
+      "bridgeable": false,
+      "reason": "uses `HarnessConnections`, a type the bridge cannot see through: a class or library type crosses as a plain JSON object"
+    },
+    {
+      "package": "maxrouter",
+      "name": "rememberConnection",
+      "kind": "function",
+      "at": "src/browser/harness.mjs:232",
+      "unit": "src/browser/",
+      "bridgeable": false,
+      "reason": "uses `SiteId`, a type the bridge cannot see through: a class or library type crosses as a plain JSON object"
+    },
+    {
+      "package": "maxrouter",
+      "name": "setup",
+      "kind": "function",
+      "at": "opencode2.mjs:731",
+      "unit": "opencode2.mjs",
+      "bridgeable": false,
+      "reason": "prints (`console.error`): the recording only compares return values, not output"
+    },
+    {
+      "package": "maxrouter",
+      "name": "wrapFetch",
+      "kind": "function",
+      "at": "opencode2.mjs:192",
+      "unit": "opencode2.mjs",
+      "bridgeable": false,
+      "reason": "calls its parameter `options`: a function value cannot cross the bridge"
+    }
+  ],
+  "next": [
+    {
+      "about": "src/core/",
+      "why": "Pick 1 of 1: priority 61, readiness 84, 37 lines, status ready. Runtime wave 0. Defines 1 public export of `maxrouter` that can cross the bridge. Trace a public call such as `banner`. Review the flagged boundaries before recording.",
+      "undecided": [
+        "Check for shared state on this path. Compare repeated calls and a fresh run.",
+        "1 of 3 exports cannot cross the bridge as declared: `bridge` keeps it in the original and says why."
+      ],
+      "look_at": [
+        "src/core/version.mjs:81",
+        "src/core/version.mjs:73",
+        "src/core/version.mjs:37",
+        "src/core/version.mjs:56"
+      ],
+      "plan": {
+        "action": "review",
+        "runtime_wave": 0,
+        "runtime_dependencies": [],
+        "checks": [
+          {
+            "kind": "state",
+            "unit": "src/core/",
+            "at": "src/core/version.mjs:73"
+          }
+        ]
+      },
+      "at": "/next/0"
+    },
+    {
+      "about": "bin/",
+      "why": "Defer this unit until the checks below are resolved. Runtime wave 2. Check `src/browser/` first.",
+      "undecided": [
+        "Runtime dependency `src/browser/`. `sanitizedBugRecord` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.",
+        "Runtime dependency `src/browser/`. Trace one entry through the cycle and test that boundary before splitting it.",
+        "Check for shared state on this path. Compare repeated calls and a fresh run.",
+        "Check for time or randomness on this path. Pin those inputs before recording.",
+        "Runtime dependency `src/browser/`. Compare arguments after each call as well as the return value.",
+        "No Rust crate is known for `@modelcontextprotocol/sdk`: find one, or port it first.",
+        "3 of 21 exports cannot cross the bridge as declared: `bridge` keeps them in the original and says why."
+      ],
+      "look_at": [
+        "src/browser/bug-monitor.mjs:1288",
+        "src/browser/diagnostics.mjs:116",
+        "bin/inspect-arena-menus.mjs:2133",
+        "bin/inspect-arena-menus.mjs:1711",
+        "src/browser/conversations.mjs:20"
+      ],
+      "plan": {
+        "action": "defer",
+        "runtime_wave": 2,
+        "runtime_dependencies": [
+          "src/browser/"
+        ],
+        "checks": [
+          {
+            "kind": "name-collision",
+            "unit": "src/browser/",
+            "at": "src/browser/bug-monitor.mjs:1288",
+            "also_at": "src/browser/diagnostics.mjs:116",
+            "detail": "`sanitizedBugRecord` is defined twice."
+          },
+          {
+            "kind": "unknown-package",
+            "unit": "bin/"
+          },
+          {
+            "kind": "cycle",
+            "unit": "src/browser/"
+          },
+          {
+            "kind": "state",
+            "unit": "bin/",
+            "at": "bin/inspect-arena-menus.mjs:2133"
+          },
+          {
+            "kind": "clock-or-random",
+            "unit": "bin/",
+            "at": "bin/inspect-arena-menus.mjs:1711"
+          },
+          {
+            "kind": "mutation",
+            "unit": "src/browser/",
+            "at": "src/browser/conversations.mjs:20"
+          },
+          {
+            "kind": "caution",
+            "unit": "bin/"
+          }
+        ]
+      },
+      "at": "/next/1"
+    },
+    {
+      "about": "index.mjs",
+      "why": "Defer this unit until the checks below are resolved. Runtime wave 2. Check `src/browser/`, `src/core/` first.",
+      "undecided": [
+        "Runtime dependency `src/browser/`. `sanitizedBugRecord` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.",
+        "Runtime dependency `src/browser/`. Verify the external package boundary before choosing a Rust replacement.",
+        "Runtime dependency `src/browser/`. Trace one entry through the cycle and test that boundary before splitting it.",
+        "Runtime dependency `src/browser/`. Check for shared state on this path. Compare repeated calls and a fresh run.",
+        "Check for time or randomness on this path. Pin those inputs before recording.",
+        "Runtime dependency `src/browser/`. Compare arguments after each call as well as the return value.",
+        "1 of 3 exports cannot cross the bridge as declared: `bridge` keeps it in the original and says why."
+      ],
+      "look_at": [
+        "src/browser/bug-monitor.mjs:1288",
+        "src/browser/diagnostics.mjs:116",
+        "src/browser/accounts.mjs:572",
+        "index.mjs:94",
+        "src/browser/conversations.mjs:20"
+      ],
+      "plan": {
+        "action": "defer",
+        "runtime_wave": 2,
+        "runtime_dependencies": [
+          "src/browser/",
+          "src/core/"
+        ],
+        "checks": [
+          {
+            "kind": "name-collision",
+            "unit": "src/browser/",
+            "at": "src/browser/bug-monitor.mjs:1288",
+            "also_at": "src/browser/diagnostics.mjs:116",
+            "detail": "`sanitizedBugRecord` is defined twice."
+          },
+          {
+            "kind": "unknown-package",
+            "unit": "src/browser/"
+          },
+          {
+            "kind": "cycle",
+            "unit": "src/browser/"
+          },
+          {
+            "kind": "state",
+            "unit": "src/browser/",
+            "at": "src/browser/accounts.mjs:572"
+          },
+          {
+            "kind": "clock-or-random",
+            "unit": "index.mjs",
+            "at": "index.mjs:94"
+          },
+          {
+            "kind": "mutation",
+            "unit": "src/browser/",
+            "at": "src/browser/conversations.mjs:20"
+          },
+          {
+            "kind": "caution",
+            "unit": "src/browser/"
+          }
+        ]
+      },
+      "at": "/next/2"
+    },
+    {
+      "about": "integrations/deepseek-harness/",
+      "why": "Defer this unit until the checks below are resolved. Runtime wave 2. Check `src/browser/` first.",
+      "undecided": [
+        "Runtime dependency `src/browser/`. `sanitizedBugRecord` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.",
+        "Runtime dependency `src/browser/`. Trace one entry through the cycle and test that boundary before splitting it.",
+        "Runtime dependency `src/browser/`. Check for shared state on this path. Compare repeated calls and a fresh run.",
+        "Check for time or randomness on this path. Pin those inputs before recording.",
+        "Runtime dependency `src/browser/`. Compare arguments after each call as well as the return value.",
+        "No Rust crate is known for `@deepseek-ai/dsh-llm`, `@deepseek-ai/schemastery`: find one, or port them first.",
+        "14 of 23 exports cannot cross the bridge as declared: `bridge` keeps them in the original and says why."
+      ],
+      "look_at": [
+        "src/browser/bug-monitor.mjs:1288",
+        "src/browser/diagnostics.mjs:116",
+        "src/browser/accounts.mjs:572",
+        "integrations/deepseek-harness/bridge.ts:666",
+        "src/browser/conversations.mjs:20"
+      ],
+      "plan": {
+        "action": "defer",
+        "runtime_wave": 2,
+        "runtime_dependencies": [
+          "src/browser/"
+        ],
+        "checks": [
+          {
+            "kind": "name-collision",
+            "unit": "src/browser/",
+            "at": "src/browser/bug-monitor.mjs:1288",
+            "also_at": "src/browser/diagnostics.mjs:116",
+            "detail": "`sanitizedBugRecord` is defined twice."
+          },
+          {
+            "kind": "unknown-package",
+            "unit": "integrations/deepseek-harness/"
+          },
+          {
+            "kind": "cycle",
+            "unit": "src/browser/"
+          },
+          {
+            "kind": "state",
+            "unit": "src/browser/",
+            "at": "src/browser/accounts.mjs:572"
+          },
+          {
+            "kind": "clock-or-random",
+            "unit": "integrations/deepseek-harness/",
+            "at": "integrations/deepseek-harness/bridge.ts:666"
+          },
+          {
+            "kind": "mutation",
+            "unit": "src/browser/",
+            "at": "src/browser/conversations.mjs:20"
+          },
+          {
+            "kind": "caution",
+            "unit": "integrations/deepseek-harness/"
+          }
+        ]
+      },
+      "at": "/next/3"
+    },
+    {
+      "about": "opencode2.mjs",
+      "why": "Defer this unit until the checks below are resolved. Runtime wave 3. Check `index.mjs`, `src/browser/` first.",
+      "undecided": [
+        "Runtime dependency `src/browser/`. `sanitizedBugRecord` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.",
+        "Runtime dependency `src/browser/`. Verify the external package boundary before choosing a Rust replacement.",
+        "Runtime dependency `src/browser/`. Trace one entry through the cycle and test that boundary before splitting it.",
+        "Check for shared state on this path. Compare repeated calls and a fresh run.",
+        "Check for time or randomness on this path. Pin those inputs before recording.",
+        "Runtime dependency `src/browser/`. Compare arguments after each call as well as the return value.",
+        "2 of 6 exports cannot cross the bridge as declared: `bridge` keeps them in the original and says why."
+      ],
+      "look_at": [
+        "src/browser/bug-monitor.mjs:1288",
+        "src/browser/diagnostics.mjs:116",
+        "opencode2.mjs:247",
+        "opencode2.mjs:129",
+        "src/browser/conversations.mjs:20"
+      ],
+      "plan": {
+        "action": "defer",
+        "runtime_wave": 3,
+        "runtime_dependencies": [
+          "index.mjs",
+          "src/browser/"
+        ],
+        "checks": [
+          {
+            "kind": "name-collision",
+            "unit": "src/browser/",
+            "at": "src/browser/bug-monitor.mjs:1288",
+            "also_at": "src/browser/diagnostics.mjs:116",
+            "detail": "`sanitizedBugRecord` is defined twice."
+          },
+          {
+            "kind": "unknown-package",
+            "unit": "src/browser/"
+          },
+          {
+            "kind": "cycle",
+            "unit": "src/browser/"
+          },
+          {
+            "kind": "state",
+            "unit": "opencode2.mjs",
+            "at": "opencode2.mjs:247"
+          },
+          {
+            "kind": "clock-or-random",
+            "unit": "opencode2.mjs",
+            "at": "opencode2.mjs:129"
+          },
+          {
+            "kind": "mutation",
+            "unit": "src/browser/",
+            "at": "src/browser/conversations.mjs:20"
+          },
+          {
+            "kind": "caution",
+            "unit": "opencode2.mjs"
+          }
+        ]
+      },
+      "at": "/next/4"
+    },
+    {
+      "about": "src/browser/",
+      "why": "Defer this unit until the checks below are resolved. Runtime wave 1. The import cycle includes `src/doctor.mjs`. Check `src/core/` first.",
+      "undecided": [
+        "`sanitizedBugRecord` is defined twice. Rename one export. If they are in separate files, you can bridge a file alone.",
+        "Trace one entry through the cycle and test that boundary before splitting it.",
+        "Check for shared state on this path. Compare repeated calls and a fresh run.",
+        "Check for time or randomness on this path. Pin those inputs before recording.",
+        "Compare arguments after each call as well as the return value.",
+        "No Rust crate is known for `@modelcontextprotocol/sdk`: find one, or port it first.",
+        "54 of 442 exports cannot cross the bridge as declared: `bridge` keeps them in the original and says why."
+      ],
+      "look_at": [
+        "src/browser/bug-monitor.mjs:1288",
+        "src/browser/diagnostics.mjs:116",
+        "src/browser/accounts.mjs:572",
+        "src/browser/accounts.mjs:81",
+        "src/browser/conversations.mjs:20"
+      ],
+      "plan": {
+        "action": "defer",
+        "runtime_wave": 1,
+        "runtime_dependencies": [
+          "src/core/"
+        ],
+        "checks": [
+          {
+            "kind": "name-collision",
+            "unit": "src/browser/",
+            "at": "src/browser/bug-monitor.mjs:1288",
+            "also_at": "src/browser/diagnostics.mjs:116",
+            "detail": "`sanitizedBugRecord` is defined twice."
+          },
+          {
+            "kind": "unknown-package",
+            "unit": "src/browser/"
+          },
+          {
+            "kind": "cycle",
+            "unit": "src/browser/"
+          },
+          {
+            "kind": "state",
+            "unit": "src/browser/",
+            "at": "src/browser/accounts.mjs:572"
+          },
+          {
+            "kind": "clock-or-random",
+            "unit": "src/browser/",
+            "at": "src/browser/accounts.mjs:81"
+          },
+          {
+            "kind": "mutation",
+            "unit": "src/browser/",
+            "at": "src/browser/conversations.mjs:20"
+          },
+          {
+            "kind": "caution",
+            "unit": "src/browser/"
+          }
+        ]
+      },
+      "at": "/next/5"
+    },
+    {
+      "about": "seam",
+      "why": "`accountSlotPlugin` is public API of `maxrouter` but cannot cross the bridge as declared: prints (`console.error`): the recording only compares return values, not output.",
+      "undecided": [
+        "Which data-only function to bridge in its place: one that takes plain values (strings, numbers, plain objects) and calls it. Agree on its signature with the user."
+      ],
+      "look_at": [
+        "index.mjs:415"
+      ],
+      "at": "/next/6"
+    },
+    {
+      "about": "seam",
+      "why": "`buildInfo` is public API of `maxrouter` but cannot cross the bridge as declared: reads the environment (`process.versions`): the recording would hold this machine's value.",
+      "undecided": [
+        "Which data-only function to bridge in its place: one that takes plain values (strings, numbers, plain objects) and calls it. Agree on its signature with the user."
+      ],
+      "look_at": [
+        "src/core/version.mjs:42"
+      ],
+      "at": "/next/7"
+    },
+    {
+      "about": "seam",
+      "why": "`createAccountBrowserHarness` is public API of `maxrouter` but cannot cross the bridge as declared: takes or returns a function.",
+      "undecided": [
+        "Which data-only function to bridge in its place: one that takes plain values (strings, numbers, plain objects) and calls it. Agree on its signature with the user."
+      ],
+      "look_at": [
+        "src/browser/harness.mjs:1215"
+      ],
+      "at": "/next/8"
+    },
+    {
+      "about": "seam",
+      "why": "`defineBrowserProvider` is public API of `maxrouter` but cannot cross the bridge as declared: checks `instanceof`: class identity does not survive the bridge.",
+      "undecided": [
+        "Which data-only function to bridge in its place: one that takes plain values (strings, numbers, plain objects) and calls it. Agree on its signature with the user."
+      ],
+      "look_at": [
+        "src/browser/provider.mjs:756"
+      ],
+      "at": "/next/9"
+    },
+    {
+      "about": "seam",
+      "why": "`forgetConnection` is public API of `maxrouter` but cannot cross the bridge as declared: uses `SiteId`, a type the bridge cannot see through: a class or library type crosses as a plain JSON object.",
+      "undecided": [
+        "Which data-only function to bridge in its place: one that takes plain values (strings, numbers, plain objects) and calls it. Agree on its signature with the user."
+      ],
+      "look_at": [
+        "src/browser/harness.mjs:219"
+      ],
+      "at": "/next/10"
+    },
+    {
+      "about": "seam",
+      "why": "5 more public functions or classes need separate handling. See `seam` in `--json` for the reasons.",
+      "at": "/next/11"
+    },
+    {
+      "about": "scope",
+      "why": "`maxrouter` is planned as a whole package: it imports code by computed names.",
+      "undecided": [
+        "Which files of `maxrouter` are its public API: read its package.json and build config, then narrow the plan with `--include`."
+      ],
+      "at": "/next/12"
+    }
+  ],
+  "delivery": {
+    "complete": false,
+    "budget_bytes": 32768,
+    "budget_source": "default",
+    "complete_bytes": 36736,
+    "estimated_complete_tokens": 12246,
+    "omitted": [],
+    "result_id": "e6fad3e45d65625f0a43b45470c7aed8de90a189ea07421c0e7061b1dcd37ac1",
+    "retained": "/home/hatch/.cache/rust-anything/results/e6fad3e45d65625f0a43b45470c7aed8de90a189ea07421c0e7061b1dcd37ac1.json",
+    "next": {
+      "tool": "result",
+      "arguments": {
+        "id": "e6fad3e45d65625f0a43b45470c7aed8de90a189ea07421c0e7061b1dcd37ac1"
+      }
+    },
+    "cli": "rust-anything result e6fad3e45d65625f0a43b45470c7aed8de90a189ea07421c0e7061b1dcd37ac1",
+    "note": "This is the summary: the summary was asked for. Every list above holds its first items, each with `at`, its JSON pointer in the complete result; `omitted` counts what was left out. Read any part with the `result` tool (`next` is the call for the first list left out; `pointer` selects, `match` filters a list by its fields, `offset` pages it), or call again with `detail: \"complete\"` for everything at once. The complete result is kept for 7 days."
+  }
+}

@@ -1,0 +1,2942 @@
+/* webchat/app.js — DOM wiring for the Unified app shell (v0.1, wave 12).
+ * Pure logic lives in logic.js (window.WebchatLogic). Sections: Chat,
+ * Console, Video Studio, Telegram, News, Scanner, Pipeline, Skills.
+ * Storage: localStorage = settings + history; sessionStorage = virtual
+ * key + admin token only (never persisted to disk). No external requests:
+ * every fetch goes to the user's own gateway (same origin by default). */
+(function () {
+  "use strict";
+  var L = window.WebchatLogic;
+  var $ = function (id) { return document.getElementById(id); };
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  var LS_SETTINGS = "unified-webchat.settings.v1";
+  var LS_HISTORY = "unified-webchat.history.v1";
+  var SS_KEY = "unified-webchat.virtual-key";
+  var SS_ADMIN = "unified-webchat.admin-token";
+
+  var state = {
+    theme: "dark", baseUrl: "", systemPrompt: "", temperature: 0.7,
+    agentMode: false, model: "", section: "chat",
+    models: { gateway: [], website: [] }, modelsLoaded: false,
+    conversations: [], activeId: null, attachments: [],
+    busy: false, abort: null, lastFailed: null, busyConvId: null,
+    modelsSeq: 0, pendingPipelinePrompt: "",
+    pageCache: {}, pageSeq: {}, pipelineTimer: null, pipelineRunId: null
+  };
+
+  var ICONS = {
+    chat: '<path d="M21 12a8 8 0 0 1-8 8H4l-1 1V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/><path d="M8.5 11h7M8.5 14.5h4"/>',
+    console: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9l3 3-3 3M12.5 15.5H17"/>',
+    studio: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5v5l4.5-2.5z" class="fill-current"/>',
+    telegram: '<path d="M21 4L3.5 11.2l6 2.3 2.2 6L15 16l4.5 3.4z"/><path d="M9.5 13.5L21 4"/>',
+    news: '<path d="M5 4h13v16H6a1 1 0 0 1-1-1z"/><path d="M8.5 8.5h6M8.5 12h6M8.5 15.5h4"/>',
+    scanner: '<circle cx="12" cy="12" r="2.2"/><path d="M12 5a7 7 0 0 1 7 7M12 2.5A9.5 9.5 0 0 1 21.5 12M12 19a7 7 0 0 1-7-7M12 21.5A9.5 9.5 0 0 1 2.5 12"/>',
+    pipeline: '<circle cx="5" cy="6" r="2.4"/><circle cx="12" cy="12" r="2.4"/><circle cx="19" cy="18" r="2.4"/><path d="M7 7.5l3 3M14 13.5l3 3"/>',
+    skills: '<path d="M12 3l2.2 4.8L19.5 9l-3.9 3.6 1 5.2L12 15.3 7.4 17.8l1-5.2L4.5 9l5.3-1.2z"/>'
+  };
+  function iconSvg(id) {
+    return '<svg viewBox="0 0 24 24" aria-hidden="true">' + (ICONS[id] || ICONS.chat) + "</svg>";
+  }
+
+  /* ---------- persistence ---------- */
+  function loadSettings() {
+    try {
+      var s = JSON.parse(localStorage.getItem(LS_SETTINGS) || "{}");
+      ["theme", "baseUrl", "systemPrompt", "model", "section"].forEach(function (k) {
+        if (typeof s[k] === "string") state[k] = s[k];
+      });
+      // A stored base URL is where tokens get sent: drop anything
+      // that is not a plain http/https origin (see logic.js).
+      state.baseUrl = L.normalizeBaseUrl(state.baseUrl) || "";
+      if (state.theme !== "light") state.theme = "dark";
+      if (typeof s.temperature === "number" && isFinite(s.temperature))
+        state.temperature = Math.max(0, Math.min(2, s.temperature));
+      if (typeof s.agentMode === "boolean") state.agentMode = s.agentMode;
+    } catch (e) { /* fresh start */ }
+    try {
+      var h = JSON.parse(localStorage.getItem(LS_HISTORY) || "[]");
+      if (Array.isArray(h)) state.conversations = h.filter(function (c) {
+        return c && typeof c.id === "string" && Array.isArray(c.messages);
+      });
+    } catch (e) { state.conversations = []; }
+    if (state.conversations.length) state.activeId = state.conversations[0].id;
+  }
+  function saveSettings() {
+    try {
+      localStorage.setItem(LS_SETTINGS, JSON.stringify({
+        theme: state.theme, baseUrl: state.baseUrl, systemPrompt: state.systemPrompt,
+        temperature: state.temperature, agentMode: state.agentMode,
+        model: state.model, section: state.section
+      }));
+    } catch (e) { /* in-memory still works */ }
+  }
+  function saveHistory() {
+    try {
+      localStorage.setItem(LS_HISTORY, JSON.stringify(state.conversations.slice(0, 60)));
+    } catch (e) {
+      try {
+        var light = state.conversations.slice(0, 20).map(function (c) {
+          return { id: c.id, title: c.title, model: c.model, updated: c.updated,
+                   messages: c.messages.map(stripHeavy) };
+        });
+        localStorage.setItem(LS_HISTORY, JSON.stringify(light));
+      } catch (e2) { /* keep in-memory */ }
+    }
+  }
+  function stripHeavy(m) {
+    if (!Array.isArray(m.content)) return m;
+    return { role: m.role, content: m.content.map(function (p) {
+      if (!p || typeof p !== "object") return { type: "text", text: "" };
+      if (p.type === "image_url") return { type: "text", text: "[image]" };
+      if (p.type === "text" && typeof p.text === "string" && p.text.length > 4000)
+        return { type: "text", text: p.text.slice(0, 4000) + "…" };
+      return p;
+    }) };
+  }
+  function sessionGet(k) { try { return sessionStorage.getItem(k) || ""; } catch (e) { return ""; } }
+  function sessionSet(k, v) {
+    try { if (v) sessionStorage.setItem(k, v); else sessionStorage.removeItem(k); } catch (e) {}
+  }
+  function virtualKey() { return sessionGet(SS_KEY); }
+  function adminToken() { return sessionGet(SS_ADMIN); }
+  function t() { return L.strings("en"); }
+
+  /* ---------- toasts ---------- */
+  function toast(msg, isError) {
+    var box = $("toasts");
+    var n = el("div", "toast" + (isError ? " error" : ""));
+    n.setAttribute("role", isError ? "alert" : "status");
+    n.appendChild(el("span", "toast-text", msg));
+    var close = el("button", "toast-close", "✕");
+    close.type = "button"; close.setAttribute("aria-label", "Dismiss notification");
+    close.addEventListener("click", function () { n.remove(); });
+    n.appendChild(close);
+    box.appendChild(n);
+    setTimeout(function () { n.remove(); }, isError ? 8000 : 4200);
+    while (box.children.length > 4) box.removeChild(box.firstChild);
+  }
+
+  /* ---------- data layer ---------- */
+  // One fetch helper for every screen. Throws {status, message, assumed}
+  // so screens can render honest 401 / 404-unavailable / error states.
+  function apiFetch(endpoint, opts) {
+    opts = opts || {};
+    var path = typeof endpoint === "string" ? endpoint : endpoint.path;
+    if (opts.pathParams) Object.keys(opts.pathParams).forEach(function (k) {
+      path = path.replace("{" + k + "}", encodeURIComponent(opts.pathParams[k]));
+    });
+    var headers = {};
+    if (endpoint && endpoint.admin) {
+      var tok = adminToken();
+      if (tok) headers["X-Unified-Token"] = tok;
+    } else {
+      var key = virtualKey();
+      if (key) headers["Authorization"] = "Bearer " + key;
+    }
+    var init = { method: opts.method || (endpoint && endpoint.method) || "GET", headers: headers };
+    if (opts.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(opts.body);
+    }
+    if (opts.signal) init.signal = opts.signal;
+    var ctrl = null, timer = null;
+    if (!opts.signal && typeof AbortController !== "undefined") {
+      ctrl = new AbortController();
+      init.signal = ctrl.signal;
+      timer = setTimeout(function () { ctrl.abort(); }, opts.timeoutMs || 20000);
+    }
+    function fail(e) {
+      if (timer) clearTimeout(timer);
+      if (e && e.name === "AbortError" && ctrl) {
+        var err = new Error("The gateway did not answer in time.");
+        err.status = 0; err.assumed = !!(endpoint && endpoint.assumed); err.path = path;
+        throw err;
+      }
+      var err2 = new Error(t().networkError);
+      err2.status = 0; err2.assumed = !!(endpoint && endpoint.assumed); err2.path = path;
+      throw err2;
+    }
+    return fetch(L.apiUrl(state.baseUrl, path), init).then(function (res) {
+      // The timeout stays armed until the body is fully read: a
+      // gateway that sends headers then stalls must not hang the
+      // screen (and its disabled Refresh button) forever.
+      return res.text().then(function (text) {
+        if (timer) clearTimeout(timer);
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!res.ok) {
+          var msg = (data && data.error && (data.error.en || data.error.message)) ||
+                    (data && (data.en || data.message)) || text || ("HTTP " + res.status);
+          var err = new Error(String(msg).slice(0, 300));
+          err.status = res.status;
+          err.assumed = !!(endpoint && endpoint.assumed);
+          err.path = path;
+          throw err;
+        }
+        // Standard screen APIs wrap payloads in {ok,data,meta}.
+        return endpoint && endpoint.apiV1 ? L.unwrapApi(data) : data;
+      }, fail);
+    }, fail);
+  }
+
+  /* ---------- shared page components ---------- */
+  function pageHead(title, sub, actions) {
+    var head = el("div", "page-head");
+    var left = el("div");
+    left.appendChild(el("h2", null, title));
+    if (sub) left.appendChild(el("p", null, sub));
+    head.appendChild(left);
+    head.appendChild(el("div", "spacer"));
+    (actions || []).forEach(function (a) { head.appendChild(a); });
+    return head;
+  }
+  function setPanelBusy(panel, busy) {
+    if (panel) panel.setAttribute("aria-busy", busy ? "true" : "false");
+  }
+  function markLoaded(panel) {
+    if (panel) { panel.dataset.loadedAt = String(Date.now()); setPanelBusy(panel, false); }
+  }
+  // 15 s rendered-page cache (wave 13): revisiting a screen keeps its
+  // scroll/search/focus and skips refetch; Refresh/settings/token pass
+  // force=true. Errors are never marked loaded, so they retry on revisit.
+  function freshEnough(panel, force) {
+    return !force && panel && panel.children.length > 1 &&
+      L.isFresh(panel.dataset.loadedAt, Date.now(), 15000);
+  }
+  function busyButton(b, label) {
+    if (!b || b.disabled) return false;
+    b.disabled = true; b.setAttribute("aria-busy", "true");
+    if (label) b.textContent = label;
+    return true;
+  }
+  // Re-renders replace the focused control; put focus back on its
+  // successor once the panel settles instead of dropping it to <body>.
+  function refocusWhenReady(panelId, selector) {
+    var tries = 0;
+    (function poll() {
+      var panel = $(panelId);
+      var target = panel && panel.querySelector(selector);
+      if (target && panel.getAttribute("aria-busy") !== "true" && !target.disabled) {
+        if (document.activeElement === document.body) target.focus();
+        return;
+      }
+      if (++tries < 60) setTimeout(poll, 100);
+    })();
+  }
+  function refocusChip(box, label) {
+    if (!box) return;
+    box.querySelectorAll(".filter-chip").forEach(function (c) {
+      if (c.textContent === label) c.focus();
+    });
+  }
+  function refreshBtn(onClick) {
+    var b = el("button", "ghost-btn refresh-btn", "↻ Refresh");
+    b.type = "button";
+    b.addEventListener("click", function () {
+      var panel = b.closest ? b.closest(".panel") : null;
+      if (!busyButton(b, "↻ Refreshing…")) return;
+      if (panel) refocusWhenReady(panel.id, ".refresh-btn");
+      onClick();
+    });
+    return b;
+  }
+  // Standard tab bar (wave 16): tablist + roving tabindex +
+  // Arrow/Home/End, aria-selected/controls. Panes are the caller's
+  // divs with role=tabpanel; onSelect(id) lazy-loads a pane once.
+  function tabBar(tabs, onSelect, label) {
+    var bar = el("div", "tab-bar");
+    bar.setAttribute("role", "tablist");
+    bar.setAttribute("aria-label", label || "Sections");
+    var btns = {};
+    function select(id, focus) {
+      tabs.forEach(function (tab) {
+        var on = tab.id === id;
+        btns[tab.id].setAttribute("aria-selected", on ? "true" : "false");
+        btns[tab.id].tabIndex = on ? 0 : -1;
+        if (tab.pane) tab.pane.hidden = !on;
+      });
+      if (focus) btns[id].focus();
+      onSelect(id);
+    }
+    tabs.forEach(function (tab, i) {
+      var b = el("button", "tab-btn", tab.label);
+      b.type = "button"; b.id = "tab-" + tab.id;
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", i === 0 ? "true" : "false");
+      b.setAttribute("aria-controls", "tabpanel-" + tab.id);
+      b.tabIndex = i === 0 ? 0 : -1;
+      b.addEventListener("click", function () { select(tab.id, false); });
+      b.addEventListener("keydown", function (ev) {
+        var idx = tabs.map(function (x) { return x.id; }).indexOf(tab.id);
+        var next = null;
+        if (ev.key === "ArrowRight") next = tabs[(idx + 1) % tabs.length];
+        else if (ev.key === "ArrowLeft") next = tabs[(idx - 1 + tabs.length) % tabs.length];
+        else if (ev.key === "Home") next = tabs[0];
+        else if (ev.key === "End") next = tabs[tabs.length - 1];
+        if (next) { ev.preventDefault(); select(next.id, true); }
+      });
+      btns[tab.id] = b; bar.appendChild(b);
+      if (tab.pane) {
+        tab.pane.id = "tabpanel-" + tab.id;
+        tab.pane.setAttribute("role", "tabpanel");
+        tab.pane.setAttribute("aria-labelledby", "tab-" + tab.id);
+        tab.pane.tabIndex = 0;
+        tab.pane.hidden = i !== 0;
+      }
+    });
+    return { bar: bar, select: select };
+  }
+  function settle(promise) {
+    return promise.then(function (v) { return { ok: true, value: v }; },
+                        function (e) { return { ok: false, error: e }; });
+  }
+  function clearSearchCard(title, body, onClear) {
+    var wrap = stateCard(null, null, { title: title, body: body });
+    var actions = el("div", "state-actions");
+    var b = el("button", "primary-btn", "Clear search");
+    b.type = "button";
+    b.addEventListener("click", onClear);
+    actions.appendChild(b); wrap.appendChild(actions);
+    return wrap;
+  }
+  function updatedNote() {
+    return el("span", "updated-note", "Updated " + new Date().toLocaleTimeString("en-GB"));
+  }
+  function skeletonGrid(n, kind) {
+    var wrap = el("div");
+    var status = el("span", "visually-hidden", "Loading…");
+    status.setAttribute("role", "status");
+    wrap.appendChild(status);
+    var g = el("div", "grid " + (kind === "cards" ? "cards" : "stats"));
+    g.setAttribute("aria-hidden", "true");
+    for (var i = 0; i < (n || 4); i++) g.appendChild(el("div", "skeleton"));
+    wrap.appendChild(g);
+    return wrap;
+  }
+  function badge(text, kind) {
+    return el("span", "badge " + (kind || L.statusKind(text)), String(text));
+  }
+  function statCard(label, value, note) {
+    var c = el("div", "stat");
+    c.appendChild(el("div", "stat-label", label));
+    c.appendChild(el("div", "stat-value", value == null || value === "" ? "—" : String(value)));
+    if (note) c.appendChild(el("div", "stat-note", note));
+    return c;
+  }
+  function card(title, sub) {
+    var c = el("section", "card");
+    var h = el("h3", null, title);
+    if (sub) h.appendChild(el("span", "card-sub", sub));
+    c.appendChild(h);
+    return c;
+  }
+  function kvList(pairs) {
+    var dl = el("dl", "kv");
+    pairs.forEach(function (pair) {
+      if (pair[1] === undefined || pair[1] === null || pair[1] === "") return;
+      dl.appendChild(el("dt", null, pair[0]));
+      var dd = el("dd");
+      if (pair[1] instanceof Node) dd.appendChild(pair[1]);
+      else dd.textContent = String(pair[1]);
+      dl.appendChild(dd);
+    });
+    return dl;
+  }
+  function dataTable(headers, rows) {
+    var wrap = el("div", "table-wrap");
+    wrap.tabIndex = 0;
+    wrap.setAttribute("role", "region");
+    wrap.setAttribute("aria-label", "Table: " + headers.join(", "));
+    var table = el("table", "data");
+    var thead = el("thead"), htr = el("tr");
+    headers.forEach(function (h) { var th = el("th", null, h); th.scope = "col"; htr.appendChild(th); });
+    thead.appendChild(htr); table.appendChild(thead);
+    var tbody = el("tbody");
+    rows.forEach(function (row) {
+      var tr = el("tr");
+      row.forEach(function (cell) {
+        var td = el("td");
+        if (cell instanceof Node) td.appendChild(cell);
+        else td.textContent = cell == null || cell === "" ? "—" : String(cell);
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody); wrap.appendChild(table);
+    return wrap;
+  }
+  // Honest states: 401 -> token form; 404 on assumed route -> not wired yet;
+  // anything else -> error with retry. Never a dead/blank screen.
+  function stateIcon(glyph) {
+    var n = el("div", "state-icon", glyph);
+    n.setAttribute("aria-hidden", "true");
+    return n;
+  }
+  function stateCard(err, retry, context) {
+    var wrap = el("div", "state-card" + (err && err.status && err.status !== 401 && err.status !== 404 ? " error" : ""));
+    wrap.setAttribute("role", "status");
+    if (err && err.status === 401) {
+      wrap.appendChild(stateIcon("🔑"));
+      wrap.appendChild(el("h3", null, "Admin token needed"));
+      wrap.appendChild(el("p", null,
+        (context || "This screen") + " reads the local admin API, which needs the per-install token. " +
+        "Run unified admin-token show, paste it here — it stays in this browser session only."));
+      var form = el("div", "token-form");
+      var input = el("input", "text-input");
+      input.type = "password"; input.placeholder = "Paste admin token";
+      input.setAttribute("aria-label", "Admin token"); input.autocomplete = "off";
+      var btn = el("button", "primary-btn", "Save & load");
+      btn.type = "button";
+      function submit() {
+        if (!input.value.trim()) { input.focus(); return; }
+        sessionSet(SS_ADMIN, input.value.trim());
+        toast("Admin token saved for this session.");
+        retry(true);
+      }
+      btn.addEventListener("click", submit);
+      input.addEventListener("keydown", function (ev) { if (ev.key === "Enter") submit(); });
+      form.appendChild(input); form.appendChild(btn);
+      wrap.appendChild(form);
+      return wrap;
+    }
+    if (err && err.status === 404 && err.assumed) {
+      wrap.appendChild(stateIcon("🧩"));
+      wrap.appendChild(el("h3", null, "Not wired in this build yet"));
+      wrap.appendChild(el("p", null,
+        "The screen is ready, but the backend route " + (err.path || "") +
+        " does not exist in this build yet, so there is no live data to show. " +
+        "Nothing is faked here — once the route lands, this page fills in automatically."));
+      var actions = el("div", "state-actions");
+      actions.appendChild(refreshBtn(function () { retry(true); }));
+      wrap.appendChild(actions);
+      return wrap;
+    }
+    if (!err) { // plain empty state; caller passes message via context
+      wrap.appendChild(stateIcon("○"));
+      wrap.appendChild(el("h3", null, (context && context.title) || "Nothing here yet"));
+      wrap.appendChild(el("p", null, (context && context.body) || ""));
+      if (retry) {
+        var a2 = el("div", "state-actions");
+        a2.appendChild(refreshBtn(function () { retry(true); }));
+        wrap.appendChild(a2);
+      }
+      return wrap;
+    }
+    wrap.appendChild(stateIcon("⚠"));
+    wrap.appendChild(el("h3", null, "Could not load"));
+    wrap.appendChild(el("p", null, err.message || "Something went wrong."));
+    var a3 = el("div", "state-actions");
+    var rb = el("button", "primary-btn", "Try again");
+    rb.type = "button";
+    rb.addEventListener("click", function () {
+      var panel = rb.closest ? rb.closest(".panel") : null;
+      if (!busyButton(rb, "Loading…")) return;
+      if (panel) refocusWhenReady(panel.id, ".refresh-btn, .state-card .primary-btn");
+      retry(true);
+    });
+    a3.appendChild(rb); wrap.appendChild(a3);
+    return wrap;
+  }
+
+  function closeOverlays() {
+    $("sidebar").classList.remove("open");
+    $("activity-panel").classList.remove("open");
+    $("sidebar-toggle").setAttribute("aria-expanded", "false");
+    $("activity-toggle").setAttribute("aria-expanded", "false");
+  }
+
+  /* ---------- navigation / shell ---------- */
+  function buildRail() {
+    var box = $("rail-tabs");
+    box.innerHTML = "";
+    L.SECTIONS.forEach(function (sec, i) {
+      var b = el("button", "rail-tab");
+      b.type = "button";
+      b.id = "tab-" + sec.id;
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-controls", "panel-" + sec.id);
+      b.setAttribute("aria-selected", sec.id === state.section ? "true" : "false");
+      b.tabIndex = sec.id === state.section ? 0 : -1;
+      b.title = sec.label + " (Alt+" + (i + 1) + ")";
+      b.innerHTML = iconSvg(sec.id);
+      b.appendChild(el("span", null, sec.label));
+      b.addEventListener("click", function () { showSection(sec.id, true); });
+      b.addEventListener("keydown", function (ev) {
+        var idx = L.SECTIONS.indexOf(sec), next = null;
+        if (ev.key === "ArrowDown" || ev.key === "ArrowRight") next = (idx + 1) % L.SECTIONS.length;
+        if (ev.key === "ArrowUp" || ev.key === "ArrowLeft") next = (idx - 1 + L.SECTIONS.length) % L.SECTIONS.length;
+        if (ev.key === "Home") next = 0;
+        if (ev.key === "End") next = L.SECTIONS.length - 1;
+        if (next !== null) {
+          ev.preventDefault();
+          showSection(L.SECTIONS[next].id, true);
+          $("tab-" + L.SECTIONS[next].id).focus();
+        }
+      });
+      box.appendChild(b);
+    });
+  }
+  var PAGE_RENDERERS = {};
+  function showSection(id, pushHash, focusTitle) {
+    var sec = L.sectionById(id);
+    state.section = sec.id;
+    document.body.setAttribute("data-section", sec.id);
+    L.SECTIONS.forEach(function (s) {
+      var panel = $("panel-" + s.id);
+      if (panel) panel.hidden = s.id !== sec.id;
+      var tab = $("tab-" + s.id);
+      if (tab) {
+        tab.setAttribute("aria-selected", s.id === sec.id ? "true" : "false");
+        tab.tabIndex = s.id === sec.id ? 0 : -1;
+      }
+    });
+    $("panel-title").textContent = sec.label;
+    $("panel-subtitle").textContent = sec.subtitle;
+    document.title = (sec.id === "chat" ? "Unified Chat" : "Unified — " + sec.label) + " — v0.1";
+    var chatOnly = sec.id === "chat";
+    $("model-picker").hidden = !chatOnly;
+    $("agent-toggle-wrap").hidden = !chatOnly;
+    if (pushHash && location.hash !== "#/" + sec.id) {
+      try { history.replaceState(null, "", "#/" + sec.id); } catch (e) { location.hash = "#/" + sec.id; }
+    }
+    saveSettings();
+    if (sec.id !== "pipeline" && state.pipelineTimer) {
+      clearInterval(state.pipelineTimer); state.pipelineTimer = null;
+    }
+    if (PAGE_RENDERERS[sec.id]) PAGE_RENDERERS[sec.id]();
+    if (focusTitle) $("panel-title").focus();
+  }
+  function sectionFromHash() {
+    var m = /^#\/([a-z]+)/.exec(location.hash || "");
+    return m ? L.sectionById(m[1]).id : null;
+  }
+
+  /* ================= CHAT ================= */
+  function setConn(kind, text) {
+    $("conn-status").className = "conn" + (kind === "ok" ? " ok" : kind === "bad" ? " bad" : "");
+    $("conn-text").textContent = text;
+  }
+  function loadModels() {
+    setConn("", t().checking);
+    var seq = ++state.modelsSeq;
+    return apiFetch(L.ENDPOINTS.models).then(function (payload) {
+      if (seq !== state.modelsSeq) return; // a newer load superseded this one
+      state.models = L.groupModels(payload);
+      state.modelsLoaded = true;
+      var all = state.models.gateway.concat(state.models.website);
+      if (!all.some(function (m) { return m.id === state.model; }) && all.length && !state.model)
+        state.model = all[0].id;
+      setConn("ok", t().connected);
+      renderModelGroups(); renderModelButton(); saveSettings();
+    }).catch(function (err) {
+      if (seq !== state.modelsSeq) return;
+      state.modelsLoaded = false;
+      setConn("bad", err && err.status === 401 ? "Key rejected" : t().disconnected);
+      renderModelGroups(); renderModelButton();
+    });
+  }
+  function renderModelButton() {
+    $("model-button-name").textContent = state.model ? L.cleanModelName(state.model) : "Pick a model";
+    $("model-button").title = state.model || "Choose a model";
+  }
+  function modelItems() {
+    var query = $("model-search").value.trim().toLowerCase();
+    var out = [];
+    [["gateway", t().gatewayModels], ["website", t().websiteModels]].forEach(function (pair) {
+      var items = state.models[pair[0]].filter(function (m) {
+        return !query || m.id.toLowerCase().indexOf(query) !== -1 ||
+               m.owner.toLowerCase().indexOf(query) !== -1;
+      });
+      if (items.length) out.push({ label: pair[1], items: items });
+    });
+    return out;
+  }
+  function renderModelGroups() {
+    var box = $("model-groups");
+    box.innerHTML = "";
+    var groups = modelItems(), total = 0;
+    groups.forEach(function (g) {
+      total += g.items.length;
+      box.appendChild(el("div", "model-group-label", g.label));
+      g.items.forEach(function (m, mi) {
+        var btn = el("button", "model-item" + (m.id === state.model ? " selected" : ""));
+        btn.id = "model-opt-" + g.label.replace(/[^A-Za-z0-9_-]/g, "-") + "-" + mi;
+        btn.type = "button";
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", m.id === state.model ? "true" : "false");
+        btn.title = m.id;
+        btn.appendChild(el("span", "m-name", m.name));
+        if (m.owner) btn.appendChild(el("span", "m-owner", m.owner));
+        if (m.id === state.model) btn.appendChild(el("span", "m-check", "✓"));
+        btn.addEventListener("click", function () { pickModel(m.id); });
+        box.appendChild(btn);
+      });
+    });
+    if (!total) box.appendChild(el("div", "model-empty",
+      state.modelsLoaded ? t().noModels : t().modelsError + " Check Settings, then Refresh."));
+  }
+  function pickModel(id) {
+    state.model = id; saveSettings();
+    renderModelButton(); renderModelGroups(); closeModelMenu();
+    $("input").focus();
+  }
+  function closeModelMenu(returnFocus) {
+    var wasOpen = !$("model-menu").hidden;
+    $("model-menu").hidden = true;
+    $("model-button").setAttribute("aria-expanded", "false");
+    $("model-search").removeAttribute("aria-activedescendant");
+    // Never leave focus inside the hidden menu (Escape used to).
+    if (wasOpen && (returnFocus ||
+        $("model-menu").contains(document.activeElement)))
+      $("model-button").focus();
+  }
+
+  function activeConv() {
+    return state.conversations.find(function (c) { return c.id === state.activeId; }) || null;
+  }
+  function ensureConv() {
+    var c = activeConv();
+    if (c) return c;
+    c = { id: L.newId("chat"), title: "", model: state.model, messages: [], updated: Date.now() };
+    state.conversations.unshift(c);
+    state.activeId = c.id;
+    return c;
+  }
+  function touchConv(c) {
+    c.updated = Date.now();
+    c.title = L.conversationTitle(c.messages, t().untitled);
+    state.conversations.sort(function (a, b) { return b.updated - a.updated; });
+    saveHistory(); renderHistory();
+  }
+  function renderHistory() {
+    var list = $("history-list");
+    list.innerHTML = "";
+    if (!state.conversations.length) {
+      list.appendChild(el("div", "history-empty", t().noHistory));
+      return;
+    }
+    state.conversations.forEach(function (c) {
+      var row = el("div", "history-item" + (c.id === state.activeId ? " active" : ""));
+      var title = el("button", "h-title", c.title || t().untitled);
+      title.type = "button";
+      title.title = title.textContent;
+      if (c.id === state.activeId) title.setAttribute("aria-current", "true");
+      var del = el("button", "h-del", "✕");
+      del.type = "button"; del.title = t().deleteChat;
+      del.setAttribute("aria-label", t().deleteChat + ": " + (c.title || t().untitled));
+      del.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        if (state.busy && state.busyConvId === c.id) {
+          toast("That conversation is still receiving a reply — stop it first, then delete.", true);
+          return;
+        }
+        var idx = state.conversations.indexOf(c);
+        state.conversations = state.conversations.filter(function (x) { return x.id !== c.id; });
+        if (state.activeId === c.id)
+          state.activeId = state.conversations.length ? state.conversations[0].id : null;
+        saveHistory(); renderHistory(); renderMessages();
+        var titles = $("history-list").querySelectorAll(".h-title");
+        var next = titles[Math.min(idx, titles.length - 1)];
+        (next || $("new-chat")).focus();
+        toast("Conversation deleted.");
+      });
+      row.appendChild(title); row.appendChild(del);
+      function open() {
+        state.activeId = c.id;
+        if (c.model) { state.model = c.model; renderModelButton(); }
+        renderHistory(); renderMessages();
+        closeOverlays();
+      }
+      title.addEventListener("click", open);
+      list.appendChild(row);
+    });
+  }
+
+  function messageText(m) {
+    if (typeof m.content === "string") return m.content;
+    if (Array.isArray(m.content))
+      return m.content.filter(function (p) {
+          return p && p.type === "text" && typeof p.text === "string";
+        }).map(function (p) { return p.text; }).join("\n");
+    return "";
+  }
+  var SUGGESTIONS = [
+    "Explain what you can do in this app",
+    "What is 128 * 46 + 7? Use a tool if you can",
+    "Write a short plan for a 30-second product video",
+    "Summarize the idea of a local-first AI gateway"
+  ];
+  function renderMessages() {
+    var box = $("messages");
+    box.innerHTML = "";
+    var conv = activeConv();
+    var visible = conv ? conv.messages.filter(function (m) {
+      return m.role === "user" || (m.role === "assistant" && (messageText(m) || m.reasoning));
+    }) : [];
+    if (!visible.length) {
+      var empty = el("div", "empty-state");
+      empty.appendChild(el("div", "hero-mark", "✦"));
+      empty.appendChild(el("h2", null, t().emptyTitle));
+      empty.appendChild(el("p", null, t().emptyHint));
+      var sug = el("div", "suggestions");
+      SUGGESTIONS.forEach(function (text) {
+        var b = el("button", "suggestion", text);
+        b.type = "button";
+        b.addEventListener("click", function () {
+          $("input").value = text;
+          autoGrow(); refreshSendState(); $("input").focus();
+        });
+        sug.appendChild(b);
+      });
+      empty.appendChild(sug);
+      box.appendChild(empty);
+      updateScrollBtn();
+      return;
+    }
+    visible.forEach(function (m) { box.appendChild(messageEl(m)); });
+    box.scrollTop = box.scrollHeight;
+    updateScrollBtn();
+  }
+  function messageEl(m, streaming) {
+    var row = el("div", "msg-row " + m.role);
+    var avatar = el("div", "avatar", m.role === "user" ? "You".charAt(0) : "✦");
+    avatar.setAttribute("aria-hidden", "true");
+    if (m.role === "user") avatar.textContent = "Y";
+    row.appendChild(avatar);
+    var wrap = el("div", "msg");
+    wrap.appendChild(el("div", "msg-who",
+      m.role === "user" ? t().you
+        : t().assistant + (m.model ? " · " + L.cleanModelName(m.model) : "")));
+    if (m.reasoning) {
+      var det = el("details", "thinking");
+      if (streaming && !messageText(m)) det.open = true;
+      det.appendChild(el("summary", null, t().thinking));
+      det.appendChild(el("div", null, m.reasoning));
+      wrap.appendChild(det);
+    }
+    var bubble = el("div", "bubble" + (streaming ? " cursor-blink" : ""));
+    if (streaming && !messageText(m) && !m.reasoning) {
+      var typing = el("span", "typing");
+      typing.setAttribute("aria-label", "Waiting for the model");
+      typing.innerHTML = "<i></i><i></i><i></i>";
+      bubble.appendChild(typing);
+    } else {
+      bubble.innerHTML = L.renderMarkdown(messageText(m));
+    }
+    if (Array.isArray(m.content)) m.content.forEach(function (p) {
+      if (p.type === "image_url")
+        bubble.appendChild(el("div", "att-note", "🖼 " + t().attachmentImage));
+    });
+    wrap.appendChild(bubble);
+    if (!streaming && m.role === "assistant" && messageText(m)) {
+      var foot = el("div", "msg-foot");
+      var copy = el("button", "copy-btn", "⧉ " + t().copy);
+      copy.type = "button";
+      copy.addEventListener("click", function () {
+        function done(ok) {
+          copy.textContent = ok ? "✓ " + t().copied : "Copy failed";
+          if (!ok) toast("Copy failed — select the text and copy it manually.", true);
+          setTimeout(function () { copy.textContent = "⧉ " + t().copy; }, 1800);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText)
+          navigator.clipboard.writeText(messageText(m)).then(
+            function () { done(true); }, function () { done(false); });
+        else done(false);
+      });
+      foot.appendChild(copy);
+      if (m.usage) foot.appendChild(el("span", null,
+        t().usage + ": " + t().promptTokens + " " + (m.usage.prompt_tokens || 0) +
+        " · " + t().completionTokens + " " + (m.usage.completion_tokens || 0)));
+      wrap.appendChild(foot);
+    }
+    row.appendChild(wrap);
+    return row;
+  }
+  function updateScrollBtn() {
+    var box = $("messages");
+    var away = box.scrollHeight - box.scrollTop - box.clientHeight > 240;
+    $("scroll-bottom").hidden = !away;
+  }
+
+  /* activity timeline */
+  function activity(kind, label, detail) {
+    var list = $("activity-list");
+    var li = el("li", kind || "");
+    li.appendChild(el("span", "a-kind", label));
+    li.appendChild(el("span", "a-time", new Date().toLocaleTimeString("en-GB")));
+    if (detail) li.appendChild(el("div", "a-detail", detail));
+    list.appendChild(li);
+    while (list.children.length > 120) list.removeChild(list.firstChild);
+    li.scrollIntoView({ block: "nearest" });
+    $("activity-empty").hidden = list.children.length > 0;
+  }
+
+  /* attachments */
+  function renderChips() {
+    var box = $("attachment-chips");
+    box.innerHTML = "";
+    state.attachments.forEach(function (att, i) {
+      var chip = el("span", "chip");
+      var name = el("span", "chip-name",
+        (L.isImageType(att.mime) ? "🖼 " : "📄 ") + att.name + " · " + L.fmtBytes(att.size));
+      name.title = att.name;
+      var rm = el("button", null, "✕");
+      rm.type = "button"; rm.title = t().removeAttachment;
+      rm.setAttribute("aria-label", t().removeAttachment + " " + att.name);
+      rm.addEventListener("click", function () {
+        state.attachments.splice(i, 1); renderChips(); refreshSendState();
+      });
+      chip.appendChild(name); chip.appendChild(rm);
+      box.appendChild(chip);
+    });
+  }
+  var pendingFiles = 0;
+  function addFiles(files) {
+    Array.prototype.forEach.call(files, function (file) {
+      // Count in-flight reads too: checking only finished
+      // attachments let a 10-file drop exceed MAX_FILES.
+      if (state.attachments.length + pendingFiles >= L.MAX_FILES) {
+        showError(t().tooManyFiles); return;
+      }
+      if (file.size > L.MAX_FILE_BYTES) { showError(t().fileTooLarge + " (" + file.name + ")"); return; }
+      pendingFiles++;
+      var reader = new FileReader();
+      reader.onerror = function () {
+        pendingFiles--;
+        showError("Could not read file (" + file.name + ").");
+      };
+      reader.onload = function () {
+        pendingFiles--;
+        var dataUrl = String(reader.result || "");
+        var base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
+        var att = { name: file.name, mime: file.type || "", size: file.size, base64: base64 };
+        if (L.isTextType(att.mime, att.name)) {
+          try { att.text = decodeURIComponent(escape(atob(base64))); }
+          catch (e) { try { att.text = atob(base64); } catch (e2) {} }
+        }
+        state.attachments.push(att);
+        renderChips(); refreshSendState();
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+  function showError(msg, retryable) {
+    $("error-text").textContent = t().errorPrefix + ": " + msg;
+    $("error-retry").hidden = !retryable;
+    $("error-banner").hidden = false;
+  }
+  function hideError() { $("error-banner").hidden = true; }
+  function refreshSendState() {
+    $("send-btn").disabled = state.busy ||
+      (!$("input").value.trim() && !state.attachments.length);
+  }
+  function setBusy(busy) {
+    state.busy = busy;
+    $("stop-btn").hidden = !busy;
+    $("activity-live").hidden = !busy;
+    refreshSendState();
+  }
+
+  function streamOnce(conv, draftEl) {
+    var body = L.buildChatRequest({
+      model: state.model, messages: conv.messages,
+      systemPrompt: state.systemPrompt, temperature: state.temperature,
+      agentMode: state.agentMode
+    });
+    var acc = L.createAccumulator();
+    var parser = L.createSseParser();
+    var sawFirst = false, started = Date.now();
+    activity("", t().activityWaiting, state.model);
+    var headers = { "Content-Type": "application/json" };
+    var vk = virtualKey(); if (vk) headers["Authorization"] = "Bearer " + vk;
+    return fetch(L.apiUrl(state.baseUrl, L.ENDPOINTS.chat.path), {
+      method: "POST", headers: headers, body: JSON.stringify(body),
+      signal: state.abort.signal
+      }).then(function (res) {
+        if (!res.ok) return res.text().then(function (text) {
+          var msg = text;
+          try { var p = JSON.parse(text); msg = (p.error && (p.error.en || p.error.message)) || text; }
+          catch (e) {}
+          var err = new Error(String(msg || ("HTTP " + res.status)).slice(0, 300));
+          err.status = res.status;
+          throw err;
+        });
+        if (!res.body || !res.body.getReader) {
+          return res.text().then(function (text) {
+            parser.feed(text).concat(parser.flush()).forEach(function (ev) { acc.apply(ev); });
+            return acc;
+          });
+        }
+        var reader = res.body.getReader();
+        var decoder = new TextDecoder();
+        function pump() {
+          return reader.read().then(function (chunk) {
+            if (chunk.done) {
+              parser.flush().forEach(function (ev) { acc.apply(ev); });
+              return acc;
+            }
+            parser.feed(decoder.decode(chunk.value, { stream: true })).forEach(function (ev) {
+              var delta = acc.apply(ev);
+              if (!sawFirst && (delta.content || delta.reasoning)) {
+                sawFirst = true;
+                activity("", t().activityStreaming,
+                  "first token after " + L.fmtDurationMs(Date.now() - started));
+              }
+            });
+            updateDraft(draftEl, acc);
+            return pump();
+          });
+        }
+        return pump();
+      }).then(function (done) {
+        if (done.error) throw new Error(done.error);
+        return done;
+      });
+  }
+  function updateDraft(draftEl, acc) {
+    var draft = { role: "assistant", content: acc.content || acc.refusal,
+                  reasoning: acc.reasoning, model: state.model };
+    var fresh = messageEl(draft, true);
+    (updateDraft.current || draftEl).replaceWith(fresh);
+    updateDraft.current = fresh;
+    var box = $("messages");
+    var nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 320;
+    if (nearBottom) box.scrollTop = box.scrollHeight;
+    updateScrollBtn();
+  }
+  function send() {
+    if (state.busy) return;
+    var text = $("input").value.trim();
+    if (!text && !state.attachments.length) return;
+    if (!state.model) { showError(t().pickModelFirst); return; }
+    hideError();
+    var conv = ensureConv();
+    conv.model = state.model;
+    conv.messages.push(L.userMessage(text, state.attachments));
+    state.attachments = [];
+    renderChips(); refreshSendState();
+    $("input").value = "";
+    autoGrow();
+    touchConv(conv);
+    renderMessages();
+    runTurn(conv);
+  }
+  function runTurn(conv) {
+    state.busyConvId = conv.id;
+    setBusy(true);
+    state.abort = new AbortController();
+    var rounds = 0;
+    function round() {
+      rounds++;
+      var box = $("messages");
+      var draftEl = messageEl({ role: "assistant", content: "", model: state.model }, true);
+      box.appendChild(draftEl);
+      box.scrollTop = box.scrollHeight;
+      updateDraft.current = draftEl;
+      return streamOnce(conv, draftEl).then(function (acc) {
+        var toolCalls = acc.toolCallsList();
+        var assistantMsg = {
+          role: "assistant", content: acc.content || acc.refusal || "",
+          reasoning: acc.reasoning || undefined, model: state.model,
+          usage: acc.usage || undefined
+        };
+        if (toolCalls.length) assistantMsg.tool_calls = toolCalls;
+        conv.messages.push(assistantMsg);
+        touchConv(conv);
+        renderMessages();
+        if (state.agentMode && toolCalls.length && rounds < 8) {
+          toolCalls.forEach(function (tc) {
+            activity("tool", "⚙ " + t().activityToolCall + ": " + tc.function.name, tc.function.arguments);
+            var result = L.runTool(tc.function.name, tc.function.arguments);
+            activity(result.ok ? "tool" : "error",
+              (result.ok ? "✓ " : "✕ ") + t().activityToolResult + ": " + tc.function.name, result.content);
+            conv.messages.push({ role: "tool", tool_call_id: tc.id,
+                                 name: tc.function.name, content: result.content });
+          });
+          touchConv(conv);
+          return round();
+        }
+        activity("done", "✓ " + t().activityDone,
+          acc.finishReason ? "finish_reason: " + acc.finishReason : "");
+        state.busyConvId = null;
+        setBusy(false);
+      });
+    }
+    round().catch(function (err) {
+      state.busyConvId = null;
+      renderMessages();
+      setBusy(false);
+      if (err && err.name === "AbortError") { activity("", t().activityStopped, ""); return; }
+      var msg = err && err.status === 401 ? t().authError
+        : err && err.message && err.message !== "Failed to fetch" ? err.message
+        : t().networkError;
+      activity("error", t().activityError, msg);
+      state.lastFailed = conv.id;
+      showError(msg, true);
+    });
+  }
+  function autoGrow() {
+    var input = $("input");
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 180) + "px";
+  }
+
+  /* ================= CONSOLE ================= */
+  function sectionRows(status) {
+    var secs = L.pickArray(status, ["sections", "section_status", "components"]);
+    if (secs.length) return secs.map(function (s) {
+      if (typeof s === "string") return [s, badge("unknown", "warn"), ""];
+      return [L.pick(s, ["name", "section", "id"], "section"),
+              badge(String(L.pick(s, ["status", "state", "health"], s.ok === true ? "ok" : s.ok === false ? "bad" : "unknown"))),
+              String(L.pick(s, ["detail", "en", "message", "note"], ""))];
+    });
+    if (status && typeof status === "object") {
+      return Object.keys(status).filter(function (k) {
+        return status[k] && typeof status[k] === "object" && !Array.isArray(status[k]) &&
+               ("ok" in status[k] || "status" in status[k] || "state" in status[k]);
+      }).map(function (k) {
+        var v = status[k];
+        return [L.titleCase(k),
+                badge(String(L.pick(v, ["status", "state"], v.ok ? "ok" : "bad"))),
+                String(L.pick(v, ["detail", "en", "message"], ""))];
+      });
+    }
+    return [];
+  }
+  PAGE_RENDERERS.console = function (force) {
+    var panel = $("panel-console");
+    if (freshEnough(panel, force)) return;
+    setPanelBusy(panel, true);
+    var seq = (state.pageSeq.console = (state.pageSeq.console || 0) + 1);
+    panel.innerHTML = "";
+    panel.appendChild(pageHead("Console",
+      "Live health of every section, from the local admin API. Overview, live traffic and system cards; issue triage writes only the monitor sidecar.",
+      [updatedNote(), refreshBtn(function () { PAGE_RENDERERS.console(true); })]));
+    panel.appendChild(skeletonGrid(4));
+    var calls = {
+      status: apiFetch(L.ENDPOINTS.adminStatus),
+      health: apiFetch(L.ENDPOINTS.adminHealth),
+      doctor: apiFetch(L.ENDPOINTS.adminDoctor),
+      usage: apiFetch(L.ENDPOINTS.adminUsage),
+      models: apiFetch(L.ENDPOINTS.adminModels),
+      issues: apiFetch(L.ENDPOINTS.adminIssues),
+      ledger: apiFetch(L.ENDPOINTS.adminLedger)
+    };
+    var keys = Object.keys(calls);
+    Promise.all(keys.map(function (k) {
+      return calls[k].then(function (v) { return { ok: true, value: v }; },
+                           function (e) { return { ok: false, error: e }; });
+    })).then(function (results) {
+      if (state.pageSeq.console !== seq || state.section !== "console") return;
+      var data = {};
+      keys.forEach(function (k, i) { data[k] = results[i]; });
+      panel.innerHTML = "";
+      panel.appendChild(pageHead("Console",
+        "Live health of every section, from the local admin API. Overview, live traffic and system cards; issue triage writes only the monitor sidecar.",
+        [updatedNote(), refreshBtn(function () { PAGE_RENDERERS.console(true); })]));
+      if (!data.status.ok && !data.health.ok) {
+        setPanelBusy(panel, false);
+        panel.appendChild(stateCard(data.status.error, PAGE_RENDERERS.console, "The Console"));
+        return;
+      }
+      // Standard tabs: Overview (below) / Live / System. Live and
+      // System lazy-load their real routes on first open only.
+      var ovPane = el("div", "tab-pane");
+      var livePane = el("div", "tab-pane");
+      var sysPane = el("div", "tab-pane");
+      var loaded = {};
+      var tabs = tabBar([
+        { id: "console-overview", label: "Overview", pane: ovPane },
+        { id: "console-live", label: "Live & breakers", pane: livePane },
+        { id: "console-system", label: "System", pane: sysPane }
+      ], function (id) {
+        if (id === "console-live" && !loaded.live) { loaded.live = true; loadConsoleLive(livePane); }
+        if (id === "console-system" && !loaded.system) { loaded.system = true; loadConsoleSystem(sysPane); }
+      }, "Console views");
+      panel.appendChild(tabs.bar);
+      panel.appendChild(ovPane); panel.appendChild(livePane); panel.appendChild(sysPane);
+      var status = data.status.ok ? data.status.value : {};
+      var health = data.health.ok ? data.health.value : {};
+      var usage = data.usage.ok ? data.usage.value : {};
+      var live = (status && status.live) || {};
+      var liveUsage = live.usage || {};
+      var gw = health.gateway || {};
+      var stats = el("div", "grid stats");
+      stats.appendChild(statCard("Gateway",
+        !data.health.ok ? "Unknown" : health.ok === false ? "Down" : "Up",
+        !data.health.ok ? "health check failed"
+          : "127.0.0.1" + (gw.port ? ":" + gw.port : "") +
+            (gw.tls && gw.tls.enabled ? " · HTTPS on" : "")));
+      stats.appendChild(statCard("Uptime", L.fmtDurationMs(
+        L.pick(live, ["uptime_ms"], L.pick(health.live || {}, ["uptime_ms"], null))), "this process"));
+      stats.appendChild(statCard("Chat requests", L.fmtNumber(
+        L.pick(liveUsage, ["chat_requests", "requests"], L.pick(usage, ["chat_requests", "requests", "total_requests"], null))),
+        L.fmtNumber(L.pick(liveUsage, ["chat_failed", "failed"], null)) + " failed"));
+      stats.appendChild(statCard("Models enabled", L.fmtNumber(
+        L.pick(gw, ["models_enabled"], null)),
+        L.fmtNumber(L.pick(gw, ["providers_enabled"], null)) + " of " +
+        L.fmtNumber(L.pick(gw, ["providers_total"], null)) + " providers"));
+      stats.appendChild(statCard("Bugs recorded", L.fmtNumber(
+        L.pick(status, ["bugs_recorded"], null)), "in the local bug monitor"));
+      ovPane.appendChild(stats);
+
+      var grid = el("div", "grid two");
+      var secCard = card("Sections", "from /admin/status");
+      var rows = sectionRows(status);
+      if (rows.length) secCard.appendChild(dataTable(["Section", "State", "Detail"], rows));
+      else secCard.appendChild(el("p", "muted", "The status payload carried no per-section rows."));
+      grid.appendChild(secCard);
+
+      var docCard = card("Doctor checks", "from /admin/doctor");
+      if (data.doctor.ok) {
+        var checks = L.pickArray(data.doctor.value, ["checks", "results", "items"]);
+        if (checks.length) docCard.appendChild(dataTable(["Check", "Result", "Detail"],
+          checks.slice(0, 30).map(function (c) {
+            c = c || {};
+            return [String(L.pick(c, ["name", "check", "id"], "check")),
+                    badge(String(L.pick(c, ["status", "result", "state"], c.ok ? "ok" : "bad"))),
+                    String(L.pick(c, ["detail", "en", "message"], ""))];
+          })));
+        else docCard.appendChild(kvList(Object.keys(data.doctor.value || {}).slice(0, 12).map(function (k) {
+          var v = data.doctor.value[k];
+          return [L.titleCase(k), typeof v === "object" ? JSON.stringify(v).slice(0, 120) : v];
+        })));
+      } else docCard.appendChild(stateCard(data.doctor.error, PAGE_RENDERERS.console, "Doctor checks"));
+      grid.appendChild(docCard);
+      ovPane.appendChild(grid);
+
+      var grid2 = el("div", "grid two");
+      var useCard = card("Usage", "from /admin/usage");
+      if (data.usage.ok) {
+        var pairs = [];
+        (function walk(obj, prefix, depth) {
+          if (!obj || typeof obj !== "object" || depth > 2 || pairs.length > 18) return;
+          Object.keys(obj).forEach(function (k) {
+            var v = obj[k];
+            if (typeof v === "number") pairs.push([L.titleCase(prefix + k), L.fmtNumber(v)]);
+            else if (v && typeof v === "object" && !Array.isArray(v)) walk(v, prefix + k + " ", depth + 1);
+          });
+        })(usage, "", 0);
+        useCard.appendChild(pairs.length ? kvList(pairs)
+          : el("p", "muted", "No usage recorded yet in this process."));
+      } else useCard.appendChild(stateCard(data.usage.error, PAGE_RENDERERS.console, "Usage"));
+      grid2.appendChild(useCard);
+
+      var issCard = card("Monitor issues", "from /admin/monitor/issues");
+      if (data.issues.ok) {
+        var iv = data.issues.value || {};
+        var counts = ["open", "resolved", "ignored", "snoozed", "regressed"]
+          .filter(function (k) { return typeof iv[k + "_count"] === "number"; })
+          .map(function (k) { return iv[k + "_count"] + " " + k; }).join(" · ");
+        if (counts) issCard.appendChild(el("p", "small muted", counts +
+          (iv.truncated ? " · scan truncated, counts cover the scanned prefix" : "")));
+        var issues = L.pickArray(iv, ["issues", "groups", "items", "data"])
+          .map(L.normalizeIssue);
+        if (issues.length) issCard.appendChild(dataTable(
+          ["Issue", "Section", "Count", "State", "Triage"],
+          issues.slice(0, 15).map(function (it) {
+            var sel = el("select", "select-input triage-select");
+            sel.setAttribute("aria-label", "Triage status for " + it.title);
+            L.ISSUE_STATUSES.forEach(function (st) {
+              var o = el("option", null, st); o.value = st;
+              if (st === it.status) o.selected = true;
+              sel.appendChild(o);
+            });
+            if (!it.fingerprint) sel.disabled = true;
+            sel.addEventListener("change", function () {
+              var wanted = sel.value, before = it.status;
+              sel.disabled = true;
+              apiFetch(L.ENDPOINTS.issueStatus, { method: "POST",
+                body: { fingerprint: it.fingerprint, status: wanted } })
+                .then(function (res) {
+                  it.status = (res && res.status) || wanted;
+                  sel.value = it.status;
+                  toast("Issue marked " + it.status + ".");
+                })
+                .catch(function (err) {
+                  sel.value = before;
+                  toast("Triage failed: " + err.message, true);
+                })
+                .then(function () { sel.disabled = false; });
+            });
+            return [it.title.slice(0, 90) + (it.regressed ? " (regressed)" : ""),
+                    it.section || "—",
+                    L.fmtNumber(it.count),
+                    badge(it.status), sel];
+          })));
+        else issCard.appendChild(el("p", "muted", "No grouped issues. The monitor is quiet — good sign."));
+      } else issCard.appendChild(stateCard(data.issues.error, PAGE_RENDERERS.console, "Monitor issues"));
+      grid2.appendChild(issCard);
+      ovPane.appendChild(grid2);
+
+      var modCard = card("Providers & models", "from /admin/models");
+      if (data.models.ok) {
+        var providers = L.pickArray(data.models.value, ["providers"]);
+        if (providers.length) modCard.appendChild(dataTable(["Provider", "Kind", "State", "Models", "Key env"],
+          providers.map(function (p) {
+            p = p || {};
+            return [String(L.pick(p, ["id", "name"], "provider")),
+                    String(L.pick(p, ["kind", "type"], "")),
+                    badge(p.enabled === false ? "disabled" : "enabled"),
+                    L.pickArray(p, ["models"]).map(String).join(", ") || "—",
+                    p.api_key_env ? String(p.api_key_env) + (p.api_key_env_set ? " ✓" : " (not set)") : "—"];
+          })));
+        else modCard.appendChild(el("p", "muted", "No providers configured yet. The built-in echo model still answers in Chat."));
+      } else modCard.appendChild(stateCard(data.models.error, PAGE_RENDERERS.console, "Providers"));
+      ovPane.appendChild(modCard);
+
+      var ledCard = card("Ledger by model", "from /admin/ledger?group=model");
+      if (data.ledger.ok) {
+        var rowsL = L.pickArray(data.ledger.value, ["rows", "groups", "items", "data", "ledger"])
+          .map(L.ledgerRow);
+        if (rowsL.length) ledCard.appendChild(dataTable(
+          ["Model", "Requests", "Errors", "Tokens", "Cost (estimate)"],
+          rowsL.slice(0, 20).map(function (r) {
+            return [r.key, L.fmtNumber(r.requests), L.fmtNumber(r.errors),
+                    L.fmtNumber(r.tokens), r.cost];
+          })));
+        else ledCard.appendChild(el("p", "muted",
+          data.ledger.value && data.ledger.value.available === false
+            ? "Ledger unavailable: " + (data.ledger.value.reason || "recording is off") + "."
+            : "The ledger is empty until real requests flow through the gateway."));
+      } else ledCard.appendChild(stateCard(data.ledger.error, PAGE_RENDERERS.console, "The ledger"));
+      ovPane.appendChild(ledCard);
+      // Cache only a fully successful load: a partial failure must
+      // retry on revisit, not pose as fresh for 15 s.
+      if (keys.every(function (k) { return data[k].ok; })) markLoaded(panel);
+      else setPanelBusy(panel, false);
+    });
+  };
+
+  // Console "Live & breakers" tab: /admin/live + /admin/circuit-breaker
+  // + /admin/monitor/tail (all real routes, lazy-loaded on first open).
+  function paneHead(pane, title, reload) {
+    var row = el("div", "toolbar");
+    row.appendChild(el("h3", "pane-title", title));
+    row.appendChild(el("div", "spacer"));
+    row.appendChild(refreshBtn(reload));
+    pane.appendChild(row);
+  }
+  function loadConsoleLive(pane) {
+    pane.innerHTML = ""; pane.setAttribute("aria-busy", "true");
+    paneHead(pane, "Live traffic", function () { loadConsoleLive(pane); });
+    pane.appendChild(skeletonGrid(3, "cards"));
+    Promise.all([
+      settle(apiFetch(L.ENDPOINTS.adminLive)),
+      settle(apiFetch(L.ENDPOINTS.adminCircuit)),
+      settle(apiFetch(L.ENDPOINTS.adminTail))
+    ]).then(function (res) {
+      if (state.section !== "console") return;
+      pane.innerHTML = ""; pane.setAttribute("aria-busy", "false");
+      paneHead(pane, "Live traffic", function () { loadConsoleLive(pane); });
+      var retry = function () { loadConsoleLive(pane); };
+      var live = res[0], circuit = res[1], tail = res[2];
+      if (live.ok) {
+        var v = live.value || {}, http = v.http || {};
+        var stats = el("div", "grid stats");
+        stats.appendChild(statCard("Uptime", L.fmtDurationMs(v.uptime_ms), "this process"));
+        stats.appendChild(statCard("HTTP requests", L.fmtNumber(http.requests),
+          L.fmtNumber(http.errors) + " errors"));
+        var usage = v.usage || {};
+        stats.appendChild(statCard("Chat requests",
+          L.fmtNumber(L.pick(usage, ["chat_requests", "requests"], null)),
+          L.fmtNumber(L.pick(usage, ["chat_failed", "failed"], null)) + " failed"));
+        pane.appendChild(stats);
+        var routes = L.pickArray(http, ["by_route"]);
+        var rc = card("Requests by route", "from /admin/live");
+        if (routes.length) rc.appendChild(dataTable(["Route", "OK", "Errors"],
+          routes.slice(0, 20).map(function (r) {
+            r = r || {};
+            return [String(L.pick(r, ["route"], "—")), L.fmtNumber(r.ok),
+                    L.fmtNumber(r.errors)];
+          })));
+        else rc.appendChild(el("p", "muted", "No HTTP traffic recorded yet in this process."));
+        pane.appendChild(rc);
+      } else pane.appendChild(stateCard(live.error, retry, "Live traffic"));
+
+      var bc = card("Circuit breakers", "from /admin/circuit-breaker");
+      if (circuit.ok) {
+        var providers = L.pickArray(circuit.value, ["providers"]);
+        if (providers.length) bc.appendChild(dataTable(
+          ["Provider", "Kind", "Breaker", "Failures in a row", "Opens", "Last error"],
+          providers.map(function (pr) {
+            pr = pr || {};
+            return [String(L.pick(pr, ["provider", "id"], "provider")),
+                    String(L.pick(pr, ["kind"], "")),
+                    // Breaker semantics invert statusKind: closed is
+                    // healthy, open is refusing traffic.
+                    badge(String(L.pick(pr, ["state"], "closed")),
+                      pr.state === "open" ? "bad"
+                      : pr.state === "closed" ? "ok" : "warn"),
+                    L.fmtNumber(pr.consecutive_failures),
+                    L.fmtNumber(pr.opens),
+                    String(L.pick(pr, ["last_error_code"], "") || "—")];
+          })));
+        else bc.appendChild(el("p", "muted", "No providers configured, so no breakers to watch."));
+        var note = circuit.value && circuit.value.note;
+        if (note && note.en) bc.appendChild(el("p", "small muted", String(note.en)));
+      } else bc.appendChild(stateCard(circuit.error, retry, "Circuit breakers"));
+      pane.appendChild(bc);
+
+      var tc = card("Monitor tail", "from /admin/monitor/tail?limit=20");
+      if (tail.ok) {
+        var tv = tail.value || {};
+        var events = L.pickArray(tv, ["events"]);
+        if (typeof tv.total_matching === "number")
+          tc.appendChild(el("p", "small muted", "Showing the latest " + events.length +
+            " of " + tv.total_matching + " monitor events" +
+            (tv.malformed_lines ? " (" + tv.malformed_lines + " malformed lines skipped)" : "") + "."));
+        if (events.length) tc.appendChild(dataTable(["When", "Section", "Event", "Detail"],
+          events.slice().reverse().slice(0, 20).map(function (e) {
+            e = e || {};
+            return [L.fmtWhen(L.pick(e, ["ts_ms", "timestamp_ms", "ts", "time"], "")) || "—",
+                    String(L.pick(e, ["section"], "—")),
+                    String(L.pick(e, ["operation", "kind", "code", "event"], "event")).slice(0, 60),
+                    String(L.pick(e, ["en", "message", "detail", "error"], "")).slice(0, 90)];
+          })));
+        else tc.appendChild(el("p", "muted", "The monitor file has no events yet."));
+      } else tc.appendChild(stateCard(tail.error, retry, "Monitor tail"));
+      pane.appendChild(tc);
+    });
+  }
+  // Console "System" tab: engines + agent pack + config + companion.
+  function loadConsoleSystem(pane) {
+    pane.innerHTML = ""; pane.setAttribute("aria-busy", "true");
+    paneHead(pane, "System", function () { loadConsoleSystem(pane); });
+    pane.appendChild(skeletonGrid(3, "cards"));
+    Promise.all([
+      settle(apiFetch(L.ENDPOINTS.adminEngines)),
+      settle(apiFetch(L.ENDPOINTS.adminAgent)),
+      settle(apiFetch(L.ENDPOINTS.adminConfig)),
+      settle(apiFetch(L.ENDPOINTS.adminCompanion))
+    ]).then(function (res) {
+      if (state.section !== "console") return;
+      pane.innerHTML = ""; pane.setAttribute("aria-busy", "false");
+      paneHead(pane, "System", function () { loadConsoleSystem(pane); });
+      var retry = function () { loadConsoleSystem(pane); };
+      var grid = el("div", "grid two");
+
+      var ec = card("Media engines", "from /admin/engines");
+      if (res[0].ok) {
+        var ev = res[0].value || {};
+        if (ev.summary) ec.appendChild(el("p", "muted", String(ev.summary)));
+        ec.appendChild(kvList([
+          ["FFmpeg", badge(ev.ffmpeg_present ? "present" : "missing")],
+          ["Blender", badge(ev.blender_present ? "present" : "missing")]
+        ]));
+        var caps = L.pickArray(ev, ["capabilities"]);
+        if (caps.length) ec.appendChild(dataTable(["Capability", "Execution"],
+          caps.slice(0, 20).map(function (c) {
+            c = c || {};
+            return [String(L.pick(c, ["capability", "name"], "capability")),
+                    badge(String(L.pick(c, ["execution"], "")), "plain")];
+          })));
+      } else ec.appendChild(stateCard(res[0].error, retry, "Media engines"));
+      grid.appendChild(ec);
+
+      var ac = card("Agent training pack", "from /admin/agent/summary");
+      if (res[1].ok) {
+        var av = res[1].value || {};
+        ac.appendChild(kvList([
+          ["Pack version", av.pack_version ? "v" + String(av.pack_version).replace(/^v/, "") : ""],
+          ["Instruction sections", L.fmtNumber(av.instruction_sections)],
+          ["Routing examples", L.fmtNumber(av.routing_examples)],
+          ["Eval tasks", L.fmtNumber(av.eval_tasks)],
+          ["Validation problems",
+            Array.isArray(av.validation_problems) ? String(av.validation_problems.length) : ""]
+        ]));
+        if (av.honest_label) ac.appendChild(el("p", "small muted", String(av.honest_label)));
+      } else ac.appendChild(stateCard(res[1].error, retry, "Agent summary"));
+      grid.appendChild(ac);
+      pane.appendChild(grid);
+
+      var grid2 = el("div", "grid two");
+      var cc = card("Configuration", "from /admin/config (secrets redacted)");
+      if (res[2].ok) {
+        var cv = res[2].value || {}, cfg = cv.config || {};
+        cc.appendChild(kvList([
+          ["Valid", badge(cv.valid ? "valid" : "problems", cv.valid ? "ok" : "bad")],
+          ["Source", String(L.pick(cfg, ["config_source"], ""))],
+          ["Port", cfg.port != null ? String(cfg.port) : ""],
+          ["HTTPS", cfg.tls ? (cfg.tls.enabled ? "on (port " + (cfg.tls.port || "?") + ")" : "off") : ""],
+          ["Providers", String(L.pickArray(cfg, ["providers"]).length)]
+        ]));
+        var problems = L.pickArray(cv, ["errors"]).concat(L.pickArray(cv, ["warnings"]));
+        if (problems.length) cc.appendChild(dataTable(["Problem", "Field", "Detail"],
+          problems.slice(0, 15).map(function (pr) {
+            pr = pr || {};
+            return [String(L.pick(pr, ["code"], "problem")),
+                    String(L.pick(pr, ["field"], "")),
+                    String(L.pick(pr, ["en", "message"], "")).slice(0, 100)];
+          })));
+        else cc.appendChild(el("p", "muted", "No configuration errors or warnings."));
+      } else cc.appendChild(stateCard(res[2].error, retry, "Configuration"));
+      grid2.appendChild(cc);
+
+      var pc = card("Browser companion", "from /admin/companion");
+      if (res[3].ok) {
+        var pv = res[3].value || {};
+        if (pv.running) {
+          pc.appendChild(kvList([
+            ["Endpoint", badge("running", "ok")],
+            ["Port", pv.port != null ? String(pv.port) : ""],
+            ["Paired", pv.paired ? "yes" : "not yet"],
+            ["Revoked", pv.revoked ? "yes" : "no"]
+          ]));
+          var rep = pv.last_report;
+          if (rep) pc.appendChild(el("p", "small muted",
+            "Last tab report: " + (rep.site_id || "site") + ", " +
+            L.pickArray(rep, ["tabs"]).length + " tab(s)."));
+          else pc.appendChild(el("p", "muted", "No tab report from the extension yet."));
+        } else {
+          pc.appendChild(el("p", "muted",
+            String(L.pick(pv, ["en"], "Companion endpoint is not running in this process.")) +
+            (pv.error ? " (" + pv.error + ")" : "")));
+        }
+      } else pc.appendChild(stateCard(res[3].error, retry, "Browser companion"));
+      grid2.appendChild(pc);
+      pane.appendChild(grid2);
+    });
+  }
+
+  /* ================= VIDEO STUDIO ================= */
+  PAGE_RENDERERS.studio = function (force) {
+    var panel = $("panel-studio");
+    if (freshEnough(panel, force)) return;
+    setPanelBusy(panel, true);
+    var seq = (state.pageSeq.studio = (state.pageSeq.studio || 0) + 1);
+    panel.innerHTML = "";
+    panel.appendChild(pageHead("Video Studio",
+      "Ali Studio media tools, browsable and runnable. Pick a tool, describe the job, watch it in Pipeline.",
+      [refreshBtn(function () { PAGE_RENDERERS.studio(true); })]));
+    panel.appendChild(skeletonGrid(3, "cards"));
+    function settle(promise) {
+      return promise.then(function (v) { return { ok: true, value: v }; },
+                          function (e) { return { ok: false, error: e }; });
+    }
+    Promise.all([
+      settle(apiFetch(L.ENDPOINTS.mediaTools)),
+      settle(apiFetch(L.ENDPOINTS.mediaJobs)),
+      settle(apiFetch(L.ENDPOINTS.studioProjects)),
+      settle(apiFetch(L.ENDPOINTS.studioTemplates))
+    ]).then(function (res) {
+      if (state.pageSeq.studio !== seq || state.section !== "studio") return;
+      var toolsRes = res[0], jobsRes = res[1], projRes = res[2], tplRes = res[3];
+      panel.innerHTML = "";
+      panel.appendChild(pageHead("Video Studio",
+        "Ali Studio media tools, browsable and runnable. Pick a tool, describe the job, watch it in Pipeline.",
+        [updatedNote(), refreshBtn(function () { PAGE_RENDERERS.studio(true); })]));
+      if (!toolsRes.ok) {
+        panel.appendChild(stateCard(toolsRes.error, PAGE_RENDERERS.studio, "Video Studio"));
+        panel.appendChild(studioPlanCard());
+        // Projects/templates/queue are separate live routes: show them
+        // even if the tool catalogue call failed.
+        panel.appendChild(studioProjectsCard(projRes));
+        panel.appendChild(studioTemplatesCard(tplRes));
+        panel.appendChild(studioJobsCard(jobsRes));
+        setPanelBusy(panel, false); // error state: retry on revisit
+        return;
+      }
+      panel.appendChild(studioPlanCard());
+      var tools = L.normalizeMediaTools(toolsRes.value);
+      var categories = ["All"].concat(Array.from(new Set(tools.map(function (t) { return t.category; }).filter(Boolean))).sort());
+      var activeCat = "All", query = "";
+      var toolbar = el("div", "toolbar");
+      var search = el("input", "text-input grow");
+      search.type = "search"; search.placeholder = "Search " + tools.length + " tools…";
+      search.setAttribute("aria-label", "Search media tools");
+      toolbar.appendChild(search);
+      panel.appendChild(toolbar);
+      var chips = el("div", "chip-row");
+      chips.setAttribute("role", "group"); chips.setAttribute("aria-label", "Tool categories");
+      panel.appendChild(chips);
+      var gridBox = el("div");
+      panel.appendChild(gridBox);
+      function drawChips() {
+        chips.innerHTML = "";
+        categories.forEach(function (cat) {
+          var b = el("button", "filter-chip", cat);
+          b.type = "button";
+          b.setAttribute("aria-pressed", cat === activeCat ? "true" : "false");
+          b.addEventListener("click", function () { activeCat = cat; drawChips(); drawTools(); refocusChip(chips, cat); });
+          chips.appendChild(b);
+        });
+      }
+      function drawTools() {
+        gridBox.innerHTML = "";
+        var shown = tools.filter(function (t) {
+          return (activeCat === "All" || t.category === activeCat) &&
+            (!query || (t.name + " " + t.description).toLowerCase().indexOf(query) !== -1);
+        });
+        if (!shown.length) {
+          gridBox.appendChild(clearSearchCard("No tools match",
+            "Try a different search or category.", function () {
+              query = ""; search.value = ""; activeCat = "All";
+              drawChips(); drawTools(); search.focus();
+            }));
+          return;
+        }
+        var grid = el("div", "grid cards");
+        shown.forEach(function (tool) {
+          var c = el("article", "item-card");
+          c.appendChild(el("h4", null, tool.name));
+          if (tool.description) c.appendChild(el("p", null, tool.description));
+          var meta = el("div", "item-meta");
+          if (tool.category) meta.appendChild(badge(tool.category, "accent"));
+          c.appendChild(meta);
+          var actions = el("div", "card-actions");
+          var run = el("button", "primary-btn", "Run tool");
+          run.type = "button";
+          run.addEventListener("click", function () { openRunForm(tool); });
+          actions.appendChild(run);
+          c.appendChild(actions);
+          grid.appendChild(c);
+        });
+        gridBox.appendChild(grid);
+      }
+      search.addEventListener("input", L.debounce(function () {
+        query = search.value.trim().toLowerCase(); drawTools();
+      }));
+      drawChips(); drawTools();
+
+      panel.appendChild(studioProjectsCard(projRes));
+      panel.appendChild(studioTemplatesCard(tplRes));
+      panel.appendChild(studioJobsCard(jobsRes));
+      if (jobsRes.ok && projRes.ok && tplRes.ok) markLoaded(panel);
+      else setPanelBusy(panel, false);
+    });
+  };
+  // Natural-request planner: POST /admin/studio/plan (renders
+  // nothing) and /admin/studio/plan/enqueue (persists a queue job).
+  function studioPlanCard() {
+    var c = card("Plan a video from a request",
+      "POST /admin/studio/plan · /plan/enqueue");
+    c.appendChild(el("p", "muted",
+      "Describe the video in plain words. Planning shows every decision and a preflight check; queueing also saves the job to the render queue."));
+    var reqLabel = el("label", "field");
+    reqLabel.appendChild(el("span", null, "Request"));
+    var req = el("textarea", "text-input");
+    req.rows = 3;
+    req.placeholder = "Make a 20 second vertical workout video with karaoke captions and bright music. Script: Warm up gently…";
+    req.setAttribute("aria-label", "Video request");
+    reqLabel.appendChild(req);
+    c.appendChild(reqLabel);
+    var outLabel = el("label", "field");
+    outLabel.appendChild(el("span", null, "Output path (.mp4, for queueing)"));
+    var out = el("input", "text-input mono");
+    out.type = "text"; out.value = "out/video.mp4"; out.spellcheck = false;
+    out.setAttribute("aria-label", "Output path for the queued render");
+    outLabel.appendChild(out);
+    c.appendChild(outLabel);
+    var row = el("div", "toolbar");
+    var planBtn = el("button", "primary-btn", "Plan only");
+    planBtn.type = "button";
+    var queueBtn = el("button", "ghost-btn", "Plan & queue render");
+    queueBtn.type = "button";
+    row.appendChild(planBtn); row.appendChild(queueBtn);
+    c.appendChild(row);
+    var result = el("div", "plan-result");
+    result.setAttribute("aria-live", "polite");
+    c.appendChild(result);
+    function run(enqueue, btn) {
+      var request = req.value.trim();
+      if (!request) { result.textContent = "Describe the video first."; req.focus(); return; }
+      var output = out.value.trim();
+      if (enqueue && !/\.mp4$/i.test(output)) {
+        result.textContent = "Output path must end in .mp4 to queue a render.";
+        out.focus(); return;
+      }
+      planBtn.disabled = true; queueBtn.disabled = true;
+      result.textContent = enqueue ? "Planning and queueing…" : "Planning…";
+      apiFetch(enqueue ? L.ENDPOINTS.studioEnqueue : L.ENDPOINTS.studioPlan,
+        { method: "POST", timeoutMs: 60000,
+          body: { request: request, output_path: output || "out/video.mp4" } })
+        .then(function (payload) {
+          var plan = L.normalizeStudioPlan(payload);
+          result.innerHTML = "";
+          result.appendChild(kvList([
+            ["Project", plan.projectName],
+            ["Template", plan.template + (plan.templateId && plan.template !== plan.templateId
+              ? " (" + plan.templateId + ")" : "")],
+            ["Preset", plan.preset],
+            ["Captions", plan.captions + (plan.burnCaptions ? " (burned in)" : "")],
+            ["Music", plan.music || "none"],
+            ["Scenes", plan.scenes == null ? "" : String(plan.scenes)],
+            ["Estimated length", plan.estimatedSecs == null ? ""
+              : Math.round(plan.estimatedSecs) + "s"],
+            ["Match confidence", plan.confidence],
+            ["Preflight", plan.preflightOk == null ? ""
+              : badge(plan.preflightOk ? "ok" : "problems",
+                      plan.preflightOk ? "ok" : "warn")]
+          ]));
+          plan.preflightErrors.forEach(function (e) {
+            result.appendChild(el("p", "small plan-error", "Preflight: " + e));
+          });
+          plan.warnings.concat(plan.preflightWarnings).forEach(function (w) {
+            result.appendChild(el("p", "small muted", "Warning: " + w));
+          });
+          if (plan.decisions.length) result.appendChild(dataTable(
+            ["Decision", "Value", "Why"],
+            plan.decisions.map(function (d) { return [d.field, d.value, d.reason]; })));
+          if (plan.job) {
+            result.appendChild(el("p", "small",
+              "Queued job " + plan.job.id + " (" + plan.job.status + ") → " +
+              plan.job.output + ". Press Refresh to see it in the render queue below."));
+            toast("Render queued: " + plan.job.id);
+          } else toast("Plan ready — nothing rendered or queued.");
+        })
+        .catch(function (err) { result.textContent = "Failed: " + err.message; })
+        .then(function () { planBtn.disabled = false; queueBtn.disabled = false; });
+    }
+    planBtn.addEventListener("click", function () { run(false, planBtn); });
+    queueBtn.addEventListener("click", function () { run(true, queueBtn); });
+    return c;
+  }
+  function studioProjectsCard(res) {
+    var c = card("Projects", "from /api/v1/studio/projects");
+    if (!res.ok) { c.appendChild(stateCard(res.error, PAGE_RENDERERS.studio, "Studio projects")); return c; }
+    var data = res.value || {};
+    var items = L.pickArray(data, ["items", "projects", "data"]);
+    var total = data.__meta && data.__meta.pagination ? data.__meta.pagination.total : items.length;
+    if (!items.length) {
+      c.appendChild(el("p", "muted", data.available === false
+        ? "No studio projects saved yet. Create one from the CLI (unified studio …) or Pipeline and it will appear here."
+        : "No studio projects saved yet."));
+      return c;
+    }
+    c.appendChild(dataTable(["Project", "Language", "Scenes", "Duration", "Valid"],
+      items.slice(0, 15).map(function (pr) {
+        pr = pr || {};
+        return [String(L.pick(pr, ["name", "id"], "project")),
+                String(L.pick(pr, ["language"], "—")),
+                L.fmtNumber(L.pick(pr, ["scenes"], null)),
+                typeof pr.duration_secs === "number" ? Math.round(pr.duration_secs) + "s" : "—",
+                badge(pr.valid === false ? "problems: " + (pr.validation_problems || "?") : "valid",
+                      pr.valid === false ? "warn" : "ok")];
+      })));
+    if (total > items.length)
+      c.appendChild(el("p", "small muted", "Showing " + items.length + " of " + total + " projects."));
+    if (data.invalid_project_files)
+      c.appendChild(el("p", "small muted", data.invalid_project_files + " project file(s) could not be read and were skipped."));
+    return c;
+  }
+  function studioTemplatesCard(res) {
+    var c = card("Templates", "from /api/v1/studio/templates");
+    if (!res.ok) { c.appendChild(stateCard(res.error, PAGE_RENDERERS.studio, "Studio templates")); return c; }
+    var data = res.value || {};
+    var items = L.pickArray(data, ["items", "templates", "data"]);
+    var total = data.__meta && data.__meta.pagination ? data.__meta.pagination.total : items.length;
+    if (!items.length) { c.appendChild(el("p", "muted", "No templates reported by the backend.")); return c; }
+    var grid = el("div", "grid cards");
+    items.slice(0, 12).forEach(function (tpl) {
+      tpl = tpl || {};
+      var item = el("article", "item-card");
+      item.appendChild(el("h4", null, String(L.pick(tpl, ["name", "id"], "Template"))));
+      if (tpl.description) item.appendChild(el("p", null, String(tpl.description)));
+      var meta = el("div", "item-meta");
+      if (tpl.category) meta.appendChild(badge(String(tpl.category), "accent"));
+      if (tpl.default_preset_id) meta.appendChild(badge(String(tpl.default_preset_id), "plain"));
+      L.pickArray(tpl, ["tags"]).slice(0, 3).forEach(function (tag) {
+        meta.appendChild(badge(String(tag), "plain"));
+      });
+      item.appendChild(meta);
+      var actions = el("div", "card-actions");
+      var use = el("button", "ghost-btn", "Use in Pipeline");
+      use.type = "button";
+      use.setAttribute("aria-label", "Use template " + String(L.pick(tpl, ["name", "id"], "")) + " in Pipeline");
+      use.addEventListener("click", function () {
+        state.pendingPipelinePrompt =
+          "Make a video with the \"" + String(L.pick(tpl, ["name", "id"], "template")) + "\" template: ";
+        showSection("pipeline", true);
+        var promptInput = document.querySelector("#panel-pipeline .toolbar input");
+        if (promptInput) {
+          promptInput.focus();
+          promptInput.setSelectionRange(promptInput.value.length, promptInput.value.length);
+        }
+        toast("Template added to the Pipeline prompt — describe your video.");
+      });
+      actions.appendChild(use);
+      item.appendChild(actions);
+      grid.appendChild(item);
+    });
+    c.appendChild(grid);
+    if (total > Math.min(items.length, 12))
+      c.appendChild(el("p", "small muted",
+        "Showing " + Math.min(items.length, 12) + " of " + total + " templates."));
+    return c;
+  }
+  function studioJobsCard(jobsRes) {
+    var jobsCard = card("Render queue", "from /api/v1/studio/queue");
+    if (!jobsRes.ok) {
+      jobsCard.appendChild(stateCard(jobsRes.error, PAGE_RENDERERS.studio, "Render queue"));
+      return jobsCard;
+    }
+    var data = jobsRes.value || {};
+    var jobs = L.pickArray(data, ["items", "jobs", "data", "runs"]);
+    if (jobs.length) jobsCard.appendChild(dataTable(["Job", "Project", "State", "Progress"],
+      jobs.slice(0, 15).map(function (j) {
+        j = j || {};
+        var pct = L.pick(j, ["progress_percent", "progress"], null);
+        return [String(L.pick(j, ["id", "job_id", "name"], "job")),
+                String(L.pick(j, ["project_name", "tool", "name", "template_id"], "")),
+                badge(String(L.pick(j, ["status", "state"], "unknown"))),
+                pct === null ? String(L.pick(j, ["stage"], "—"))
+                             : Math.round(pct) + "%" +
+                               (j.stage ? " · " + j.stage : "")];
+      })));
+    else jobsCard.appendChild(el("p", "muted", data.available === false
+      ? "No render queue has been saved yet. Queue a render from the CLI or Pipeline and it will appear here."
+      : "The render queue is empty."));
+    return jobsCard;
+  }
+  function openRunForm(tool) {
+    var panel = $("panel-studio");
+    var existing = $("studio-run-card");
+    if (existing) existing.remove();
+    var c = card("Run: " + tool.name, "POST /admin/media/run");
+    c.id = "studio-run-card";
+    if (tool.description) c.appendChild(el("p", "muted", tool.description));
+    var required = tool.required || [];
+    if (required.length)
+      c.appendChild(el("p", "small muted", "Required arguments: " + required.join(", ") +
+        ((tool.fields || []).length > required.length
+          ? " · optional: " + tool.fields.filter(function (f) { return required.indexOf(f) === -1; }).join(", ")
+          : "")));
+    var label = el("label", "field");
+    label.appendChild(el("span", null, "Arguments (JSON)"));
+    var area = el("textarea", "text-input mono");
+    area.rows = 4; area.spellcheck = false;
+    var template = {};
+    required.forEach(function (f) { template[f] = ""; });
+    area.value = JSON.stringify(template, null, 2);
+    area.setAttribute("aria-label", "Arguments for " + tool.name + " as JSON");
+    label.appendChild(area);
+    label.appendChild(el("small", null, "Passed to the tool exactly as written. Invalid JSON and empty required fields are rejected here, before sending."));
+    c.appendChild(label);
+    var row = el("div", "toolbar");
+    var runBtn = el("button", "primary-btn", "Run now");
+    runBtn.type = "button";
+    var out = el("div", "small muted");
+    out.setAttribute("aria-live", "polite");
+    runBtn.addEventListener("click", function () {
+      var args;
+      try { args = JSON.parse(area.value || "{}"); }
+      catch (e) { out.textContent = "Arguments are not valid JSON: " + e.message; area.focus(); return; }
+      if (!args || typeof args !== "object" || Array.isArray(args)) {
+        out.textContent = "Arguments must be a JSON object."; area.focus(); return;
+      }
+      var missing = required.filter(function (f) {
+        return args[f] === undefined || args[f] === "" || args[f] === null;
+      });
+      // Rust-form tools accept spec/spec_file instead of flat fields.
+      if (missing.length && !args.spec && !args.spec_file) {
+        out.textContent = "Fill the required argument(s): " + missing.join(", ") + ".";
+        area.focus(); return;
+      }
+      runBtn.disabled = true;
+      out.textContent = "Running…";
+      apiFetch(L.ENDPOINTS.mediaRun, { method: "POST", body: { tool: tool.name, args: args }, timeoutMs: 120000 })
+        .then(function (res) {
+          out.textContent = "";
+          var pre = el("pre", "json-out", JSON.stringify(res, null, 2).slice(0, 4000));
+          out.appendChild(pre);
+          toast(tool.name + " finished.");
+        })
+        .catch(function (err) {
+          out.textContent = "Failed: " + err.message;
+        })
+        .then(function () { runBtn.disabled = false; });
+    });
+    row.appendChild(runBtn); row.appendChild(out);
+    c.appendChild(row);
+    panel.insertBefore(c, panel.children[1] || null);
+    c.scrollIntoView({ behavior: "smooth", block: "start" });
+    area.focus();
+  }
+
+  /* ================= TELEGRAM ================= */
+  PAGE_RENDERERS.telegram = function (force) {
+    var panel = $("panel-telegram");
+    if (freshEnough(panel, force)) return;
+    setPanelBusy(panel, true);
+    var seq = (state.pageSeq.telegram = (state.pageSeq.telegram || 0) + 1);
+    panel.innerHTML = "";
+    panel.appendChild(pageHead("Telegram",
+      "Lawful Bot-API management for your own chats: analytics, anti-scam review queue and evidence-based reporting. A ban is always Telegram's decision.",
+      [refreshBtn(function () { PAGE_RENDERERS.telegram(true); })]));
+    panel.appendChild(skeletonGrid(4));
+    Promise.all([
+      apiFetch(L.ENDPOINTS.telegramStatus).then(function (v) { return { ok: true, value: v }; },
+                                                function (e) { return { ok: false, error: e }; }),
+      apiFetch(L.ENDPOINTS.telegramReview).then(function (v) { return { ok: true, value: v }; },
+                                                function (e) { return { ok: false, error: e }; })
+    ]).then(function (res) {
+      if (state.pageSeq.telegram !== seq || state.section !== "telegram") return;
+      if (!res[0].ok) throw res[0].error;
+      var data = res[0].value || {};
+      var reviewData = res[1].ok ? (res[1].value || {}) : {};
+      var reviewError = res[1].ok ? null : res[1].error;
+      panel.innerHTML = "";
+      panel.appendChild(pageHead("Telegram",
+        "Lawful Bot-API management for your own chats: analytics, anti-scam review queue and evidence-based reporting. A ban is always Telegram's decision.",
+        [updatedNote(), refreshBtn(function () { PAGE_RENDERERS.telegram(true); })]));
+      var chats = L.pickArray(data, ["chats"]);
+      var cases = L.pickArray(data, ["cases"]);
+      var review = L.pickArray(reviewData, ["items", "review_items"]);
+      var counts = reviewData.counts || {};
+      var tokenSet = L.pick(data, ["token_configured", "bot_token_configured", "configured"], null);
+      var proven = L.pick(data, ["real_telegram_proven"], null);
+      var stats = el("div", "grid stats");
+      stats.appendChild(statCard("Bot token", tokenSet === true ? "Configured" : tokenSet === false ? "Not set" : "Unknown",
+        "value is never shown"));
+      stats.appendChild(statCard("Chats",
+        L.fmtNumber(L.pick(data, ["registered_chats"], L.pick(counts, ["registered_chats"], chats.length))),
+        "your own groups & channels"));
+      stats.appendChild(statCard("Report cases",
+        L.fmtNumber(L.pick(data, ["report_cases"], L.pick(counts, ["report_cases"], cases.length))),
+        L.fmtNumber(L.pick(data, ["open_report_cases"], L.pick(counts, ["open_report_cases"], null))) + " open"));
+      stats.appendChild(statCard("Review queue",
+        L.fmtNumber(L.pick(counts, ["review_items"], review.length)),
+        L.fmtNumber(L.pick(data, ["pending_scam_flags"], L.pick(counts, ["pending_scam_flags"], null))) +
+          " pending scam flags"));
+      stats.appendChild(statCard("Real Telegram", proven === true ? "Proven" : "Not proven yet",
+        proven === true ? "live bot verified" : "needs your bot + test group"));
+      panel.appendChild(stats);
+      if (data.store_error)
+        panel.appendChild(stateCard({ status: 0, message: "Store error: " + data.store_error },
+          PAGE_RENDERERS.telegram, "Telegram"));
+
+      var grid = el("div", "grid two");
+      var chatCard = card("Your chats", chats.length + " total");
+      if (chats.length) chatCard.appendChild(dataTable(["Chat", "Type", "Members", "Automation"],
+        chats.map(function (c) {
+          c = c || {};
+          return [String(L.pick(c, ["title", "username", "chat_id"], "chat")),
+                  String(L.pick(c, ["chat_type", "type"], "")),
+                  L.fmtNumber(L.pick(c, ["member_count", "members"], null)),
+                  badge(c.automation_enabled ? (c.dry_run ? "dry-run" : "active") : "off")];
+        })));
+      else chatCard.appendChild(el("p", "muted",
+        "No chats registered yet. Add your bot to your own group, then register it from the CLI (unified telegram …)."));
+      grid.appendChild(chatCard);
+
+      var revCard = card("Anti-scam review queue",
+        L.fmtNumber(L.pick(counts, ["review_items"], review.length)) + " waiting · /api/v1/telegram/review-queue");
+      if (reviewError) revCard.appendChild(stateCard(reviewError, PAGE_RENDERERS.telegram, "The review queue"));
+      else if (review.length) revCard.appendChild(dataTable(["Sender", "Chat / message", "Score", "Rules", "State"],
+        review.slice(0, 20).map(function (r) {
+          r = r || {};
+          return [String(L.pick(r, ["sender_id", "sender"], "—")),
+                  [r.chat_id, r.message_id].filter(function (x) { return x !== undefined && x !== null; }).join(" / ") || "—",
+                  L.fmtNumber(L.pick(r, ["score"], null)),
+                  L.pickArray(r, ["rules", "flags"]).map(String).join(", ") || "—",
+                  badge(String(L.pick(r, ["state", "status"], "pending")))];
+        })));
+      else revCard.appendChild(el("p", "muted",
+        "Nothing flagged. Suspicious messages in your chats will land here for your decision — never auto-banned."));
+      grid.appendChild(revCard);
+      panel.appendChild(grid);
+
+      var caseCard = card("Reporting Center", "evidence-based, official route only");
+      if (cases.length) caseCard.appendChild(dataTable(["Case", "Target", "Category", "Evidence", "State", "Created"],
+        cases.slice(0, 20).map(function (c) {
+          c = c || {};
+          return [String(L.pick(c, ["title", "case_id", "id"], "case")),
+                  String(L.pick(c, ["target", "username", "chat_id"], "—")),
+                  String(L.pick(c, ["category"], "—")),
+                  c.evidence_items === undefined ? "—"
+                    : L.fmtNumber(c.evidence_items) + (c.bundle_verified ? " · verified" : ""),
+                  badge(String(L.pick(c, ["status", "state"], "open"))),
+                  L.fmtWhen(L.pick(c, ["created_unix", "created_at", "updated_at", "updated"], ""))];
+        })));
+      else caseCard.appendChild(el("p", "muted",
+        "No report cases yet. When you report a scammer, the evidence bundle and its status will be tracked here. " +
+        "Submission always goes through Telegram's official route; mass or fake reporting is never used."));
+      if (typeof data.official_route_guidance === "string" && data.official_route_guidance)
+        caseCard.appendChild(el("p", "small muted", data.official_route_guidance));
+      if (typeof data.boundaries === "string" && data.boundaries)
+        panel.appendChild(el("p", "small muted", data.boundaries));
+      if (data.token_configured === true && data.token_format_valid === false)
+        panel.appendChild(stateCard({ status: 0, message: "A bot token is configured but its format looks invalid — check the environment variable named in the status payload." },
+          PAGE_RENDERERS.telegram, "Telegram"));
+      panel.appendChild(caseCard);
+      if (data.store_error || reviewError) setPanelBusy(panel, false);
+      else markLoaded(panel);
+    }).catch(function (err) {
+      if (state.pageSeq.telegram !== seq || state.section !== "telegram") return;
+      setPanelBusy(panel, false);
+      panel.innerHTML = "";
+      panel.appendChild(pageHead("Telegram",
+        "Lawful Bot-API management for your own chats.",
+        [refreshBtn(function () { PAGE_RENDERERS.telegram(true); })]));
+      panel.appendChild(stateCard(err, PAGE_RENDERERS.telegram, "Telegram"));
+    });
+  };
+
+  /* ================= NEWS ================= */
+  PAGE_RENDERERS.news = function (force) {
+    var panel = $("panel-news");
+    if (freshEnough(panel, force)) return;
+    setPanelBusy(panel, true);
+    var seq = (state.pageSeq.news = (state.pageSeq.news || 0) + 1);
+    panel.innerHTML = "";
+    panel.appendChild(pageHead("News",
+      "Afghanistan-focused feeds with province and language detection. Headlines are data from the feeds — the app chrome stays English.",
+      [refreshBtn(function () { PAGE_RENDERERS.news(true); })]));
+    var fetchCard = card("Fetch a feed", "POST /admin/news/fetch");
+    var form = el("div", "toolbar");
+    var url = el("input", "text-input grow");
+    url.type = "url"; url.placeholder = "Feed URL (RSS or Atom)";
+    url.setAttribute("aria-label", "Feed URL");
+    var fetchBtn = el("button", "primary-btn", "Fetch feed");
+    fetchBtn.type = "button";
+    var fetchOut = el("div", "small muted");
+    fetchOut.setAttribute("aria-live", "polite");
+    function runFetch() {
+      var v = url.value.trim();
+      if (!/^https?:\/\//i.test(v)) { fetchOut.textContent = "Enter a full feed URL (it must start with the http or https scheme)."; url.focus(); return; }
+      fetchBtn.disabled = true; fetchOut.textContent = "Fetching…";
+      apiFetch(L.ENDPOINTS.newsFetch, { method: "POST", body: { url: v }, timeoutMs: 60000 })
+        .then(function (data) {
+          // /admin/news/fetch returns the parsed items; it does not
+          // ingest into the stored headlines below — show them here
+          // and say so, instead of pretending the list refreshed.
+          var fetched = L.normalizeNews(data);
+          fetchOut.innerHTML = "";
+          fetchOut.appendChild(el("p", "small",
+            "Fetched " + fetched.length + " stor" + (fetched.length === 1 ? "y" : "ies") +
+            " just now (shown here; stored headlines below are unchanged)."));
+          fetched.slice(0, 10).forEach(function (item) {
+            var row = el("div", "fetch-row");
+            if (/^https?:\/\//i.test(item.link)) {
+              var a = el("a", null, item.title);
+              a.href = item.link; a.target = "_blank"; a.rel = "noopener noreferrer";
+              row.appendChild(a);
+            } else row.appendChild(el("span", null, item.title));
+            var meta = [item.source, item.category,
+                        item.published ? L.fmtWhen(item.published) : ""]
+              .filter(Boolean).join(" · ");
+            if (meta) row.appendChild(el("span", "small muted", " — " + meta));
+            fetchOut.appendChild(row);
+          });
+          if (fetched.length > 10)
+            fetchOut.appendChild(el("p", "small muted", "…and " + (fetched.length - 10) + " more."));
+        })
+        .catch(function (err) {
+          fetchOut.textContent = "Fetch failed: " + err.message;
+        })
+        .then(function () { fetchBtn.disabled = false; });
+    }
+    fetchBtn.addEventListener("click", runFetch);
+    url.addEventListener("keydown", function (ev) { if (ev.key === "Enter") runFetch(); });
+    form.appendChild(url); form.appendChild(fetchBtn);
+    fetchCard.appendChild(form); fetchCard.appendChild(fetchOut);
+    panel.appendChild(fetchCard);
+    var listBox = el("div");
+    listBox.appendChild(skeletonGrid(3, "cards"));
+    panel.appendChild(listBox);
+    apiFetch(L.ENDPOINTS.newsList).then(function (data) {
+      if (state.pageSeq.news !== seq || state.section !== "news") return;
+      var items = L.normalizeNews(data);
+      listBox.innerHTML = "";
+      if (!items.length) {
+        markLoaded(panel);
+        listBox.appendChild(stateCard(null, PAGE_RENDERERS.news, {
+          title: "No stories yet",
+          body: "The local news store is empty — no feed ingest has run yet. " +
+            "Fetch a feed above (or run unified news-fetch <url>) and stories " +
+            "will appear here with source, province and language."
+        }));
+        return;
+      }
+      var newsTotal = data && data.__meta && data.__meta.pagination
+        ? data.__meta.pagination.total : items.length;
+      if (newsTotal > items.length)
+        listBox.appendChild(el("p", "small muted",
+          "Showing the latest " + items.length + " of " + newsTotal + " stored stories."));
+      var provinces = ["All"].concat(Array.from(new Set(items.map(function (i) { return i.province; }).filter(Boolean))).sort());
+      var active = "All", query = "";
+      var toolbar = el("div", "toolbar");
+      var search = el("input", "text-input grow");
+      search.type = "search"; search.placeholder = "Search " + items.length + " stories…";
+      search.setAttribute("aria-label", "Search stories");
+      toolbar.appendChild(search);
+      listBox.appendChild(toolbar);
+      var chips = el("div", "chip-row");
+      listBox.appendChild(chips);
+      var gridBox = el("div");
+      listBox.appendChild(gridBox);
+      function drawChips() {
+        chips.innerHTML = "";
+        provinces.forEach(function (p) {
+          var b = el("button", "filter-chip", p);
+          b.type = "button"; b.setAttribute("aria-pressed", p === active ? "true" : "false");
+          b.addEventListener("click", function () { active = p; drawChips(); draw(); refocusChip(chips, p); });
+          chips.appendChild(b);
+        });
+      }
+      function draw() {
+        gridBox.innerHTML = "";
+        var shown = items.filter(function (i) {
+          return (active === "All" || i.province === active) &&
+            (!query || (i.title + " " + i.summary + " " + i.source).toLowerCase().indexOf(query) !== -1);
+        });
+        if (!shown.length) {
+          gridBox.appendChild(clearSearchCard("No stories match",
+            "Try another search or province.", function () {
+              query = ""; search.value = ""; active = "All";
+              drawChips(); draw(); search.focus();
+            }));
+          return;
+        }
+        var grid = el("div", "grid cards");
+        shown.forEach(function (item) {
+          var c = el("article", "item-card");
+          var h = el("h4");
+          if (/^https?:\/\//i.test(item.link)) {
+            var a = el("a", null, item.title);
+            a.href = item.link; a.target = "_blank"; a.rel = "noopener noreferrer";
+            h.appendChild(a);
+          } else h.textContent = item.title;
+          c.appendChild(h);
+          if (item.summary) c.appendChild(el("p", null, item.summary));
+          var meta = el("div", "item-meta");
+          if (item.source) meta.appendChild(badge(item.source, "plain"));
+          if (item.province) meta.appendChild(badge(item.province, "accent"));
+          if (item.category) meta.appendChild(badge(item.category, "plain"));
+          if (item.language) meta.appendChild(badge(item.language, "info"));
+          if (item.published) meta.appendChild(el("span", "small muted", L.fmtWhen(item.published)));
+          c.appendChild(meta);
+          grid.appendChild(c);
+        });
+        gridBox.appendChild(grid);
+      }
+      search.addEventListener("input", L.debounce(function () {
+        query = search.value.trim().toLowerCase(); draw();
+      }));
+      drawChips(); draw();
+      markLoaded(panel);
+    }).catch(function (err) {
+      if (state.pageSeq.news !== seq || state.section !== "news") return;
+      setPanelBusy(panel, false);
+      listBox.innerHTML = "";
+      listBox.appendChild(stateCard(err, PAGE_RENDERERS.news, "News"));
+    });
+  };
+
+  /* ================= SCANNER ================= */
+  PAGE_RENDERERS.scanner = function (force) {
+    var panel = $("panel-scanner");
+    if (freshEnough(panel, force)) return;
+    setPanelBusy(panel, true);
+    var seq = (state.pageSeq.scanner = (state.pageSeq.scanner || 0) + 1);
+    panel.innerHTML = "";
+    panel.appendChild(pageHead("Scanner",
+      "Check a host you own or are allowed to test: DNS, open ports, service banners and security headers.",
+      [refreshBtn(function () { PAGE_RENDERERS.scanner(true); })]));
+    var formCard = card("New scan", "POST /admin/scan");
+    var form = el("div", "toolbar");
+    var host = el("input", "text-input grow");
+    host.type = "text"; host.placeholder = "Host — e.g. example.com or 127.0.0.1";
+    host.setAttribute("aria-label", "Host to scan"); host.autocomplete = "off"; host.spellcheck = false;
+    var ports = el("input", "text-input");
+    ports.type = "text"; ports.placeholder = "Ports — 80,443,8080 (optional)";
+    ports.setAttribute("aria-label", "Ports, comma separated");
+    ports.style.maxWidth = "280px";
+    var scanBtn = el("button", "primary-btn", "Scan host");
+    scanBtn.type = "button";
+    form.appendChild(host); form.appendChild(ports); form.appendChild(scanBtn);
+    formCard.appendChild(form);
+    var out = el("div");
+    out.setAttribute("aria-live", "polite");
+    formCard.appendChild(out);
+    panel.appendChild(formCard);
+    function runScan() {
+      var h = host.value.trim();
+      if (!L.isValidHost(h)) {
+        out.innerHTML = "";
+        out.appendChild(el("p", "small", "Enter a valid host name or IP address (no spaces, no scheme)."));
+        host.focus(); return;
+      }
+      var portList = L.parsePorts(ports.value);
+      scanBtn.disabled = true;
+      out.innerHTML = "";
+      var prog = el("div", "progress indeterminate");
+      prog.appendChild(el("i"));
+      out.appendChild(el("p", "small muted", "Scanning " + h + "…"));
+      out.appendChild(prog);
+      apiFetch(L.ENDPOINTS.scanRun, {
+        method: "POST",
+        body: portList.length ? { host: h, ports: portList } : { host: h },
+        timeoutMs: 120000
+      }).then(function (data) {
+        out.innerHTML = "";
+        out.appendChild(scanResultCard(L.normalizeScan(data)));
+        toast("Scan finished for " + h + ".");
+      }).catch(function (err) {
+        out.innerHTML = "";
+        out.appendChild(stateCard(err, runScan, "The scanner"));
+      }).then(function () { scanBtn.disabled = false; });
+    }
+    scanBtn.addEventListener("click", runScan);
+    host.addEventListener("keydown", function (ev) { if (ev.key === "Enter") runScan(); });
+    ports.addEventListener("keydown", function (ev) { if (ev.key === "Enter") runScan(); });
+
+    var histCard = card("Last saved report", "from /api/v1/scanner/last-report");
+    histCard.appendChild(skeletonGrid(2));
+    panel.appendChild(histCard);
+    Promise.all([
+      apiFetch(L.ENDPOINTS.scanHistory).then(function (v) { return { ok: true, value: v }; },
+                                             function (e) { return { ok: false, error: e }; }),
+      apiFetch(L.ENDPOINTS.scannerChecks).then(function (v) { return { ok: true, value: v }; },
+                                               function (e) { return { ok: false, error: e }; })
+    ]).then(function (res) {
+      if (state.pageSeq.scanner !== seq || state.section !== "scanner") return;
+      var reportRes = res[0], checksRes = res[1];
+      histCard.innerHTML = "";
+      var h = el("h3", null, "Last saved report");
+      h.appendChild(el("span", "card-sub", "from /api/v1/scanner/last-report"));
+      histCard.appendChild(h);
+      if (checksRes.ok && typeof (checksRes.value || {}).catalog_total === "number")
+        histCard.appendChild(el("p", "small muted",
+          checksRes.value.catalog_total + " checks in the scanner catalog " +
+          "(headers, TLS, DNS, ports, cookies, watch)."));
+      if (!reportRes.ok) {
+        setPanelBusy(panel, false);
+        histCard.appendChild(stateCard(reportRes.error, PAGE_RENDERERS.scanner, "Last saved report"));
+        return;
+      }
+      var data = reportRes.value || {};
+      if (checksRes.ok) markLoaded(panel); else setPanelBusy(panel, false);
+      if (data.available === false || !data.report) {
+        histCard.appendChild(el("p", "muted",
+          "No scanner report has been saved yet. Run a scan from the CLI " +
+          "(unified scan <host>) and the saved report will appear here."));
+        return;
+      }
+      histCard.appendChild(scanResultCard(L.normalizeScan(data)));
+    });
+  };
+  function scanResultCard(scan) {
+    var c = card("Result — " + (scan.host || "host"), scan.ip ? "resolved " + scan.ip : "");
+    var open = scan.ports.filter(function (p) { return /open/i.test(p.state); });
+    var stats = el("div", "grid stats");
+    stats.appendChild(statCard("Open ports", L.fmtNumber(open.length), "of " + scan.ports.length + " reported"));
+    if (typeof scan.confidence === "number")
+      stats.appendChild(statCard("Confidence",
+        Math.round((scan.confidence <= 1 ? scan.confidence * 100 : scan.confidence)) + "%",
+        "host is a live reachable service"));
+    c.appendChild(stats);
+    if (scan.ports.length) c.appendChild(dataTable(["Port", "State", "Service", "Latency", "Banner"],
+      scan.ports.map(function (p) {
+        return [String(p.port), badge(p.state), p.service || "—",
+                p.latency === null || p.latency === undefined ? "—" : p.latency + " ms",
+                p.banner || "—"];
+      })));
+    else c.appendChild(el("p", "muted", "No port rows in the result payload."));
+    if (scan.headers.length) {
+      c.appendChild(el("h3", null, "Findings & security headers"));
+      c.appendChild(dataTable(["Check", "State", "Detail"], scan.headers.map(function (h) {
+        h = h || {};
+        if (typeof h === "string") return [h, badge("present", "ok"), "—"];
+        return [String(L.pick(h, ["name", "header", "title", "check", "id"], "check")),
+                badge(String(L.pick(h, ["status", "state", "severity"],
+                                     h.present ? "present" : "missing"))),
+                String(L.pick(h, ["value", "detail", "evidence", "remediation"], "—"))];
+      })));
+    }
+    return c;
+  }
+
+  /* ================= PIPELINE ================= */
+  function pipeNode(step, index) {
+    var node = el("article", "pipe-node " + step.status);
+    node.setAttribute("aria-label", "Step " + (index + 1) + ": " + step.title + ", " + step.status);
+    node.appendChild(el("div", "node-step", "Step " + (index + 1)));
+    node.appendChild(el("h4", null, step.title));
+    if (step.detail) node.appendChild(el("p", null, step.detail));
+    var meta = el("div", "item-meta");
+    meta.appendChild(badge(step.status === "done" ? "done" : step.status,
+      step.status === "done" ? "ok" : step.status === "running" ? "info"
+        : step.status === "failed" ? "bad" : "warn")); // pending + blocked
+    if (step.skill) meta.appendChild(badge(step.skill, "accent"));
+    node.appendChild(meta);
+    if (step.status === "running") {
+      var prog = el("div", "progress" + (step.progress === null ? " indeterminate" : ""));
+      var bar = el("i");
+      if (step.progress !== null) bar.style.width = Math.round(step.progress * 100) + "%";
+      prog.appendChild(bar);
+      prog.setAttribute("role", "progressbar");
+      if (step.progress !== null) {
+        prog.setAttribute("aria-valuenow", String(Math.round(step.progress * 100)));
+        prog.setAttribute("aria-valuemin", "0"); prog.setAttribute("aria-valuemax", "100");
+      }
+      node.appendChild(prog);
+    }
+    if (step.output) node.appendChild(el("div", "node-out", step.output));
+    return node;
+  }
+  function pipelineRunView(run, onRefresh) {
+    var wrap = el("div", "pipeline-wrap");
+    var head = card(run.title, run.id ? "run " + run.id : "");
+    var meta = el("div", "item-meta");
+    meta.appendChild(badge(run.status, L.statusKind(run.status)));
+    if (run.created) meta.appendChild(el("span", "small muted", "Started " + L.fmtWhen(run.created)));
+    meta.appendChild(el("span", "small muted",
+      run.steps.filter(function (s) { return s.status === "done"; }).length +
+      " of " + run.steps.length + " steps done"));
+    head.appendChild(meta);
+    var prog = el("div", "progress");
+    var bar = el("i");
+    bar.style.width = Math.round(run.progress * 100) + "%";
+    prog.appendChild(bar);
+    prog.setAttribute("role", "progressbar");
+    prog.setAttribute("aria-valuenow", String(Math.round(run.progress * 100)));
+    prog.setAttribute("aria-valuemin", "0"); prog.setAttribute("aria-valuemax", "100");
+    prog.setAttribute("aria-label", "Overall progress");
+    head.appendChild(prog);
+    if (run.brain && (run.brain.section || run.brain.plan.length)) {
+      head.appendChild(el("p", "small muted",
+        "Native agent router" +
+        (run.brain.section ? " chose section \"" + run.brain.section + "\"" : "") +
+        (run.brain.confidence !== null
+          ? " (" + Math.round(run.brain.confidence * 100) + "% confidence)" : "") +
+        (run.brain.plan.length ? " · plan: " + run.brain.plan.join(" → ") : "") +
+        (run.brain.askFirst ? " · asks before acting" : "")));
+    }
+    if (run.rendered === false)
+      head.appendChild(el("p", "small muted",
+        "Final video not rendered yet" +
+        (run.renderNote ? " — " + run.renderNote : "") + "."));
+    wrap.appendChild(head);
+    if (run.steps.length) {
+      var flow = el("div", "pipe-flow");
+      flow.setAttribute("role", "list");
+      flow.setAttribute("aria-label", "Pipeline steps");
+      run.steps.forEach(function (step, i) {
+        if (i > 0) {
+          var prev = run.steps[i - 1];
+          flow.appendChild(el("div", "pipe-connector " +
+            (prev.status === "done" ? "done" : prev.status === "running" ? "running" : "")));
+        }
+        var node = pipeNode(step, i);
+        node.setAttribute("role", "listitem");
+        flow.appendChild(node);
+      });
+      var flowCard = card("Plan & skills pipeline", "live");
+      flowCard.appendChild(flow);
+      wrap.appendChild(flowCard);
+    } else {
+      wrap.appendChild(stateCard(null, onRefresh, {
+        title: "No steps reported yet",
+        body: "The run exists but the backend has not reported its plan steps yet. This view refreshes automatically while a run is active."
+      }));
+    }
+    if (run.videoUrl) {
+      var vCard = card("Final video", "preview & download");
+      var video = el("video", "video-preview");
+      video.controls = true;
+      video.preload = "metadata";
+      video.src = L.apiUrl(state.baseUrl, L.safeLocalPath(run.videoUrl));
+      vCard.appendChild(video);
+      var actions = el("div", "toolbar");
+      var dl = el("a", "primary-btn", "Download video");
+      dl.href = L.apiUrl(state.baseUrl,
+        L.safeLocalPath(run.downloadUrl || run.videoUrl));
+      dl.setAttribute("download", "");
+      actions.appendChild(dl);
+      vCard.appendChild(actions);
+      wrap.appendChild(vCard);
+    }
+    return wrap;
+  }
+  PAGE_RENDERERS.pipeline = function () {
+    var panel = $("panel-pipeline");
+    setPanelBusy(panel, true);
+    var seq = (state.pageSeq.pipeline = (state.pageSeq.pipeline || 0) + 1);
+    if (state.pipelineTimer) { clearInterval(state.pipelineTimer); state.pipelineTimer = null; }
+    panel.innerHTML = "";
+    panel.appendChild(pageHead("Pipeline",
+      "When the agent makes a video you see the whole journey here: plan steps, the skill each step uses, live status and progress, outputs, and the final video.",
+      [refreshBtn(function () { PAGE_RENDERERS.pipeline(true); })]));
+    var planCard = card("Ask the agent to make a video", "POST /admin/pipeline/plan");
+    var form = el("div", "toolbar");
+    var prompt = el("input", "text-input grow");
+    prompt.type = "text";
+    prompt.placeholder = "Describe the video — e.g. 30-second ad for a Kabul bakery, warm light";
+    prompt.setAttribute("aria-label", "Describe the video");
+    var planBtn = el("button", "primary-btn", "Plan & run");
+    planBtn.type = "button";
+    form.appendChild(prompt); form.appendChild(planBtn);
+    if (state.pendingPipelinePrompt) {
+      prompt.value = state.pendingPipelinePrompt;
+      state.pendingPipelinePrompt = "";
+    }
+    planCard.appendChild(form);
+    var planOut = el("div", "small muted");
+    planOut.setAttribute("aria-live", "polite");
+    planCard.appendChild(planOut);
+    panel.appendChild(planCard);
+    var runsBox = el("div", "pipeline-wrap");
+    runsBox.appendChild(skeletonGrid(3));
+    panel.appendChild(runsBox);
+
+    function loadRuns(selectId) {
+      function settle(promise) {
+        return promise.then(function (v) { return { ok: true, value: v }; },
+                            function (e) { return { ok: false, error: e }; });
+      }
+      // Two real sources: agent plan runs persisted by
+      // POST /admin/pipeline/plan (GET /admin/pipeline/runs) and the
+      // orchestration checkpoint (/api/v1/orchestration/runs).
+      return Promise.all([
+        settle(apiFetch(L.ENDPOINTS.pipelineAdminRuns)),
+        settle(apiFetch(L.ENDPOINTS.pipelineRuns))
+      ]).then(function (res) {
+        if (state.pageSeq.pipeline !== seq || state.section !== "pipeline") return;
+        if (!res[0].ok && !res[1].ok) throw res[0].error;
+        var runs = [];
+        if (res[0].ok)
+          runs = runs.concat(L.pickArray(res[0].value, ["runs", "data"])
+            .map(L.normalizePipelineRun).reverse());
+        var data = res[1].ok ? res[1].value : null;
+        if (data && data.available !== false && data.run)
+          runs.push(L.normalizePipelineRun(data));
+        runsBox.innerHTML = "";
+        setPanelBusy(panel, false);
+        if (!runs.length) {
+          runsBox.appendChild(stateCard(null, function () { loadRuns(); }, {
+            title: "No pipeline runs yet",
+            body: "Describe a video above and choose Plan & run — the agent's plan steps, " +
+              "the skill each step uses, status and progress will appear here. " +
+              "Saved orchestration checkpoints appear here too."
+          }));
+          return;
+        }
+        var listCard = card("Runs", runs.length + " total");
+        runs.slice(0, 12).forEach(function (run) {
+          var row = el("button", "run-row");
+          row.type = "button";
+          var main = el("div", "run-main");
+          main.appendChild(el("h4", null, run.title));
+          main.appendChild(el("p", null,
+            run.steps.length + " steps · " + Math.round(run.progress * 100) + "%" +
+            (run.created ? " · " + L.fmtWhen(run.created) : "")));
+          row.appendChild(main);
+          row.appendChild(badge(run.source === "orchestration" ? "checkpoint" : "agent plan", "plain"));
+          row.appendChild(badge(run.status, L.statusKind(run.status)));
+          row.setAttribute("aria-label", "Open run: " + run.title + ", " + run.status);
+          row.addEventListener("click", function () {
+            if (run.source === "orchestration") {
+              state.pipelineRunId = run.id;
+              var old = runsBox.querySelector(".pipeline-wrap");
+              var view = pipelineRunView(run, function () { loadRuns(run.id); });
+              if (old && runsBox.children.length > 1) runsBox.replaceChild(view, runsBox.lastChild);
+              else runsBox.appendChild(view);
+              schedulePoll(run);
+            } else openRun(run.id);
+          });
+          listCard.appendChild(row);
+        });
+        runsBox.appendChild(listCard);
+        var initial = runs.filter(function (r) { return r.id === (selectId || state.pipelineRunId); })[0] || runs[0];
+        runsBox.appendChild(pipelineRunView(initial, function () { loadRuns(initial.id); }));
+        schedulePoll(initial);
+      }).catch(function (err) {
+        if (state.pageSeq.pipeline !== seq || state.section !== "pipeline") return;
+        setPanelBusy(panel, false);
+        runsBox.innerHTML = "";
+        runsBox.appendChild(stateCard(err, function () { loadRuns(); }, "Pipeline"));
+      });
+    }
+    function openRun(id) {
+      if (!id) { loadRuns(); return; }
+      state.pipelineRunId = id;
+      apiFetch(L.ENDPOINTS.pipelineRun, { pathParams: { id: id } })
+        .then(function (data) {
+          if (state.section !== "pipeline") return;
+          var run = L.normalizePipelineRun(
+            (data && (data.run || data.pipeline)) || data);
+          var old = runsBox.querySelector(".pipeline-wrap");
+          var view = pipelineRunView(run, function () { openRun(id); });
+          if (old && runsBox.children.length > 1) runsBox.replaceChild(view, runsBox.lastChild);
+          else runsBox.appendChild(view);
+          schedulePoll(run);
+        })
+        .catch(function () { loadRuns(id); });
+    }
+    function schedulePoll(run) {
+      if (state.pipelineTimer) clearInterval(state.pipelineTimer);
+      var active = run && (run.status === "running" || run.status === "pending" ||
+        run.steps.some(function (s) { return s.status === "running"; }));
+      if (!active) return;
+      state.pipelineTimer = setInterval(function () {
+        if (state.section !== "pipeline") {
+          clearInterval(state.pipelineTimer); state.pipelineTimer = null; return;
+        }
+        // Never clobber a focused control, a playing video, or a
+        // hidden tab with a poll re-render; the next tick retries.
+        var video = runsBox.querySelector("video");
+        if (document.hidden || runsBox.contains(document.activeElement) ||
+            (video && !video.paused)) return;
+        // Orchestration runs refresh from the checkpoint list; only
+        // assumed-route runs use the per-run endpoint.
+        if (run.id && run.source !== "orchestration") openRun(run.id);
+        else loadRuns(run.id);
+      }, 4000);
+    }
+    planBtn.addEventListener("click", function () {
+      var v = prompt.value.trim();
+      if (!v) { planOut.textContent = "Describe the video first."; prompt.focus(); return; }
+      planBtn.disabled = true;
+      planOut.textContent = "Asking the agent to plan…";
+      apiFetch(L.ENDPOINTS.pipelinePlan, { method: "POST", body: { prompt: v }, timeoutMs: 120000 })
+        .then(function (data) {
+          var run = L.normalizePipelineRun((data && (data.run || data.pipeline)) || data);
+          planOut.textContent = run.status === "failed"
+            ? "The plan ran but a step failed — see the run below."
+            : "Plan executed — native steps are done below; rendering runs through the media engine.";
+          state.pipelineRunId = run.id;
+          loadRuns(run.id || undefined);
+        })
+        .catch(function (err) {
+          planOut.textContent = "Could not start: " + err.message;
+        })
+        .then(function () { planBtn.disabled = false; });
+    });
+    prompt.addEventListener("keydown", function (ev) { if (ev.key === "Enter") planBtn.click(); });
+    loadRuns();
+  };
+
+  /* ================= SKILLS ================= */
+  PAGE_RENDERERS.skills = function (force) {
+    var panel = $("panel-skills");
+    if (freshEnough(panel, force)) return;
+    setPanelBusy(panel, true);
+    var seq = (state.pageSeq.skills = (state.pageSeq.skills || 0) + 1);
+    panel.innerHTML = "";
+    panel.appendChild(pageHead("Skills",
+      "Everything the agent can do, in one catalog. Native skills run inside the binary; engine-driven skills call a media engine.",
+      [refreshBtn(function () { PAGE_RENDERERS.skills(true); })]));
+    panel.appendChild(skeletonGrid(3, "cards"));
+    apiFetch(L.ENDPOINTS.skillsList).then(function (data) {
+      if (state.pageSeq.skills !== seq || state.section !== "skills") return;
+      var skills = L.normalizeSkills(data);
+      panel.innerHTML = "";
+      panel.appendChild(pageHead("Skills",
+        "Everything the agent can do, in one catalog. Native skills run inside the binary; engine-driven skills call a media engine.",
+        [updatedNote(), refreshBtn(function () { PAGE_RENDERERS.skills(true); })]));
+      if (!skills.length) {
+        markLoaded(panel);
+        panel.appendChild(stateCard(null, PAGE_RENDERERS.skills, {
+          title: "No skills reported",
+          body: "The catalog route answered, but it listed no skills yet."
+        }));
+        return;
+      }
+      var native = skills.filter(function (s) { return s.kind === "native"; }).length;
+      var engine = skills.filter(function (s) { return s.kind === "engine"; }).length;
+      var tested = skills.filter(function (s) { return s.tested; }).length;
+      var total = typeof data.total === "number" ? data.total : skills.length;
+      var stats = el("div", "grid stats");
+      stats.appendChild(statCard("Skills", L.fmtNumber(total),
+        total > skills.length ? "showing " + skills.length + " of them" : "in the catalog"));
+      stats.appendChild(statCard("Tested", L.fmtNumber(tested), "marked tested in the registry"));
+      stats.appendChild(statCard("Native", L.fmtNumber(native), "run inside the binary"));
+      stats.appendChild(statCard("Engine-driven", L.fmtNumber(engine), "call a media engine"));
+      stats.appendChild(statCard("Categories",
+        L.fmtNumber(new Set(skills.map(function (s) { return s.category; })).size), "groups"));
+      panel.appendChild(stats);
+
+      var categories = ["All"].concat(Array.from(new Set(skills.map(function (s) { return s.category; }))).sort());
+      var activeCat = "All", activeKind = "all", query = "";
+      var toolbar = el("div", "toolbar");
+      var search = el("input", "text-input grow");
+      search.type = "search"; search.placeholder = "Search skills…";
+      search.setAttribute("aria-label", "Search skills");
+      toolbar.appendChild(search);
+      [["all", "All kinds"], ["native", "Native"], ["engine", "Engine-driven"]].forEach(function (pair) {
+        var b = el("button", "filter-chip", pair[1]);
+        b.type = "button";
+        b.setAttribute("aria-pressed", pair[0] === activeKind ? "true" : "false");
+        b.dataset.kind = pair[0];
+        b.addEventListener("click", function () {
+          activeKind = pair[0];
+          toolbar.querySelectorAll("[data-kind]").forEach(function (x) {
+            x.setAttribute("aria-pressed", x.dataset.kind === activeKind ? "true" : "false");
+          });
+          draw();
+        });
+        toolbar.appendChild(b);
+      });
+      panel.appendChild(toolbar);
+      var chips = el("div", "chip-row");
+      chips.setAttribute("role", "group"); chips.setAttribute("aria-label", "Skill categories");
+      panel.appendChild(chips);
+      var gridBox = el("div");
+      panel.appendChild(gridBox);
+      function drawChips() {
+        chips.innerHTML = "";
+        categories.forEach(function (cat) {
+          var b = el("button", "filter-chip", cat);
+          b.type = "button"; b.setAttribute("aria-pressed", cat === activeCat ? "true" : "false");
+          b.addEventListener("click", function () { activeCat = cat; drawChips(); draw(); refocusChip(chips, cat); });
+          chips.appendChild(b);
+        });
+      }
+      function draw() {
+        gridBox.innerHTML = "";
+        var shown = skills.filter(function (s) {
+          return (activeCat === "All" || s.category === activeCat) &&
+            (activeKind === "all" || s.kind === activeKind) &&
+            (!query || (s.name + " " + s.id + " " + s.description + " " + s.category +
+              " " + (s.tags || []).join(" ")).toLowerCase().indexOf(query) !== -1);
+        });
+        if (!shown.length) {
+          gridBox.appendChild(clearSearchCard("No skills match",
+            "Try a different search, category or kind.", function () {
+              query = ""; search.value = ""; activeCat = "All"; activeKind = "all";
+              toolbar.querySelectorAll("[data-kind]").forEach(function (x) {
+                x.setAttribute("aria-pressed", x.dataset.kind === "all" ? "true" : "false");
+              });
+              drawChips(); draw(); search.focus();
+            }));
+          return;
+        }
+        var grid = el("div", "grid cards");
+        shown.forEach(function (skill) {
+          var c = el("article", "item-card");
+          c.appendChild(el("h4", null, skill.name));
+          if (skill.description) c.appendChild(el("p", null, skill.description));
+          var meta = el("div", "item-meta");
+          if (skill.kind === "native") meta.appendChild(badge("native", "ok"));
+          else if (skill.kind === "engine") meta.appendChild(badge("engine-driven", "info"));
+          meta.appendChild(badge(skill.category, "accent"));
+          if (skill.tested) meta.appendChild(badge("tested", "ok"));
+          if (skill.version) meta.appendChild(badge("v" + skill.version.replace(/^v/, ""), "plain"));
+          c.appendChild(meta);
+          if (skill.tools.length)
+            c.appendChild(el("div", "small muted", "Tools: " + skill.tools.slice(0, 6).join(", ")));
+          var actions = el("div", "card-actions");
+          var details = el("button", "ghost-btn", "Details");
+          details.type = "button";
+          details.setAttribute("aria-label", "Details for skill " + skill.name);
+          details.addEventListener("click", function () {
+            openSkillDetail(skill, details, gridBox);
+          });
+          actions.appendChild(details);
+          var use = el("button", "ghost-btn", "Use in Pipeline");
+          use.type = "button";
+          use.addEventListener("click", function () {
+            // Actually carry the skill into Pipeline (prefilled
+            // prompt), not just a toast that forgets it.
+            state.pendingPipelinePrompt =
+              "Make a video using the \"" + skill.name + "\" skill: ";
+            showSection("pipeline", true);
+            var promptInput = document.querySelector("#panel-pipeline .toolbar input");
+            if (promptInput) {
+              promptInput.focus();
+              promptInput.setSelectionRange(promptInput.value.length,
+                                            promptInput.value.length);
+            }
+            toast("Skill added to the Pipeline prompt — describe your video.");
+          });
+          actions.appendChild(use);
+          c.appendChild(actions);
+          grid.appendChild(c);
+        });
+        gridBox.appendChild(grid);
+      }
+      search.addEventListener("input", L.debounce(function () {
+        query = search.value.trim().toLowerCase(); draw();
+      }));
+      drawChips(); draw();
+      markLoaded(panel);
+    }).catch(function (err) {
+      if (state.pageSeq.skills !== seq || state.section !== "skills") return;
+      setPanelBusy(panel, false);
+      panel.innerHTML = "";
+      panel.appendChild(pageHead("Skills",
+        "Everything the agent can do, in one catalog.",
+        [refreshBtn(function () { PAGE_RENDERERS.skills(true); })]));
+      panel.appendChild(stateCard(err, PAGE_RENDERERS.skills, "Skills"));
+    });
+  };
+
+  // Skill detail: GET /admin/skills/{id} (descriptor + executable +
+  // MCP tool). Inline card above the grid; Close returns focus.
+  function openSkillDetail(skill, opener, gridBox) {
+    var existing = $("skill-detail-card");
+    if (existing) existing.remove();
+    var c = card("Skill: " + skill.name, "GET /admin/skills/" + skill.id);
+    c.id = "skill-detail-card";
+    var body = el("div");
+    body.setAttribute("aria-live", "polite");
+    body.appendChild(el("p", "muted", "Loading skill detail…"));
+    c.appendChild(body);
+    var row = el("div", "toolbar");
+    var close = el("button", "ghost-btn", "Close details");
+    close.type = "button";
+    close.addEventListener("click", function () {
+      c.remove();
+      if (opener && opener.offsetParent !== null) opener.focus();
+    });
+    row.appendChild(close);
+    c.appendChild(row);
+    gridBox.parentNode.insertBefore(c, gridBox);
+    c.scrollIntoView({ behavior: "smooth", block: "start" });
+    close.focus();
+    apiFetch(L.ENDPOINTS.skillDetail, { pathParams: { id: skill.id } })
+      .then(function (payload) {
+        if (!document.body.contains(c)) return;
+        var d = L.normalizeSkillDetail(payload);
+        body.innerHTML = "";
+        if (d.description) body.appendChild(el("p", null, d.description));
+        body.appendChild(kvList([
+          ["Id", d.id],
+          ["Category", d.category],
+          ["Execution", d.execution || d.kind],
+          ["Executable here", d.executable == null ? ""
+            : badge(d.executable ? "yes" : "no", d.executable ? "ok" : "warn")],
+          ["Tested", d.tested ? "yes" : "not marked tested"],
+          ["Version", d.version ? "v" + d.version.replace(/^v/, "") : ""],
+          ["Tags", d.tags.join(", ")],
+          ["MCP tool", d.mcpTool]
+        ]));
+      })
+      .catch(function (err) {
+        if (!document.body.contains(c)) return;
+        body.innerHTML = "";
+        body.appendChild(stateCard(err, function () {
+          openSkillDetail(skill, opener, gridBox);
+        }, "Skill detail"));
+      });
+  }
+
+  /* ================= settings / shortcuts / init ================= */
+  var lastFocus = null;
+  function openDialog(backdropId, focusId) {
+    lastFocus = document.activeElement;
+    $(backdropId).hidden = false;
+    if (focusId) $(focusId).focus();
+  }
+  function closeDialog(backdropId, keepFocus) {
+    $(backdropId).hidden = true;
+    if (!keepFocus && lastFocus && lastFocus.focus &&
+        lastFocus.offsetParent !== null) lastFocus.focus();
+  }
+  function trapTab(backdropId, ev) {
+    if (ev.key !== "Tab") return;
+    var focusables = $(backdropId).querySelectorAll(
+      "button, input, textarea, select, a[href], [tabindex]:not([tabindex='-1'])");
+    var list = Array.prototype.filter.call(focusables, function (n) { return !n.disabled && n.offsetParent !== null; });
+    if (!list.length) return;
+    var first = list[0], last = list[list.length - 1];
+    if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+    else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+  }
+  function openSettings() {
+    $("set-base-url").value = state.baseUrl;
+    $("set-virtual-key").value = virtualKey();
+    $("set-virtual-key").type = "password";
+    $("set-admin-token").value = adminToken();
+    $("set-admin-token").type = "password";
+    $("set-system-prompt").value = state.systemPrompt;
+    $("set-temperature").value = state.temperature;
+    $("temp-value").textContent = Number(state.temperature).toFixed(1);
+    $("settings-agent").checked = state.agentMode;
+    openDialog("settings-backdrop", "set-base-url");
+  }
+  function saveSettingsDialog() {
+    var baseUrl = L.normalizeBaseUrl($("set-base-url").value);
+    if (baseUrl === null) {
+      toast("Gateway base URL must be a plain http:// or https:// address " +
+            "(no user name, password, query or fragment). Nothing was saved.", true);
+      $("set-base-url").focus();
+      return;
+    }
+    state.baseUrl = baseUrl;
+    state.systemPrompt = $("set-system-prompt").value;
+    state.temperature = parseFloat($("set-temperature").value);
+    sessionSet(SS_KEY, $("set-virtual-key").value.trim());
+    sessionSet(SS_ADMIN, $("set-admin-token").value.trim());
+    saveSettings();
+    closeDialog("settings-backdrop");
+    toast("Settings saved.");
+    loadModels();
+    if (state.section !== "chat") PAGE_RENDERERS[state.section](true);
+  }
+  var SHORTCUTS = [
+    ["Alt+1 … Alt+8", "Switch section (Chat, Console, Studio, Telegram, News, Scanner, Pipeline, Skills)"],
+    ["← → ↑ ↓ on tabs", "Move between section tabs"],
+    ["Ctrl+Shift+N", "New chat"],
+    ["Enter", "Send message (Shift+Enter for a new line)"],
+    ["/", "Jump to the message box (in Chat)"],
+    ["Ctrl+/", "This shortcuts list"],
+    ["Esc", "Close menu or dialog"]
+  ];
+  function applyTheme() {
+    document.documentElement.setAttribute("data-theme", state.theme);
+    var light = state.theme === "light";
+    $("theme-toggle").setAttribute("aria-pressed", String(light));
+    $("theme-toggle").setAttribute("aria-label",
+      light ? "Switch to dark theme" : "Switch to light theme");
+    $("settings-theme").textContent =
+      light ? "Switch to dark" : "Switch to light";
+  }
+  function newChat() {
+    state.activeId = null;
+    renderHistory(); renderMessages();
+    closeOverlays();
+    showSection("chat", true);
+    $("input").focus();
+  }
+
+  function init() {
+    loadSettings();
+    applyTheme();
+    $("agent-toggle").checked = state.agentMode;
+    $("input").placeholder = t().placeholder;
+    $("model-search").placeholder = t().searchModels;
+    $("model-manual").placeholder = t().manualModel;
+    $("model-refresh").textContent = t().refreshModels;
+    $("version-label").textContent = t().version;
+    buildRail();
+    renderHistory(); renderMessages(); renderModelButton();
+    refreshSendState();
+    var start = sectionFromHash() || state.section || "chat";
+    showSection(start, false);
+    loadModels();
+
+    $("new-chat").addEventListener("click", newChat);
+    $("sidebar-toggle").addEventListener("click", function () {
+      var open = $("sidebar").classList.toggle("open");
+      this.setAttribute("aria-expanded", String(open));
+    });
+    $("activity-toggle").addEventListener("click", function () {
+      var open = $("activity-panel").classList.toggle("open");
+      this.setAttribute("aria-expanded", String(open));
+    });
+    $("activity-clear").addEventListener("click", function () {
+      $("activity-list").innerHTML = "";
+      $("activity-empty").hidden = false;
+    });
+    $("scroll-bottom").addEventListener("click", function () {
+      var box = $("messages");
+      box.scrollTop = box.scrollHeight;
+      updateScrollBtn();
+    });
+    var scrollRaf = null;
+    $("messages").addEventListener("scroll", function () {
+      if (scrollRaf) return;
+      scrollRaf = requestAnimationFrame(function () {
+        scrollRaf = null; updateScrollBtn();
+      });
+    }, { passive: true });
+
+    /* model picker + keyboard navigation */
+    $("model-button").addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      var menu = $("model-menu");
+      menu.hidden = !menu.hidden;
+      this.setAttribute("aria-expanded", String(!menu.hidden));
+      if (!menu.hidden) { renderModelGroups(); $("model-search").focus(); }
+    });
+    document.addEventListener("click", function (ev) {
+      if (!$("model-menu").hidden && !ev.target.closest(".model-picker")) closeModelMenu();
+    });
+    $("model-search").addEventListener("input", L.debounce(renderModelGroups, 80));
+    $("model-search").addEventListener("keydown", function (ev) {
+      var items = Array.prototype.slice.call($("model-groups").querySelectorAll(".model-item"));
+      if (!items.length) return;
+      var idx = items.findIndex(function (n) { return n.classList.contains("kbd-active"); });
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp" ||
+          ev.key === "Home" || ev.key === "End") {
+        ev.preventDefault();
+        idx = ev.key === "Home" ? 0
+          : ev.key === "End" ? items.length - 1
+          : ev.key === "ArrowDown" ? Math.min(idx + 1, items.length - 1)
+          : Math.max(idx - 1, 0);
+        items.forEach(function (n, i) { n.classList.toggle("kbd-active", i === idx); });
+        this.setAttribute("aria-activedescendant", items[idx].id);
+        items[idx].scrollIntoView({ block: "nearest" });
+      } else if (ev.key === "Enter" && idx >= 0) {
+        ev.preventDefault();
+        items[idx].click();
+      }
+    });
+    $("model-manual").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" && this.value.trim()) pickModel(this.value.trim());
+    });
+    $("model-refresh").addEventListener("click", function () {
+      var b = this;
+      if (!busyButton(b, "Refreshing…")) return;
+      loadModels().then(function () {
+        b.disabled = false; b.removeAttribute("aria-busy");
+        b.textContent = t().refreshModels;
+      });
+    });
+    $("agent-toggle").addEventListener("change", function () {
+      state.agentMode = this.checked;
+      saveSettings();
+      activity("", t().agentMode + ": " + (this.checked ? "on" : "off"), "");
+      toast("Agent mode " + (this.checked ? "on — the model may call browser tools." : "off."));
+    });
+    function toggleTheme() {
+      state.theme = state.theme === "dark" ? "light" : "dark";
+      saveSettings(); applyTheme();
+    }
+    $("theme-toggle").addEventListener("click", toggleTheme);
+    $("settings-theme").addEventListener("click", toggleTheme);
+    $("settings-agent").addEventListener("change", function () {
+      state.agentMode = this.checked;
+      $("agent-toggle").checked = this.checked;
+      saveSettings();
+    });
+
+    /* settings + shortcuts dialogs */
+    $("settings-open").addEventListener("click", openSettings);
+    $("settings-close").addEventListener("click", function () { closeDialog("settings-backdrop"); });
+    $("settings-cancel").addEventListener("click", function () { closeDialog("settings-backdrop"); });
+    $("settings-save").addEventListener("click", saveSettingsDialog);
+    $("settings-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === this) closeDialog("settings-backdrop");
+    });
+    $("settings-backdrop").addEventListener("keydown", function (ev) { trapTab("settings-backdrop", ev); });
+    $("set-temperature").addEventListener("input", function () {
+      $("temp-value").textContent = Number(this.value).toFixed(1);
+    });
+    [["key-eye", "set-virtual-key"], ["admin-eye", "set-admin-token"]].forEach(function (pair) {
+      $(pair[0]).addEventListener("click", function () {
+        var f = $(pair[1]);
+        var show = f.type === "password";
+        f.type = show ? "text" : "password";
+        this.setAttribute("aria-pressed", String(show));
+        this.setAttribute("aria-label",
+          (show ? "Hide " : "Show ") + (pair[1] === "set-admin-token" ? "admin token" : "virtual key"));
+        f.focus();
+      });
+    });
+    var dl = $("shortcut-list");
+    SHORTCUTS.forEach(function (pair) {
+      var dt = el("dt"); dt.appendChild(el("kbd", null, pair[0]));
+      dl.appendChild(dt);
+      dl.appendChild(el("dd", null, pair[1]));
+    });
+    $("shortcuts-open").addEventListener("click", function () {
+      openDialog("shortcuts-backdrop", "shortcuts-close");
+    });
+    $("settings-shortcuts").addEventListener("click", function () {
+      var opener = lastFocus; // settings opener, still the return target
+      closeDialog("settings-backdrop", true);
+      openDialog("shortcuts-backdrop", "shortcuts-close");
+      lastFocus = opener;
+    });
+    $("shortcuts-close").addEventListener("click", function () { closeDialog("shortcuts-backdrop"); });
+    $("shortcuts-backdrop").addEventListener("click", function (ev) {
+      if (ev.target === this) closeDialog("shortcuts-backdrop");
+    });
+    $("shortcuts-backdrop").addEventListener("keydown", function (ev) { trapTab("shortcuts-backdrop", ev); });
+
+    /* composer */
+    $("attach-btn").addEventListener("click", function () { $("file-input").click(); });
+    $("file-input").addEventListener("change", function () { addFiles(this.files); this.value = ""; });
+    $("input").addEventListener("paste", function (ev) {
+      var files = ev.clipboardData && ev.clipboardData.files;
+      if (files && files.length) { ev.preventDefault(); addFiles(files); }
+    });
+    var dragDepth = 0;
+    document.addEventListener("dragenter", function (ev) {
+      ev.preventDefault(); dragDepth++;
+      if (state.section === "chat") $("drop-overlay").hidden = false;
+    });
+    document.addEventListener("dragleave", function () {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (!dragDepth) $("drop-overlay").hidden = true;
+    });
+    document.addEventListener("dragover", function (ev) { ev.preventDefault(); });
+    document.addEventListener("drop", function (ev) {
+      ev.preventDefault();
+      dragDepth = 0; $("drop-overlay").hidden = true;
+      if (ev.dataTransfer && ev.dataTransfer.files.length) {
+        showSection("chat", true);
+        addFiles(ev.dataTransfer.files);
+      }
+    });
+    $("input").addEventListener("input", function () { autoGrow(); refreshSendState(); });
+    $("input").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); send(); }
+    });
+    $("send-btn").addEventListener("click", send);
+    $("stop-btn").addEventListener("click", function () { if (state.abort) state.abort.abort(); });
+    $("error-close").addEventListener("click", hideError);
+    $("error-retry").addEventListener("click", function () {
+      hideError();
+      var conv = state.conversations.find(function (c) {
+        return c.id === state.lastFailed;
+      }) || activeConv();
+      if (conv && !state.busy) {
+        state.activeId = conv.id;
+        renderHistory(); renderMessages();
+        runTurn(conv);
+      }
+    });
+
+    $("skip-link").addEventListener("click", function (ev) {
+      ev.preventDefault();
+      var panel = $("panel-" + state.section);
+      var head = panel && panel.querySelector("h2");
+      if (head) { head.tabIndex = -1; head.focus(); }
+      else $("panel-title").focus();
+    });
+    document.addEventListener("click", function (ev) {
+      if (window.innerWidth > 1180) return;
+      if (ev.target.closest("#sidebar, #activity-panel, " +
+          "#sidebar-toggle, #activity-toggle")) return;
+      closeOverlays();
+    });
+
+    /* global keys + hash routing */
+    document.addEventListener("keydown", function (ev) {
+      var typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) ||
+                   document.activeElement.isContentEditable;
+      if (ev.key === "Escape") {
+        closeModelMenu(true);
+        if (!$("settings-backdrop").hidden) closeDialog("settings-backdrop");
+        if (!$("shortcuts-backdrop").hidden) closeDialog("shortcuts-backdrop");
+        closeOverlays();
+        return;
+      }
+      if (ev.altKey && /^[1-8]$/.test(ev.key)) {
+        ev.preventDefault();
+        showSection(L.SECTIONS[Number(ev.key) - 1].id, true);
+        return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && (ev.key === "N" || ev.key === "n")) {
+        ev.preventDefault(); newChat(); return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "/") {
+        ev.preventDefault();
+        openDialog("shortcuts-backdrop", "shortcuts-close");
+        return;
+      }
+      if (ev.key === "/" && !typing && state.section === "chat") {
+        ev.preventDefault(); $("input").focus();
+      }
+    });
+    window.addEventListener("hashchange", function () {
+      var id = sectionFromHash();
+      if (id && id !== state.section) showSection(id, false);
+    });
+  }
+
+  if (document.readyState === "loading")
+    document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();

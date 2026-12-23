@@ -1,0 +1,171 @@
+$ CARGO_BUILD_JOBS=2 cargo build -p unified
+    = note: `#[warn(deprecated)]` on by default
+
+warning: `unified-news` (lib) generated 1 warning
+   Compiling unified v0.1.0 (/home/hatch/workspace/projects/unified-rust/crates/unified)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 25.38s
+PASS  server started and generated admin token
+$ curl -s -X GET http://127.0.0.1:18787/api/v1 -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"auth":"per-install admin token required (X-Unified-Token or Authorization:<redacted> Bearer<redacted> loopback Host and Origin gates apply exactly as for /admin/*","endpoints":[{"method":"GET","path":"/api/v1","screen":"dashboard"},{"method":"GET","path":"/api/v1/dashboard","screen":"dashboard"},{"method":"GET","path":"/api/v1/status","screen":"dashboard"},{"method":"GET","path":"/api/v1/models","screen":"models"},{"method":"GET","path":"/api/v1/providers","screen":"models"},{"method":"GET","path":"/api/v1/usage","screen":"usage"},{"method":"GET","path":"/api/v1/monitor/timeline","sc...[truncated]
+PASS  no secret in GET /api/v1
+PASS  GET /api/v1 envelope ok
+PASS  GET /api/v1: 18 endpoints listed
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/dashboard -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"bind":"127.0.0.1","cards":{"monitor":{"issues":"/api/v1/monitor/issues","timeline":"/api/v1/monitor/timeline"},"news":{"articles":3,"available":true,"feeds_configured":1},"orchestration":{"available":true,"saved_at_ms":1700000000000,"task_counts":{"blocked":0,"done":1,"failed":0,"pending":1,"running":1}},"scanner":{"checks":78,"last_report_available":true},"studio":{"invalid_project_files":1,"projects":1,"projects_dir_present":true,"queue":{"available":true,"cancelled":0,"done":0,"failed":1,"queued":1,"running":0},"templates":10},"telegram":{"open_report_cases":0,"pending_scam_flags"...[truncated]
+PASS  no secret in GET /api/v1/dashboard
+PASS  GET /api/v1/dashboard envelope ok
+PASS  GET /api/v1/dashboard: telegram card counts
+PASS  GET /api/v1/dashboard: news card
+PASS  GET /api/v1/dashboard: scanner card
+PASS  GET /api/v1/dashboard: studio card
+PASS  GET /api/v1/dashboard: orchestration card
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/status -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"bind":"127.0.0.1","port":18787,"sections":{"gateway":{"models_enabled":3,"providers":2,"providers_enabled":2,"role":"nexaroute","tls_enabled":false},"media":{"dispatchable":179,"role":"ali-studio","tools":179},"news":{"feeds_configured":1,"role":"afghanistan-news backend"},"orchestration":{"dag":true,"memory":true,"role":"matrix","verifier":true},"scanner":{"checks":78,"probes":["dns","tcp","http-banner","confidence"],"role":"mr-scanner core"},"telegram":{"role":"telegram management and automation (Bot API only)","token_configured":false,"token_env":"UNIFIED_TELEGRAM_BOT_TOKEN"},"web...[truncated]
+PASS  no secret in GET /api/v1/status
+PASS  GET /api/v1/status envelope ok
+PASS  GET /api/v1/status: sections present
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/models?limit=2&offset=0 -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"items":[{"capabilities":["chat"],"id":"echo-1","object":"model","owned_by":"builtin-echo"},{"capabilities":["chat"],"id":"model-a","object":"model","owned_by":"mock-openai"}],"providers_enabled":2,"providers_total":2},"meta":{"generated_at_ms":1797921719505,"pagination":{"has_more":true,"limit":2,"next_offset":2,"offset":0,"total":3},"version":"v0.1"},"ok":true}
+PASS  no secret in GET /api/v1/models?limit=2&offset=0
+PASS  GET /api/v1/models?limit=2&offset=0 envelope ok
+PASS  GET /api/v1/models?limit=2&offset=0: pagination meta
+PASS  GET /api/v1/models?limit=2&offset=0: items bounded
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/providers -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"enabled":2,"items":[{"api_key_env":null,"api_key_env_set":null,"base_url":"","breaker":{"consecutive_failures":0,"cooldown_until_ms":null,"failures":0,"last_error_code":null,"opens":0,"probes_in_flight":0,"state":"closed","successes":0},"enabled":true,"health":null,"id":"builtin-echo","kind":"echo","model_count":1,"models":["echo-1"],"priority":1000,"usage":null},{"api_key_env":"WAVE11_TEST_KEY","api_key_env_set":true,"base_url":"https://example.test/v1","breaker":{"consecutive_failures":0,"cooldown_until_ms":null,"failures":0,"last_error_code":null,"opens":0,"probes_in_flight":0,"st...[truncated]
+PASS  no secret in GET /api/v1/providers
+PASS  GET /api/v1/providers envelope ok
+PASS  GET /api/v1/providers: key env name only, set boolean
+PASS  GET /api/v1/providers: base_url scrubbed
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/usage -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"gateway_usage":[{"provider":"builtin-echo","usage":null},{"provider":"mock-openai","usage":null}],"ledger_endpoint":"/admin/ledger","live":{"by_model":[],"by_provider":[],"chat_failed":0,"chat_ok":0,"chat_requests":0,"completion_tokens":0,"last_chat_ms":null,"last_error":null,"prompt_tokens":0,"scope":"this serve process since start; responses carrying a usage object only","total_tokens":0,"usage_missing_responses":0,"usage_responses":0},"providers":{"enabled":2,"total":2},"scope":"this serve process since start; responses carrying a usage object only"},"meta":{"generated_at_ms":1797...[truncated]
+PASS  no secret in GET /api/v1/usage
+PASS  GET /api/v1/usage envelope ok
+PASS  GET /api/v1/usage: live totals present
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/monitor/timeline?limit=5 -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"items":[{"code":"api_monitor_timeline","correlation_id":"c110193-1797921719510-7","kind":"gateway","operation":"api_monitor_timeline","phase":"start","section":"gateway","seq":16,"ts_ms":1797921719511,"v":1},{"code":"api_usage","correlation_id":"c110193-1797921719509-6","details":{"http_status":200},"duration_ms":0,"kind":"gateway","operation":"api_usage","outcome":"ok","phase":"finish","section":"gateway","seq":15,"ts_ms":1797921719509,"v":1},{"code":"api_usage","correlation_id":"c110193-1797921719509-6","kind":"gateway","operation":"api_usage","phase":"start","section":"gateway","s...[truncated]
+PASS  no secret in GET /api/v1/monitor/timeline?limit=5
+PASS  GET /api/v1/monitor/timeline?limit=5 envelope ok
+PASS  GET /api/v1/monitor/timeline?limit=5: newest first items
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/monitor/timeline?section=news&limit=5 -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"items":[],"malformed_lines":0,"order":"newest_first","section_filter":"news"},"meta":{"generated_at_ms":1797921719514,"pagination":{"has_more":false,"limit":5,"next_offset":null,"offset":0,"total":0},"version":"v0.1"},"ok":true}
+PASS  no secret in GET /api/v1/monitor/timeline?section=news&limit=5
+PASS  GET /api/v1/monitor/timeline?section=news&limit=5 envelope ok
+PASS  GET /api/v1/monitor/timeline?section=news&limit=5: section filter
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/monitor/issues -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"counts":{"ignored":0,"open":0,"regressed":0,"resolved":0,"snoozed":0},"error_events":0,"items":[],"malformed_lines":0,"total_events":20,"truncated":false},"meta":{"generated_at_ms":1797921719515,"pagination":{"has_more":false,"limit":50,"next_offset":null,"offset":0,"total":0},"version":"v0.1"},"ok":true}
+PASS  no secret in GET /api/v1/monitor/issues
+PASS  GET /api/v1/monitor/issues envelope ok
+PASS  GET /api/v1/monitor/issues: issue counts present
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/telegram/status -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"boundaries":"lawful Bot-API-only management of own administered chats; no spam, no forced member adding, no mass/fake reporting, no artificial engagement, no private-data scraping; a ban is Telegram's decision and is never guaranteed","cases":[],"chats":[{"automation_enabled":false,"capability_notes":["Bot cannot delete messages in this chat (grant 'Delete messages').","Bot cannot restrict or ban members in this chat (grant 'Ban users')."],"chat_id":-1001,"chat_type":"supergroup","dry_run":true,"member_count":12,"title":"Test Group","username":null}],"official_route_guidance":"Submit...[truncated]
+PASS  no secret in GET /api/v1/telegram/status
+PASS  GET /api/v1/telegram/status envelope ok
+PASS  GET /api/v1/telegram/status: counts + no store path
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/telegram/review-queue -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"counts":{"open_report_cases":0,"pending_scam_flags":1,"registered_chats":1,"report_cases":0,"review_items":1},"items":[{"chat_id":-1001,"message_id":55,"rules":["gift_card_payment"],"score":30,"sender_id":777,"state":"pending"}],"note":"ids, rules and score only; message text is never stored here and nothing auto-reports","store_error":null},"meta":{"generated_at_ms":1797921719518,"pagination":{"has_more":false,"limit":50,"next_offset":null,"offset":0,"total":1},"version":"v0.1"},"ok":true}
+PASS  no secret in GET /api/v1/telegram/review-queue
+PASS  GET /api/v1/telegram/review-queue envelope ok
+PASS  GET /api/v1/telegram/review-queue: review item, ids/rules only
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/news/headlines?limit=2 -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"available":true,"feeds_configured":1,"items":[{"category":{"displayNames":{"en":"Sports"},"id":"sports","name":"Sports"},"cluster":{"coverageCount":1,"id":"cluster-3","sourceCount":1},"discoveredAt":"2023-11-14T22:18:20Z","extractionMethod":null,"fullTextWordCount":0,"id":"art-3","imageUrl":null,"isBreaking":false,"language":"en","opportunity":null,"originalUrl":"https://example.test/news/3","province":null,"publishedAt":"2023-11-14T22:18:20Z","reviewState":"published","source":{"enabled":true,"id":"src-test","name":"Test Source","transparencyLabel":"Test Source","trustWeight":3,"typ...[truncated]
+PASS  no secret in GET /api/v1/news/headlines?limit=2
+PASS  GET /api/v1/news/headlines?limit=2 envelope ok
+PASS  GET /api/v1/news/headlines?limit=2: headlines paginated newest first
+PASS  GET /api/v1/news/headlines?limit=2: no full text in list
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/news/headlines?category=economy -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"available":true,"feeds_configured":1,"items":[{"category":{"displayNames":{"en":"Economy"},"id":"economy","name":"Economy"},"cluster":{"coverageCount":1,"id":"cluster-1","sourceCount":1},"discoveredAt":"2023-11-14T22:15:00Z","extractionMethod":null,"fullTextWordCount":0,"id":"art-1","imageUrl":null,"isBreaking":false,"language":"en","opportunity":null,"originalUrl":"https://example.test/news/1","province":null,"publishedAt":"2023-11-14T22:15:00Z","reviewState":"published","source":{"enabled":true,"id":"src-test","name":"Test Source","transparencyLabel":"Test Source","trustWeight":3,"...[truncated]
+PASS  no secret in GET /api/v1/news/headlines?category=economy
+PASS  GET /api/v1/news/headlines?category=economy envelope ok
+PASS  GET /api/v1/news/headlines?category=economy: category filter
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/news/search?q=kabul%20market -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"available":true,"feeds_configured":1,"items":[{"category":{"displayNames":{"en":"Economy"},"id":"economy","name":"Economy"},"cluster":{"coverageCount":1,"id":"cluster-1","sourceCount":1},"discoveredAt":"2023-11-14T22:15:00Z","extractionMethod":null,"fullTextWordCount":0,"id":"art-1","imageUrl":null,"isBreaking":false,"language":"en","opportunity":null,"originalUrl":"https://example.test/news/1","province":null,"publishedAt":"2023-11-14T22:15:00Z","reviewState":"published","source":{"enabled":true,"id":"src-test","name":"Test Source","transparencyLabel":"Test Source","trustWeight":3,"...[truncated]
+PASS  no secret in GET /api/v1/news/search?q=kabul%20market
+PASS  GET /api/v1/news/search?q=kabul%20market envelope ok
+PASS  GET /api/v1/news/search?q=kabul%20market: search token-AND
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/scanner/checks?category=headers&limit=3 -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"catalog_total":78,"items":[{"base_confidence":0.95,"category":"headers","default_severity":"high","id":"headers.hsts","mr_scanner_plugin":"securityheader","remediation":"Send HSTS with max-age >= 31536000 and includeSubDomains on HTTPS.","title":"Missing/weak Strict-Transport-Security"},{"base_confidence":0.95,"category":"headers","default_severity":"high","id":"headers.csp","mr_scanner_plugin":"securityheader","remediation":"Add a CSP without 'unsafe-inline'/'unsafe-eval' or wildcard script sources.","title":"Missing/weak Content-Security-Policy"},{"base_confidence":0.95,"category":...[truncated]
+PASS  no secret in GET /api/v1/scanner/checks?category=headers&limit=3
+PASS  GET /api/v1/scanner/checks?category=headers&limit=3 envelope ok
+PASS  GET /api/v1/scanner/checks?category=headers&limit=3: checks filtered+paginated
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/scanner/last-report -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"available":true,"report":{"counts":{"high":1,"info":0,"low":0,"medium":1},"findings":[{"check_id":"headers.hsts","evidence":"token=<redacted>","severity":"high"},{"check_id":"headers.csp","evidence":"missing","severity":"medium"}],"host":"example.test","risk_score":42,"schema_version":1},"truncated":false},"meta":{"generated_at_ms":1797921719526,"version":"v0.1"},"ok":true}
+PASS  no secret in GET /api/v1/scanner/last-report
+PASS  GET /api/v1/scanner/last-report envelope ok
+PASS  GET /api/v1/scanner/last-report: report available
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/studio/projects -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"available":true,"invalid_project_files":1,"items":[{"audio_tracks":0,"duration_secs":3.0,"id":"demo","language":"en","name":"Demo Project","scenes":1,"subtitle_tracks":0,"valid":true,"validation_problems":0}],"note":"projects are read from data_dir/studio/projects/*.json (StudioProject shape); narration text is not included in list responses"},"meta":{"generated_at_ms":1797921719528,"pagination":{"has_more":false,"limit":50,"next_offset":null,"offset":0,"total":1},"version":"v0.1"},"ok":true}
+PASS  no secret in GET /api/v1/studio/projects
+PASS  GET /api/v1/studio/projects envelope ok
+PASS  GET /api/v1/studio/projects: project summary, broken counted, no narration
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/studio/templates -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"categories":["education","entertainment","marketing","news","social","talk"],"items":[{"category":"news","default_preset_id":"youtube-1080","description":"Headline intro, report scenes, closing card for a news segment.","id":"news","intro_title":"News","name":"News report","outro_title":"End of report","palette":["#0b1e3a","#12325e","#0e2a4a","#163a66"],"preview":{"accent":"#163a66","aspect_ratio":1.7777777777777777,"background":"#0b1e3a","caption_safe_zone_fraction":0.18,"height":1080,"layout":"landscape","subtitle":"News report","title":"News","width":1920},"scene_hints":["Lead wit...[truncated]
+PASS  no secret in GET /api/v1/studio/templates
+PASS  GET /api/v1/studio/templates envelope ok
+PASS  GET /api/v1/studio/templates: templates + presets
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/studio/queue -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"available":true,"counts":{"cancelled":0,"done":0,"failed":1,"queued":1,"running":0},"items":[{"error":null,"id":"job-1","output_file":"out.mp4","preset_id":"youtube-1080","priority":5,"progress_percent":null,"project_name":"Demo Project","stage":null,"status":"queued","template_id":null},{"error":"encoder missing","id":"job-2","output_file":"out2.mp4","preset_id":"shorts-1080","priority":1,"progress_percent":null,"project_name":"Demo Project","stage":null,"status":"failed","template_id":null}]},"meta":{"generated_at_ms":1797921719534,"pagination":{"has_more":false,"limit":50,"next_of...[truncated]
+PASS  no secret in GET /api/v1/studio/queue
+PASS  GET /api/v1/studio/queue envelope ok
+PASS  GET /api/v1/studio/queue: queue counts, basename only
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/orchestration/runs -H 'X-Unified-Token: <redacted>'
+HTTP 200 {"data":{"available":true,"items":[{"cause_code":null,"depends_on":[],"id":"plan","result_preview":"planned","status":"Done","title":"Plan the work"},{"cause_code":null,"depends_on":["plan"],"id":"build","result_preview":null,"status":"Running","title":"Build it"},{"cause_code":null,"depends_on":["build"],"id":"check","result_preview":null,"status":"Pending","title":"Check it"}],"note":"items are the saved checkpoint tasks; result text is preview-truncated","run":{"generation":3,"id":"checkpoint-3","integrity_ok":true,"saved_at_ms":1700000000000,"task_counts":{"blocked":0,"done":1,"failed":0,"...[truncated]
+PASS  no secret in GET /api/v1/orchestration/runs
+PASS  GET /api/v1/orchestration/runs envelope ok
+PASS  GET /api/v1/orchestration/runs: run + tasks
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/dashboard
+HTTP 401 {"error":{"code":"ADMIN_TOKEN_REQUIRED","message":"screen APIs require the per-install token: send header X-Unified-Token (get it with: unified admin-token show)"},"meta":{"generated_at_ms":1797921719541,"version":"v0.1"},"ok":false}
+PASS  no secret in GET /api/v1/dashboard
+PASS  no token -> 401 envelope
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/dashboard -H {'X-Unified-Token': 'wrong-token'}
+HTTP 401 {"error":{"code":"ADMIN_TOKEN_REQUIRED","message":"screen APIs require the per-install token: send header X-Unified-Token (get it with: unified admin-token show)"},"meta":{"generated_at_ms":1797921719559,"version":"v0.1"},"ok":false}
+PASS  no secret in GET /api/v1/dashboard
+PASS  wrong token -> 401 envelope
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/dashboard -H 'X-Unified-Token: <redacted>' -H {'Host': 'evil.example.com'}
+HTTP 403 {"error":{"code":"HOST_NOT_LOOPBACK","message":"Host header must be loopback (localhost, 127.0.0.1 or [::1]); use http://127.0.0.1:<port>/console"},"meta":{"generated_at_ms":1797921719573,"version":"v0.1"},"ok":false}
+PASS  no secret in GET /api/v1/dashboard
+PASS  non-loopback Host -> 403 envelope
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/dashboard -H 'X-Unified-Token: <redacted>' -H {'Origin': 'https://evil.example.com'}
+HTTP 403 {"error":{"code":"ORIGIN_NOT_LOOPBACK","message":"cross-site Origin is not allowed for console/admin; open the console directly on 127.0.0.1/localhost"},"meta":{"generated_at_ms":1797921719588,"version":"v0.1"},"ok":false}
+PASS  no secret in GET /api/v1/dashboard
+PASS  cross-site Origin -> 403 envelope
+$ curl -s -X POST http://127.0.0.1:18787/api/v1/dashboard -H 'X-Unified-Token: <redacted>'
+HTTP 405 {"error":{"code":"METHOD_NOT_ALLOWED","message":"screen APIs are read-only; use GET"},"meta":{"generated_at_ms":1797921719602,"version":"v0.1"},"ok":false}
+PASS  no secret in POST /api/v1/dashboard
+PASS  POST -> 405 envelope
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/no-such-screen -H 'X-Unified-Token: <redacted>'
+HTTP 404 {"error":{"code":"NO_API_ROUTE","message":"no such API route; index: GET /api/v1"},"meta":{"generated_at_ms":1797921719616,"version":"v0.1"},"ok":false}
+PASS  no secret in GET /api/v1/no-such-screen
+PASS  unknown route -> 404 envelope
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/models?limit=0 -H 'X-Unified-Token: <redacted>'
+HTTP 400 {"error":{"code":"INVALID_PAGINATION","message":"limit must be 1..=200 and offset 0..=100000"},"meta":{"generated_at_ms":1797921719631,"version":"v0.1"},"ok":false}
+PASS  no secret in GET /api/v1/models?limit=0
+PASS  limit=0 -> 400
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/models?limit=999 -H 'X-Unified-Token: <redacted>'
+HTTP 400 {"error":{"code":"INVALID_PAGINATION","message":"limit must be 1..=200 and offset 0..=100000"},"meta":{"generated_at_ms":1797921719646,"version":"v0.1"},"ok":false}
+PASS  no secret in GET /api/v1/models?limit=999
+PASS  limit=999 -> 400
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/news/search -H 'X-Unified-Token: <redacted>'
+HTTP 400 {"error":{"code":"INVALID_QUERY","message":"q is required (min length 2)"},"meta":{"generated_at_ms":1797921719660,"version":"v0.1"},"ok":false}
+PASS  no secret in GET /api/v1/news/search
+PASS  search without q -> 400
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/scanner/checks?category=nope -H 'X-Unified-Token: <redacted>'
+HTTP 400 {"error":{"code":"INVALID_QUERY","message":"category must be one of: headers, tls, dns, ports, cookies, watch"},"meta":{"generated_at_ms":1797921719675,"version":"v0.1"},"ok":false}
+PASS  no secret in GET /api/v1/scanner/checks?category=nope
+PASS  bad category -> 400
+$ curl -s -X GET http://127.0.0.1:18787/api/v1/monitor/timeline?limit=200&offset=900 -H 'X-Unified-Token: <redacted>'
+HTTP 400 {"error":{"code":"WINDOW_TOO_LARGE","message":"timeline window offset+limit must be at most 1000; filter by section for older events"},"meta":{"generated_at_ms":1797921719691,"version":"v0.1"},"ok":false}
+PASS  no secret in GET /api/v1/monitor/timeline?limit=200&offset=900
+PASS  timeline window too large -> 400
+bugs.jsonl lines: 65
+PASS  monitor recorded api_dashboard
+PASS  monitor recorded api_news_search
+PASS  monitor recorded api_scanner_checks
+PASS  monitor recorded api_studio_queue
+PASS  monitor recorded api_orchestration_runs
+PASS  monitor recorded api_telegram_review_queue
+PASS  monitor recorded api_unknown_route
+PASS  no secret/token/search text in monitor
+by_route templates: ['GET /api/v1', 'GET /api/v1/<unknown>', 'GET /api/v1/dashboard', 'GET /api/v1/models', 'GET /api/v1/monitor/issues', 'GET /api/v1/monitor/timeline', 'GET /api/v1/news/headlines', 'GET /api/v1/news/search', 'GET /api/v1/orchestration/runs', 'GET /api/v1/providers', 'GET /api/v1/scanner/checks', 'GET /api/v1/scanner/last-report', 'GET /api/v1/status', 'GET /api/v1/studio/projects', 'GET /api/v1/studio/queue', 'GET /api/v1/studio/templates', 'GET /api/v1/telegram/review-queue', 'GET /api/v1/telegram/status', 'GET /api/v1/usage', 'POST /api/v1/dashboard']
+PASS  route-template bucketing for api routes
+
+99/99 checks passed

@@ -1,0 +1,29 @@
+[package]
+name = "wave10-agent-e2e"
+version = "0.1.0"
+edition = "2021"
+description = "Wave-10 agent capability end-to-end proof harness (fixture model, real gateway + orchestration paths)"
+
+# Standalone crate inside tests-live/: deliberately detached from the
+# unified workspace so this lane edits no workspace manifest. It depends
+# on the real section crates by path.
+[workspace]
+
+[dependencies]
+serde_json = "1"
+# Finding (wave-10 lane 2): unified-gateway uses tokio::select! in
+# tls.rs but does not declare tokio's "macros" feature; inside the
+# workspace, feature unification from sibling crates masks it, and a
+# standalone build of the gateway crate fails with E0433. The harness
+# enables the feature here (it does not use tokio itself) so the real
+# gateway code compiles unmodified. Fix belongs in crates/gateway.
+tokio = { version = "1", default-features = false, features = ["macros"] }
+unified-core = { path = "../../../crates/core" }
+unified-gateway = { path = "../../../crates/gateway" }
+unified-orchestration = { path = "../../../crates/orchestration" }
+
+# /tmp is a 512 MB tmpfs shared by parallel lanes: keep artifacts slim.
+[profile.dev]
+debug = 0
+incremental = false
+codegen-units = 1
