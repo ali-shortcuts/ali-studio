@@ -22,7 +22,7 @@ fn wave16_capability_counts_are_honest() {
     assert_eq!(present.engine_driven_rows, 9);
     assert_eq!(present.engine_absent_unproven_rows, 0);
     assert_eq!(absent.engines_used_by_crate, 3);
-    assert_eq!(absent.known_engines_inventoried, 9);
+    assert_eq!(absent.known_engines_inventoried, 10);
     // Roadmap: wave-16 timeline work is done-native, codecs are not.
     assert!(conversion_roadmap().iter().any(|r| {
         r.capability.contains("Timeline interchange")

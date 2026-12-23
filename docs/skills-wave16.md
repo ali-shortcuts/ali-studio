@@ -40,7 +40,7 @@ Engines counted by `unified_engines::inventory::counts`
 native rows 13 -> 16 (+3 timeline rows), FFmpeg engine-driven
 rows 8 (unchanged), Blender row 1 engine-absent-unproven
 (unchanged; no blender binary on this machine, rendering
-unproven). Known engines inventoried 9, used by the crate 3
+unproven). Known engines inventoried 10 (incl. licence-gated Remotion, never invoked), used by the crate 3
 (ffmpeg, ffprobe, blender - subprocess only, never linked).
 
 ## Converted engine-driven -> native (40)
