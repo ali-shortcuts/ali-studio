@@ -226,7 +226,7 @@ mod tests {
     fn full_happy_path() {
         let mut p = project_with_clip();
         let mut subs = SubtitleTrack::new();
-        subs.add(SubtitleLine::new(0, 2000, "سلام", false).unwrap()).unwrap();
+        subs.add(SubtitleLine::new(0, 2000, "\u{633}\u{644}\u{627}\u{645}", false).unwrap()).unwrap();
         p.add_subtitles(subs).unwrap();
         assert!(!p.review(7).unwrap());
         assert!(p.review(9).unwrap());

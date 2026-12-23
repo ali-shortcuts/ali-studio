@@ -103,11 +103,11 @@ mod tests {
     #[test]
     fn srt_round_trip_shape() {
         let mut track = SubtitleTrack::new();
-        track.add(SubtitleLine::new(1000, 2500, "سلام", false).unwrap()).unwrap();
-        track.add(SubtitleLine::new(3000, 4500, "خداحافظ", false).unwrap()).unwrap();
+        track.add(SubtitleLine::new(1000, 2500, "\u{633}\u{644}\u{627}\u{645}", false).unwrap()).unwrap();
+        track.add(SubtitleLine::new(3000, 4500, "\u{62e}\u{62f}\u{627}\u{62d}\u{627}\u{641}\u{638}", false).unwrap()).unwrap();
         let srt = track.to_srt();
         assert!(srt.contains("00:00:01,000 --> 00:00:02,500"));
-        assert!(srt.contains("سلام"));
+        assert!(srt.contains("\u{633}\u{644}\u{627}\u{645}"));
         assert_eq!(track.lines[0].timing, "rough");
     }
 
