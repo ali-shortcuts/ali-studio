@@ -19,7 +19,8 @@ pub mod tls;
 pub mod watch;
 
 use serde::Serialize;
-use std::io::{Read, Write};
+#[cfg(test)]
+use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -142,15 +143,9 @@ pub(crate) fn probe_port_detailed(
     };
     match unified_core::net::connect_timeout(&sock, timeout) {
         Ok(mut stream) => {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
-            // HTTP probe for web ports; passive banner read otherwise.
-            if port == 80 || port == 8080 {
-                let _ = stream.write_all(b"HEAD / HTTP/1.0\r\n\r\n");
-            }
-            let mut buf = [0u8; 256];
-            let banner = stream.read(&mut buf).ok()
-                .filter(|n| *n > 0)
-                .map(|n| String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string());
+            // Passive-first banner grab (HEAD only on a silent web
+            // port), reassembled across segments; see portscan.
+            let banner = portscan::grab_banner(&mut stream, port, Duration::from_millis(600));
             (PortResult { port, open: true, banner, latency_ms: started.elapsed().as_millis() }, None)
         }
         Err(e) => {
