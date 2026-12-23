@@ -1,0 +1,19 @@
+[package]
+name = "unified-telegram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Telegram section core (TMA absorbed natively): lawful Bot-API-only group/channel management, analytics, automation, anti-spam, evidence-based Reporting Center"
+
+[lib]
+name = "unified_telegram"
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+unified-core = { path = "../core" }
+# Real Bot API transport: HTTPS to api.telegram.org via rustls with
+# public web roots, same stack as the news crate. No OpenSSL.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
