@@ -217,7 +217,12 @@ jobs:
           & .\dist\windows\unified.exe doctor
           $code = $LASTEXITCODE
           Write-Host "doctor exit: $code (0=all pass, 1=warnings only, 2=failures)"
-          if ($code -gt 1) { exit $code }
+          if ($code -notin 0, 1) {
+            Write-Error "doctor reported failures or could not run"
+            exit $code
+          }
+          Write-Host "doctor smoke OK (warnings, if any, are accepted)"
+          exit 0
 
       - name: English-only gate (shipped surfaces + Windows artifacts)
         shell: pwsh
