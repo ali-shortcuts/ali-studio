@@ -10,8 +10,10 @@
 //!    *timed out / filtered* on Windows while Linux reported it
 //!    refused instantly. [`connect_timeout`] disables SYN
 //!    retransmissions for loopback targets on Windows
-//!    (`SIO_TCP_INITIAL_RTO` with `MaxSynRetransmissions = 0`, the
-//!    same approach libuv uses), so refusal arrives immediately and
+//!    (`SIO_TCP_INITIAL_RTO` with the
+//!    `TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS` sentinel, 254 — note
+//!    0 means *default*, not none — the same approach libuv uses),
+//!    so refusal arrives immediately and
 //!    the caller's timeout means the same thing on every platform.
 //!    Non-loopback targets keep the OS retransmission behaviour: on
 //!    a real network a lost SYN is a real possibility, and disabling
@@ -30,6 +32,17 @@
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
+
+/// `TCP_INITIAL_RTO_DEFAULT_RTT` (mstcpip.h): system default RTT.
+/// (65535 is `TCP_INITIAL_RTO_UNSPECIFIED_RTT`.)
+#[cfg(windows)]
+const TCP_INITIAL_RTO_DEFAULT_RTT: u16 = 0;
+/// `TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS` (mstcpip.h). This is a
+/// sentinel, not a count: 0 = default retransmissions, 255 =
+/// unspecified, 254 = none. Passing 0 leaves the ~2 s Windows
+/// loopback refusal stall fully in place.
+#[cfg(windows)]
+const TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS: u8 = 254;
 
 /// Platform-independent class of a network I/O failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,10 +255,14 @@ mod win {
 
     #[repr(C)]
     struct TcpInitialRtoParameters {
-        /// TCP_INITIAL_RTO_UNSPECIFIED_RTT: keep the system RTO.
+        /// TCP_INITIAL_RTO_DEFAULT_RTT (0): keep the system RTO.
         rtt: u16,
-        /// TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS.
+        /// TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS (254, a sentinel;
+        /// 0 would mean the default retransmission count).
         max_syn_retransmissions: u8,
+        /// Explicit padding to the C struct's 4-byte size, zeroed
+        /// like libuv's memset instead of left as garbage.
+        reserved: u8,
     }
 
     #[repr(C)]
@@ -372,8 +389,10 @@ mod win {
             // Best-effort (Windows 10 1703+): if the ioctl is
             // refused the connect still works, only slower.
             let params = TcpInitialRtoParameters {
-                rtt: u16::MAX,
-                max_syn_retransmissions: 0,
+                rtt: super::TCP_INITIAL_RTO_DEFAULT_RTT,
+                max_syn_retransmissions:
+                    super::TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS,
+                reserved: 0,
             };
             let mut returned: u32 = 0;
             let _ = WSAIoctl(
