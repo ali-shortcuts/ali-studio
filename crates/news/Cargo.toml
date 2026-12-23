@@ -1,0 +1,16 @@
+[package]
+name = "unified-news"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+unified-core = { path = "../core" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+serde_json.workspace = true
+unified-core = { path = "../core" }
