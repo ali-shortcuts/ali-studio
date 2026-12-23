@@ -273,6 +273,7 @@ fn scan_ports_inner(
             ports.len()
         ));
     }
+    let host = crate::validate_host(host)?;
     let resolved: Vec<String> = (host, 80)
         .to_socket_addrs()
         .map_err(|e| format!("dns {host}: {e}"))?

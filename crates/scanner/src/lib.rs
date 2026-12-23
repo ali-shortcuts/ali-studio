@@ -65,9 +65,22 @@ pub(crate) fn resolve_monitored(
     result
 }
 
+/// Reject an empty/whitespace host before resolution: on Windows
+/// `("", 80).to_socket_addrs()` resolves to localhost, which would
+/// silently scan the local machine instead of failing validation
+/// (Linux errors, so this also keeps platforms consistent).
+pub(crate) fn validate_host(host: &str) -> Result<&str, String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("dns: host is required".into());
+    }
+    Ok(host)
+}
+
 /// Resolve without recording (callers that record their own particle,
 /// e.g. the host audit fallback, use this to avoid double events).
 pub(crate) fn resolve_inner(host: &str) -> Result<Vec<String>, String> {
+    let host = validate_host(host)?;
     let addrs: Vec<String> = (host, 80).to_socket_addrs()
         .map_err(|e| format!("dns {host}: {e}"))?
         .map(|a| a.ip().to_string()).collect();
@@ -236,6 +249,16 @@ pub(crate) fn scan_monitored(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_host_never_resolves_to_localhost() {
+        // Windows resolves "" to localhost; validation must reject
+        // empty/whitespace hosts on every platform (admin /admin/scan
+        // with an empty body must stay 422, never scan localhost).
+        for host in ["", " ", "\t\n"] {
+            assert!(resolve_inner(host).is_err(), "{host:?}");
+            assert!(scan(host, &[80]).is_err(), "{host:?}");
+        }
+    }
     #[test]
     fn confidence_math() {
         let open = vec![PortResult { port: 80, open: true, banner: Some("HTTP".into()), latency_ms: 1 }];
