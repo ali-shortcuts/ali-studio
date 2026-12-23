@@ -166,7 +166,13 @@ pub fn candidates(name: &str, env_override_var: &str) -> Vec<(PathBuf, EngineSou
     let exe_name = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     if let Some(p) = std::env::var_os(env_override_var) {
         if !p.is_empty() {
-            out.push((PathBuf::from(p), EngineSource::EnvOverride));
+            let p = PathBuf::from(p);
+            out.push((p.clone(), EngineSource::EnvOverride));
+            // Windows users commonly set the override without the
+            // .exe suffix; accept that spelling too.
+            if cfg!(windows) && p.extension().is_none() {
+                out.push((p.with_extension("exe"), EngineSource::EnvOverride));
+            }
         }
     }
     if let Some(dir) = std::env::var_os("UNIFIED_ENGINES_DIR") {
@@ -199,7 +205,9 @@ fn locate(name: &str, env_override_var: &str) -> (Option<(PathBuf, EngineSource)
 /// PATH lookup without shelling out to `which` (Windows-safe).
 pub fn find_on_path(program: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".bat", ".cmd"] } else { &[""] };
+    // .exe only on Windows: .bat/.cmd are shell scripts, not directly
+    // spawnable engine binaries, and this crate never runs a shell.
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
     for dir in std::env::split_paths(&path_var) {
         for ext in exts {
             let cand = dir.join(format!("{program}{ext}"));
@@ -239,9 +247,18 @@ pub fn parse_version_token(line: &str) -> Option<String> {
 }
 
 /// Encoders/filters this crate's jobs rely on; probed by name.
-const FFMPEG_ENCODERS: &[&str] = &["libx264", "libx265", "aac", "libmp3lame", "libopus", "mjpeg", "png"];
+const FFMPEG_ENCODERS: &[&str] = &[
+    "libx264", "libx265", "aac", "libmp3lame", "libopus", "mjpeg", "png",
+    "libvpx-vp9", "libsvtav1", "rawvideo", "pcm_s16le",
+];
 const FFMPEG_FILTERS: &[&str] = &[
     "subtitles", "ass", "loudnorm", "amix", "sidechaincompress", "scale", "concat", "drawtext",
+    // Wave 17: probed so native_media::route can label the fallback
+    // precisely (minterpolate presence is reported even though the
+    // native interpolation path is preferred).
+    "minterpolate", "xfade", "overlay", "crop", "fps", "eq", "hue", "boxblur",
+    "unsharp", "drawbox", "acrossfade", "atempo", "aresample", "aecho",
+    "equalizer", "pan", "trim", "setpts", "hstack", "vstack", "blend",
 ];
 
 /// Parse `ffmpeg -encoders` / `-filters` listings into the subset of

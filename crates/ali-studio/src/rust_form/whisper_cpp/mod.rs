@@ -172,15 +172,10 @@ pub fn locate_binary(explicit: Option<&Path>) -> Result<PathBuf> {
             p.display()
         )));
     }
-    // PATH lookup without spawning a shell: try `which` semantics by
-    // hand over PATH entries.
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in path_var.split(':') {
-            let cand = Path::new(dir).join("whisper-cli");
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
+    // PATH lookup without spawning a shell (split_paths handles the
+    // Windows `;` separator and drive colons; .exe suffix included).
+    if let Some(cand) = crate::driver_common::find_on_path("whisper-cli") {
+        return Ok(cand);
     }
     Err(DriverError::MissingTool("whisper-cli not found: set ALI_STUDIO_WHISPER_CPP or build whisper.cpp (cmake -B build && cmake --build build -j --config Release)".to_string(),
     ))

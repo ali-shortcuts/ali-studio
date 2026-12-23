@@ -1703,12 +1703,8 @@ impl RealRenderFields {
             let body: String = parts
                 .iter()
                 .map(|p| {
-                    format!(
-                        "file '{}'\n",
-                        p.canonicalize()
-                            .unwrap_or_else(|_| p.clone())
-                            .to_string_lossy()
-                            .replace('\'', "'\\''")
+                    crate::driver_common::ffmpeg_concat_entry(
+                        &p.canonicalize().unwrap_or_else(|_| p.clone()),
                     )
                 })
                 .collect();

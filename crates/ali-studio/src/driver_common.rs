@@ -360,6 +360,117 @@ pub fn check_input_output(
     Ok(())
 }
 
+
+/// Locate a program on PATH without a shell, honouring the Windows
+/// executable suffixes (.exe/.cmd/.bat) and `;` PATH separator via
+/// `split_paths`. Returns the full path when found.
+pub fn find_on_path(name: &str) -> Option<std::path::PathBuf> {
+    if name.contains('/') || name.contains('\\') {
+        let p = std::path::PathBuf::from(name);
+        return p.is_file().then_some(p);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
+    for dir in std::env::split_paths(&path_var) {
+        for ext in exts {
+            let cand = dir.join(format!("{name}{ext}"));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a tool: explicit env var first, then PATH lookup over the
+/// candidate names, else the bare first name (spawn will report
+/// missing_tool honestly). Never a hard-coded OS-specific path.
+pub fn resolve_tool(env_var: &str, names: &[&str]) -> std::path::PathBuf {
+    if let Ok(v) = std::env::var(env_var) {
+        if !v.trim().is_empty() {
+            return std::path::PathBuf::from(v);
+        }
+    }
+    for name in names {
+        if let Some(p) = find_on_path(name) {
+            return p;
+        }
+    }
+    std::path::PathBuf::from(names.first().copied().unwrap_or(""))
+}
+
+/// Strip the Windows verbatim prefix (`\\?\C:\...` / `\\?\UNC\...`)
+/// that `canonicalize` produces; most external tools (ffmpeg, Chrome)
+/// do not understand it.
+pub fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// One `file '<path>'` line for an ffmpeg concat-demuxer list, with
+/// Windows paths normalised (verbatim prefix stripped, backslashes
+/// to forward slashes so they are not escape characters).
+pub fn ffmpeg_concat_entry(path: &std::path::Path) -> String {
+    let norm = strip_verbatim_prefix(&path.to_string_lossy()).replace('\\', "/");
+    format!("file '{}'\n", norm.replace('\'', "'\\''"))
+}
+
+/// `file://` URL for a local path on any platform: verbatim prefix
+/// stripped, backslashes converted, drive paths get the third slash,
+/// and URL-unsafe bytes percent-encoded.
+pub fn file_url(path: &std::path::Path) -> String {
+    let norm = strip_verbatim_prefix(&path.to_string_lossy()).replace('\\', "/");
+    let mut out = String::from("file://");
+    if !norm.starts_with('/') {
+        out.push('/');
+    }
+    for b in norm.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'.' | b'-' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The Python interpreter program name for this platform. Native
+/// Windows installs provide `python.exe`/`py.exe`, not `python3`
+/// (which may be the Microsoft Store stub). Env override wins.
+pub fn python_program() -> String {
+    if let Ok(v) = std::env::var("ALI_STUDIO_PYTHON") {
+        if !v.trim().is_empty() {
+            return v;
+        }
+    }
+    if cfg!(windows) {
+        for name in ["python", "py"] {
+            if find_on_path(name).is_some() {
+                return name.to_string();
+            }
+        }
+        "python".to_string()
+    } else {
+        "python3".to_string()
+    }
+}
+
+/// Path inside a Python venv: `Scripts\<name>.exe` on Windows,
+/// `bin/<name>` elsewhere.
+pub fn venv_program(venv_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    if cfg!(windows) {
+        venv_dir.join("Scripts").join(format!("{name}.exe"))
+    } else {
+        venv_dir.join("bin").join(name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,10 +486,54 @@ mod tests {
         assert_eq!(DriverError::Unsupported("x".into()).mcp_kind(), "unsupported");
     }
 
+    /// Cross-platform slow child: re-execute the test binary with a
+    /// marker instead of Unix-only `sleep` (absent on Windows).
+    #[test]
+    fn child_sleep_helper() {
+        if std::env::args().any(|a| a == "--ali-studio-child-sleep") {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
     #[test]
     fn timeout_kills_a_slow_child() {
-        let err = run_with_timeout("sleep", &["30".into()], None, 1, None).unwrap_err();
+        let exe = std::env::current_exe().expect("test binary path");
+        let err = run_with_timeout(
+            &exe.to_string_lossy(),
+            &[
+                "--exact".into(),
+                "driver_common::tests::child_sleep_helper".into(),
+                "--nocapture".into(),
+                "--".into(),
+                "--ali-studio-child-sleep".into(),
+            ],
+            None,
+            1,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.mcp_kind(), "timeout");
+    }
+
+    #[test]
+    fn windows_path_helpers_normalise() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\a\b.mp4"), r"C:\a\b.mp4");
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\b.mp4"),
+            r"\\server\share\b.mp4"
+        );
+        assert_eq!(
+            ffmpeg_concat_entry(std::path::Path::new(r"\\?\C:\a b\c.mp4")),
+            "file 'C:/a b/c.mp4'\n"
+        );
+        assert_eq!(
+            file_url(std::path::Path::new(r"\\?\C:\a b\scene.html")),
+            "file:///C:/a%20b/scene.html"
+        );
+        assert_eq!(
+            file_url(std::path::Path::new("/tmp/scene.html")),
+            "file:///tmp/scene.html"
+        );
     }
 
     #[test]
@@ -390,7 +545,7 @@ mod tests {
     #[test]
     fn cancelled_before_spawn() {
         let flag = AtomicBool::new(true);
-        let err = run_with_timeout("sleep", &["1".into()], None, 5, Some(&flag)).unwrap_err();
+        let err = run_with_timeout("ali-studio-no-such-binary", &[], None, 5, Some(&flag)).unwrap_err();
         assert_eq!(err, DriverError::Cancelled);
     }
 

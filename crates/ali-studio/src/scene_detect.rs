@@ -392,7 +392,7 @@ mod tests {
         // up to the project root, then into `work/`; the CSV is written
         // to a fresh temp dir, not into the crate dir.
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let venv_python = manifest.join("../../work/install-audio-scene/venv/bin/python");
+        let venv_python = crate::driver_common::venv_program(&manifest.join("../../work/install-audio-scene/venv"), "python");
         if !venv_python.is_file() {
             eprintln!("SKIP: Agent E venv not present");
             return;

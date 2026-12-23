@@ -110,7 +110,7 @@ pub(crate) fn round3(x: f64) -> f64 {
 
 /// Locate `prog` on PATH (honouring an explicit path containing `/`).
 pub fn find_on_path(prog: &str) -> Option<PathBuf> {
-    if prog.contains('/') {
+    if prog.contains('/') || prog.contains('\\') {
         let p = PathBuf::from(prog);
         return if p.is_file() { Some(p) } else { None };
     }

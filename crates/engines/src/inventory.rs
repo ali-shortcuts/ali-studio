@@ -68,6 +68,10 @@ const KNOWN_ENGINES: &[Known] = &[
     Known { name: "HandBrake CLI", binary: "handbrakecli", role: "video transcoding presets",
         licence: "GPL-2.0-or-later", used: false,
         note: "inventoried only; transcoding goes through FFmpeg plans" },
+    Known { name: "Remotion", binary: "remotion", role: "React/Node programmatic video rendering",
+        licence: "custom Remotion licence; eligibility declaration required before any render",
+        used: false,
+        note: "LICENCE-GATED and inventoried only: this crate never invokes Remotion, nothing is bundled, and ali-studio remotion-render returns a plan only until the owner declares licence eligibility" },
 ];
 
 /// Inventory every known media engine: used vs merely present.
@@ -137,9 +141,19 @@ pub fn audit_bundle_dir(dir: &Path) -> BundleAudit {
     let licence = exists && licence_text_in(dir);
     let mut entries = Vec::new();
     for name in ["ffmpeg", "ffprobe", "blender"] {
+        // Platform executable name first, bare name as fallback so a
+        // bundle assembled for the other platform is still audited
+        // honestly instead of reported missing.
         let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-        let path = dir.join(&exe);
-        let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file());
+        let mut path = dir.join(&exe);
+        let mut meta = std::fs::metadata(&path).ok().filter(|m| m.is_file());
+        if meta.is_none() && exe != name {
+            let bare = dir.join(name);
+            if let Some(m) = std::fs::metadata(&bare).ok().filter(|m| m.is_file()) {
+                path = bare;
+                meta = Some(m);
+            }
+        }
         let present = meta.is_some();
         let verdict = if !present {
             format!("{name}: NOT bundled (no binary in directory); system detection only")
@@ -304,7 +318,10 @@ mod tests {
     #[test]
     fn inventory_marks_only_three_engines_used() {
         let inv = engine_inventory();
-        assert_eq!(inv.len(), 9);
+        assert_eq!(inv.len(), 10);
+        let remotion = inv.iter().find(|e| e.binary == "remotion").unwrap();
+        assert!(!remotion.used_by_this_crate);
+        assert!(remotion.note.contains("LICENCE-GATED"));
         let used: Vec<&str> = inv
             .iter()
             .filter(|e| e.used_by_this_crate)
@@ -316,14 +333,17 @@ mod tests {
 
     #[test]
     fn bundle_audit_never_claims_missing_bundle() {
-        let missing = audit_bundle_dir(Path::new("/nonexistent-engines-dir-wave15"));
+        let missing_dir =
+            std::env::temp_dir().join(format!("nonexistent-engines-dir-wave15-{}", std::process::id()));
+        let missing = audit_bundle_dir(&missing_dir);
         assert!(!missing.anything_actually_bundled);
         assert!(missing.entries.iter().all(|e| !e.binary_present));
         assert!(!missing.warnings.is_empty());
 
         let dir = std::env::temp_dir().join(format!("engines-bundle-audit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("ffmpeg"), b"fake-binary-for-audit-test").unwrap();
+        let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        std::fs::write(dir.join(exe_name), b"fake-binary-for-audit-test").unwrap();
         let no_licence = audit_bundle_dir(&dir);
         assert!(no_licence.anything_actually_bundled);
         assert!(no_licence.warnings.iter().any(|w| w.contains("NO licence")));

@@ -593,11 +593,14 @@ fn run_transcribe_fast_in(
         None => match std::env::var("ALI_STUDIO_FW_PYTHON") {
             Ok(p) if !p.is_empty() => p,
             _ => {
-                let venv = "work/per-tool/faster-whisper/venv/bin/python";
-                if std::path::Path::new(venv).exists() {
-                    venv.to_string()
+                let venv = crate::driver_common::venv_program(
+                    std::path::Path::new("work/per-tool/faster-whisper/venv"),
+                    "python",
+                );
+                if venv.exists() {
+                    venv.to_string_lossy().into_owned()
                 } else {
-                    "python3".to_string()
+                    crate::driver_common::python_program()
                 }
             }
         },

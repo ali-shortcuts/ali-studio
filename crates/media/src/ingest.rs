@@ -232,7 +232,7 @@ pub fn ingest(args: &Value) -> NResult {
         let output_dir = match arg_str(args, &["output_dir", "dir", "workspace", "output"]) {
             Some(d) => PathBuf::from(d),
             None => {
-                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
                 PathBuf::from(home).join("workspace").join("ingest")
             }
         };

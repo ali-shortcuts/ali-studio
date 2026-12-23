@@ -63,7 +63,7 @@ pub fn frame_time(i: u32, fps: u32) -> f64 {
 /// file:// URL for one frame: the page reads `t` from the query and seeks.
 /// This is the seek contract — no wall-clock play, no timers.
 pub fn frame_url(html: &Path, t: f64) -> String {
-    format!("file://{}?t={:.6}", html.display(), t)
+    format!("{}?t={:.6}", crate::driver_common::file_url(html), t)
 }
 
 /// Duration check tolerance (seconds), same as Ali Studio's multi-clip verify.
@@ -311,22 +311,14 @@ fn default_height() -> u32 {
     360
 }
 
-/// Resolve the three subprocess tools. Env vars win, else this
-/// VM's defaults: the cached chrome-headless-shell, system ffmpeg
-/// and ffprobe. Nothing is downloaded.
+/// Resolve the three subprocess tools. Env vars win, else PATH
+/// lookup (Windows .exe aware). Nothing is downloaded.
 pub fn tool_paths() -> (PathBuf, PathBuf, PathBuf) {
-    let chrome = std::env::var("ALI_STUDIO_CHROME").unwrap_or_else(|_| {
-        "/home/hatch/.cache/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell"
-            .to_string()
-    });
-    let ffmpeg =
-        std::env::var("ALI_STUDIO_FFMPEG").unwrap_or_else(|_| "/usr/bin/ffmpeg".to_string());
-    let ffprobe =
-        std::env::var("ALI_STUDIO_FFPROBE").unwrap_or_else(|_| "/usr/bin/ffprobe".to_string());
+    use crate::driver_common::resolve_tool;
     (
-        PathBuf::from(chrome),
-        PathBuf::from(ffmpeg),
-        PathBuf::from(ffprobe),
+        resolve_tool("ALI_STUDIO_CHROME", &["chrome-headless-shell", "chrome", "chromium", "google-chrome"]),
+        resolve_tool("ALI_STUDIO_FFMPEG", &["ffmpeg"]),
+        resolve_tool("ALI_STUDIO_FFPROBE", &["ffprobe"]),
     )
 }
 
