@@ -114,9 +114,9 @@ use thiserror::Error;
 /// logic depends on this value.
 pub const PRODUCT_NAME: &str = "Ali Studio";
 
-/// Version — ONE source of truth: workspace Cargo.toml
-/// `[workspace.package] version`, inherited by both crates.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// User-visible version: exactly two numbers (owner rule). The internal
+/// Cargo package version stays three-number for tooling and is never shown.
+pub const VERSION: &str = "v0.1";
 
 #[derive(Debug, Error)]
 pub enum VideoError {

@@ -1,6 +1,6 @@
 //! Multi-round-6 shared native raster helpers (map route,
 //! lyric video, sports telestration): RGBA canvas with alpha
-//! blending, shapes, arrows, text (bundled Vazirmatn via
+//! blending, shapes, arrows, text (bundled Liberation Sans via
 //! frameio), RGBA frame encode to MP4/MOV with optional audio
 //! carry, mono PCM decode and a radix-2 FFT for the spectrum
 //! visualizer. No browser, no tile download, no weights.

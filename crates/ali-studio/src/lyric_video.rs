@@ -7,7 +7,7 @@
 //! caller BPM). Lyrics and timings are caller-supplied, never
 //! invented or transcribed; word timings fall back to
 //! proportional splitting inside a line and are labelled as
-//! such. Persian text is shaped with bundled Vazirmatn.
+//! such. Persian text is shaped in Rust; glyphs need a caller fa/ps font (bundled Liberation Sans is Latin).
 
 use crate::color_audio::{detect_beats_in_series, estimate_bpm};
 use crate::driver_common::check_input_output;
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn srt_and_lrc_parse() {
-        let srt = "1\n00:00:01,000 --> 00:00:03,500\nسلام دنیا\n\n2\n00:00:04,000 --> 00:00:06,000\nhello world\n";
+        let srt = "1\n00:00:01,000 --> 00:00:03,500\n\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}\n\n2\n00:00:04,000 --> 00:00:06,000\nhello world\n";
         let lines = parse_srt_lyrics(srt).unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].start_ms, 1000);
