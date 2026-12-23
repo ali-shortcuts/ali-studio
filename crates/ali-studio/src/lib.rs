@@ -3325,7 +3325,23 @@ impl VideoEngine for FfmpegEngine {
             let tracks = project.timeline.tracks.len();
             let duration_s = project.timeline.duration_seconds();
             let json = project.to_otio_json()?;
-            std::fs::write(&output, &json)?;
+            // The caller names the output file; its parent may not
+            // exist yet (fresh export folder). Create it instead of
+            // failing with a bare io NotFound (CI wave-17 root cause).
+            if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    VideoError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("export-otio: cannot create output directory {}: {e}", parent.display()),
+                    ))
+                })?;
+            }
+            std::fs::write(&output, &json).map_err(|e| {
+                VideoError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("export-otio: cannot write {}: {e}", output.display()),
+                ))
+            })?;
             Ok(OtioExportResult {
                 output,
                 clips,

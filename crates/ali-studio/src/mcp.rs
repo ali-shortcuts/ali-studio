@@ -4937,42 +4937,71 @@ mod tests {
     // --- render + export-otio over MCP (Agent Y) ---
 
     /// One 2 s synthetic clip for the render/export-otio MCP tests.
-    fn mcp_y_fixture_clip(name: &str, freq: u32) -> PathBuf {
-        let dir = std::env::temp_dir().join("ali-studio-mcp-y-test");
-        std::fs::create_dir_all(&dir).unwrap();
+    /// Returns None when this machine cannot build the fixture
+    /// (no ffmpeg, or no libx264/aac): capability skip, not a
+    /// panic — CI runners differ (wave-17 root cause was an
+    /// unwrap on a NotFound spawn plus both tests racing on one
+    /// shared temp dir / half-written a.mp4).
+    fn mcp_y_fixture_clip(dir: &std::path::Path, name: &str, freq: u32) -> Option<PathBuf> {
+        std::fs::create_dir_all(dir).ok()?;
         let path = dir.join(name);
-        if !path.is_file() {
-            let st = std::process::Command::new("ffmpeg")
-                .args([
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc=duration=2:size=640x360:rate=30",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &format!("sine=frequency={freq}:duration=2"),
-                    "-shortest",
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    path.to_str().unwrap(),
-                ])
-                .status()
-                .unwrap();
-            assert!(st.success(), "fixture clip {name} failed to build");
+        if path.is_file() {
+            return Some(path);
         }
-        path
+        // Build beside the target, rename into place: a parallel
+        // reader never sees a half-written clip.
+        let tmp = dir.join(format!(".{name}-{}.tmp.mp4", std::process::id()));
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=640x360:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={freq}:duration=2"),
+                "-shortest",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                tmp.to_str().unwrap(),
+            ])
+            .status();
+        match status {
+            Ok(st) if st.success() => {
+                if std::fs::rename(&tmp, &path).is_err() && !path.is_file() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return None;
+                }
+                let _ = std::fs::remove_file(&tmp);
+                Some(path)
+            }
+            Ok(st) => {
+                eprintln!("skip: fixture clip {name} failed to build (ffmpeg exit {st}); libx264/aac may be absent");
+                let _ = std::fs::remove_file(&tmp);
+                None
+            }
+            Err(e) => {
+                eprintln!("skip: ffmpeg unavailable for fixture clip {name}: {e}");
+                None
+            }
+        }
     }
 
-    fn mcp_y_project() -> crate::Project {
-        let a = crate::Clip::from_legacy_ms(mcp_y_fixture_clip("a.mp4", 440), 0, 2000, 30)
+    fn mcp_y_project(tag: &str) -> Option<(crate::Project, PathBuf)> {
+        // Unique dir per test: the two OTIO tests run in parallel.
+        let dir = std::env::temp_dir().join(format!(
+            "ali-studio-mcp-y-{tag}-{}",
+            std::process::id()
+        ));
+        let a = crate::Clip::from_legacy_ms(mcp_y_fixture_clip(&dir, "a.mp4", 440)?, 0, 2000, 30)
             .unwrap();
-        let b = crate::Clip::from_legacy_ms(mcp_y_fixture_clip("b.mp4", 660), 0, 2000, 30)
+        let b = crate::Clip::from_legacy_ms(mcp_y_fixture_clip(&dir, "b.mp4", 660)?, 0, 2000, 30)
             .unwrap();
         let mut tl = crate::Timeline::new(30);
         tl.tracks.push(crate::Track {
@@ -4988,18 +5017,23 @@ mod tests {
                 crate::TimelineItem::Clip(b),
             ],
          ..Default::default() });
-        crate::Project {
-            name: "mcp-y".into(),
-            timeline: tl,
-         ..Default::default() }
+        Some((
+            crate::Project {
+                name: "mcp-y".into(),
+                timeline: tl,
+             ..Default::default() },
+            dir,
+        ))
     }
 
     #[tokio::test]
     async fn render_and_export_otio_via_mcp() {
         let engine = FfmpegEngine;
-        let dir = std::env::temp_dir().join("ali-studio-mcp-y-test");
+        let Some((project, dir)) = mcp_y_project("render") else {
+            return;
+        };
         let out = dir.join("mcp-y-render.mp4");
-        let spec = serde_json::to_value(mcp_y_project()).unwrap();
+        let spec = serde_json::to_value(project).unwrap();
         let (result, is_error) = call_tool(
             &engine,
             "ali-studio/render",
@@ -5035,9 +5069,13 @@ mod tests {
     #[tokio::test]
     async fn export_otio_refuses_audio_track_via_mcp() {
         let engine = FfmpegEngine;
-        let mut project = mcp_y_project();
-        let m = crate::Clip::from_legacy_ms(mcp_y_fixture_clip("a.mp4", 440), 0, 2000, 30)
-            .unwrap();
+        let Some((mut project, dir)) = mcp_y_project("refuse") else {
+            return;
+        };
+        let Some(clip_path) = mcp_y_fixture_clip(&dir, "a.mp4", 440) else {
+            return;
+        };
+        let m = crate::Clip::from_legacy_ms(clip_path, 0, 2000, 30).unwrap();
         project.timeline.tracks.push(crate::Track {
             kind: crate::TrackKind::Audio,
             name: "A1".to_string(),

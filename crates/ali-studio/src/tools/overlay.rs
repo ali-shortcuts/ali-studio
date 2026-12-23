@@ -6,10 +6,11 @@
 //! `DRIVERS.md` (position / font / size / start / end / fade / opacity).
 //!
 //! Font check (before any encode): the font file must exist. Resolution:
-//! explicit `--font-file` first, else `fc-list` lookup of the named family,
-//! else the DejaVu Sans shipped with this VM (`/usr/share/fonts/truetype/
-//! dejavu/DejaVuSans.ttf`, verified present 2026-12-02). No font found =>
-//! `MissingTool` (the font is a tool dependency, not a caller typo).
+//! explicit `--font-file` first, else `fc-list` lookup of the named family
+//! (when fontconfig exists), else the bundled Liberation Sans
+//! (`assets/LiberationSans-Regular.ttf`, materialised to a temp file),
+//! else system fonts per platform. The bundled font makes the default
+//! resolve on Windows/macOS too, where /usr/share/fonts does not exist.
 //!
 //! Positions (named, margin 24 px, same names as overlay.py):
 //! top-left / top / top-right / left / center / right /
@@ -33,7 +34,55 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_FONT: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 
-/// Resolve a font: explicit file > fc-list family lookup > DejaVu fallback.
+/// Bundled Liberation Sans (same asset frameio/scene3d embed), so
+/// the default font resolves on every platform — Windows has no
+/// /usr/share/fonts and no fc-list (CI wave-17 root cause).
+const BUNDLED_FONT: &[u8] = include_bytes!("../../assets/LiberationSans-Regular.ttf");
+
+/// Materialise the bundled font under the temp dir (drawtext needs
+/// a real file path). Written once; size-checked on reuse.
+fn bundled_font_path() -> Result<PathBuf, DriverError> {
+    let dir = std::env::temp_dir().join("ali-studio-fonts");
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        DriverError::MissingTool(format!("cannot create font cache {}: {e}", dir.display()))
+    })?;
+    let path = dir.join("LiberationSans-Regular.ttf");
+    let fresh = std::fs::metadata(&path)
+        .map(|m| m.len() == BUNDLED_FONT.len() as u64)
+        .unwrap_or(false);
+    if !fresh {
+        // Write beside then rename so a parallel process never
+        // reads a half-written font.
+        let tmp = dir.join(format!(".LiberationSans-{}.tmp", std::process::id()));
+        std::fs::write(&tmp, BUNDLED_FONT).map_err(|e| {
+            DriverError::MissingTool(format!("cannot write bundled font {}: {e}", tmp.display()))
+        })?;
+        if std::fs::rename(&tmp, &path).is_err() && !path.is_file() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(DriverError::MissingTool(format!(
+                "cannot install bundled font at {}",
+                path.display()
+            )));
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(path)
+}
+
+/// System font candidates after the bundled font, per platform.
+const SYSTEM_FONT_CANDIDATES: &[&str] = &[
+    DEFAULT_FONT,
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "C:\\Windows\\Fonts\\arial.ttf",
+    "C:\\Windows\\Fonts\\segoeui.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/Library/Fonts/Arial.ttf",
+];
+
+/// Resolve a font: explicit file > fc-list family lookup (when
+/// fontconfig exists) > bundled Liberation Sans > system fonts.
+/// The bundled font makes the default resolve everywhere.
 pub fn resolve_font(font_file: Option<&Path>, font_family: Option<&str>) -> Result<PathBuf, DriverError> {
     if let Some(f) = font_file {
         if f.is_file() {
@@ -45,37 +94,38 @@ pub fn resolve_font(font_file: Option<&Path>, font_family: Option<&str>) -> Resu
         )));
     }
     if let Some(family) = font_family {
-        let (code, stdout, _) = run_with_timeout(
+        // fc-list is absent on Windows/macOS runners; a failed
+        // spawn or empty lookup degrades to the bundled font
+        // instead of failing the overlay.
+        if let Ok((code, stdout, _)) = run_with_timeout(
             "fc-list",
-            &[
-                format!(":family={family}"),
-                "file".into(),
-            ],
+            &[format!(":family={family}"), "file".into()],
             None,
             10,
             None,
-        )?;
-        if code == 0 {
-            if let Some(first) = stdout.lines().next() {
-                let p = first.split(':').next().unwrap_or("").trim();
-                if !p.is_empty() && Path::new(p).is_file() {
-                    return Ok(PathBuf::from(p));
+        ) {
+            if code == 0 {
+                if let Some(first) = stdout.lines().next() {
+                    let p = first.split(':').next().unwrap_or("").trim();
+                    if !p.is_empty() && Path::new(p).is_file() {
+                        return Ok(PathBuf::from(p));
+                    }
                 }
             }
         }
-        return Err(DriverError::MissingTool(format!(
-            "no font found for family {family:?} (fc-list)"
-        )));
     }
-    let fallback = PathBuf::from(DEFAULT_FONT);
-    if fallback.is_file() {
-        Ok(fallback)
-    } else {
-        Err(DriverError::MissingTool(format!(
-            "default font not found: {}",
-            DEFAULT_FONT
-        )))
+    if let Ok(path) = bundled_font_path() {
+        return Ok(path);
     }
+    for candidate in SYSTEM_FONT_CANDIDATES {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    Err(DriverError::MissingTool(
+        "no font found: bundled font could not be materialised and no system font exists".into(),
+    ))
 }
 
 /// Named position -> drawtext x/y expressions (margin in px).
