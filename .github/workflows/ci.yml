@@ -1,0 +1,163 @@
+# unified v0.1 — CI: build + test on Linux and Windows (parallel jobs).
+#
+# Prepared locally (wave 9, lane H). NOT yet run on GitHub: first run after
+# the owner's push approval is the real proof, especially the Windows job
+# (native MSVC here; the release packaging job in release.yml separately
+# uses the x86_64-pc-windows-gnu + mingw path of
+# installer/windows/package-windows.ps1, exactly as proven locally).
+#
+# Rules baked in:
+#   - user-visible version is exactly two numbers: v0.1 (never a three-number form);
+#     Cargo.toml's internal 0.1.0 is tooling-only and never surfaced.
+#   - no publish/push side effects: this workflow only builds and tests.
+#   - the ali-studio media crate is huge and OOMs fully optimized in small
+#     environments, so the release build mirrors packaging/rebuild-dist.sh
+#     (media crate opt-level=0; set UNIFIED_LOW_MEMORY=0 locally for full
+#     optimization on a high-RAM machine).
+
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Media crate is huge; 2 parallel jobs is the Windows script's setting and
+  # a safe ceiling for hosted runners. Raise only with RAM evidence.
+  CARGO_BUILD_JOBS: "2"
+  UNIFIED_VERSION: v0.1
+
+jobs:
+  linux:
+    name: Linux build + test
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+
+      - name: Version guard (exactly v0.1, two numbers)
+        shell: sh
+        run: |
+          set -eu
+          for f in packaging/rebuild-dist.sh installer/package-linux.sh \
+                   installer/install.sh installer/windows/package-windows.ps1 \
+                   installer/windows/unified.nsi; do
+            grep -q 'v0\.1' "$f" || { echo "FAIL: $f does not carry v0.1" >&2; exit 1; }
+          done
+          if grep -nE 'v[0-9]+\.[0-9]+\.[0-9]+' \
+              packaging/rebuild-dist.sh installer/package-linux.sh \
+              installer/install.sh installer/uninstall.sh \
+              installer/windows/package-windows.ps1 installer/windows/unified.nsi; then
+            echo "FAIL: three-number version above (must be exactly v0.1)" >&2
+            exit 1
+          fi
+          echo "version guard OK: $UNIFIED_VERSION"
+
+      - name: Shell syntax check (packaging/installer/release scripts)
+        shell: sh
+        run: |
+          set -eu
+          for f in packaging/*.sh installer/*.sh release/*.sh; do
+            sh -n "$f" && echo "ok: $f"
+          done
+
+      - name: English-only gate (shipped surfaces)
+        run: python3 scripts/english-gate.py --source
+
+      - name: SBOM smoke test (deterministic CycloneDX from Cargo.lock)
+        shell: sh
+        run: |
+          set -eu
+          python3 release/make-sbom.py --out "$RUNNER_TEMP/unified-v0.1-sbom.cdx.json"
+          python3 release/make-sbom.py --out "$RUNNER_TEMP/unified-v0.1-sbom-again.cdx.json"
+          cmp "$RUNNER_TEMP/unified-v0.1-sbom.cdx.json" "$RUNNER_TEMP/unified-v0.1-sbom-again.cdx.json"
+          echo "SBOM deterministic and generated cleanly"
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+      - name: Build release binary (mirrors packaging/rebuild-dist.sh)
+        run: >-
+          cargo build --release --locked -p unified
+          --config 'profile.release.package.ali-studio.opt-level=0'
+          --config 'profile.release.package.ali-studio.codegen-units=256'
+
+      - name: English-only gate (built Linux binary)
+        run: python3 scripts/english-gate.py target/release/unified
+
+      - name: Smoke test (help shows v0.1; doctor exit 0=pass, 1=warnings only)
+        shell: sh
+        run: |
+          set -eu
+          ./target/release/unified --help | head -n 1
+          ./target/release/unified --help | head -n 1 | grep -q 'unified v0\.1'
+          set +e
+          ./target/release/unified doctor
+          code=$?
+          set -e
+          echo "doctor exit: $code (0=all pass, 1=warnings only, 2=failures)"
+          [ "$code" -le 1 ]
+
+  windows:
+    name: Windows build + test
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, native MSVC target)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+      - name: Build release binary (media crate unoptimized, as packaged)
+        run: >-
+          cargo build --release --locked -p unified
+          --config 'profile.release.package.ali-studio.opt-level=0'
+          --config 'profile.release.package.ali-studio.codegen-units=256'
+
+      - name: English-only gate (shipped surfaces + built Windows binary)
+        shell: pwsh
+        run: |
+          python scripts/english-gate.py --source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/english-gate.py target/release/unified.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test (help shows v0.1; doctor exit 0=pass, 1=warnings only)
+        shell: pwsh
+        run: |
+          $help = & .\target\release\unified.exe --help
+          $help | Select-Object -First 1
+          if (($help | Select-Object -First 1) -notmatch 'unified v0\.1') {
+            Write-Error "help does not show exactly v0.1"
+            exit 1
+          }
+          & .\target\release\unified.exe doctor
+          $code = $LASTEXITCODE
+          Write-Host "doctor exit: $code (0=all pass, 1=warnings only, 2=failures)"
+          if ($code -gt 1) { exit $code }

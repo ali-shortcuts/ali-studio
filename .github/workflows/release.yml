@@ -1,0 +1,333 @@
+# unified v0.1 — release packaging: Linux tarball + Windows NSIS setup.
+#
+# Prepared locally (wave 9, lane H). DO NOT treat this file as publication
+# approval: nothing here has run on GitHub yet, and publishing still needs
+# the owner's explicit approval for that step.
+#
+# How it is meant to be used, once approved:
+#   1. Dry run (default): Actions -> Release -> Run workflow,
+#      version=v0.1, publish=false. Builds both packages, verifies
+#      checksums, uploads them as workflow artifacts. Publishes NOTHING.
+#   2. Publish, only after approval: either re-run with publish=true, or
+#      push the tag v0.1. The publish job then creates the GitHub Release.
+#
+# Owner rules baked in (fail-closed):
+#   - User-visible version is exactly two numbers (v0.1, never a three-number form).
+#     The packaging scripts hardcode v0.1, so any other version input/tag
+#     fails here until the scripts are bumped in the same change.
+#   - GitHub Release body is EMPTY: title/tag and assets only, no
+#     release-note/report text (gh release create --notes "").
+#   - Assets: unified-v0.1-linux-x86_64.tar.gz (+ .sha256 sidecar),
+#     unified-v0.1-windows-x86_64-setup.exe, the deterministic CycloneDX
+#     SBOM unified-v0.1-sbom.cdx.json (release/make-sbom.py, from
+#     Cargo.lock), and one combined SHA256SUMS.txt covering the tarball,
+#     the setup and the SBOM, generated and verified by
+#     release/make-checksums.sh + release/verify-release.sh.
+#   - English only: scripts/english-gate.py runs over the shipped
+#     surfaces and the built artifacts (tarball, unified.exe, setup);
+#     any Persian/Arabic script or *-FA.* file fails the job.
+#   - An already-existing release is never overwritten silently.
+#
+# Packaging commands are the repo's own local scripts, unchanged in spirit:
+#   Linux:   packaging/rebuild-dist.sh --build   (cargo build --release
+#            --locked -p unified, media crate opt-level=0 by default)
+#            + packaging/audit-install.sh (install/doctor/uninstall audit)
+#   Windows: installer/windows/package-windows.ps1 (cargo build --release
+#            --locked -p unified --target x86_64-pc-windows-gnu with
+#            mingw-w64, then makensis installer/windows/unified.nsi)
+# The Windows setup is unsigned (SmartScreen may warn) and its
+# install/run/uninstall proof on real Windows is still the owner's manual
+# test; a green packaging job does not replace that proof.
+
+name: Release
+
+"on":
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "User-visible version, exactly two numbers (scripts currently package v0.1 only)"
+        required: true
+        default: "v0.1"
+        type: string
+      publish:
+        description: "Publish the GitHub Release (empty body). Leave false for a dry-run packaging proof."
+        required: true
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*.*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  linux-package:
+    name: Linux tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and guard version (exactly v0.1 until scripts are bumped)
+        shell: sh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            VERSION="$GITHUB_REF_NAME"
+          else
+            VERSION="$INPUT_VERSION"
+          fi
+          case "$VERSION" in
+            v[0-9]*.[0-9]*) ;;
+            *) echo "FAIL: version '$VERSION' is not two numbers (want e.g. v0.1)" >&2; exit 1 ;;
+          esac
+          case "$VERSION" in
+            *.*.*) echo "FAIL: version '$VERSION' has three numbers (must be exactly two)" >&2; exit 1 ;;
+          esac
+          if [ "$VERSION" != "v0.1" ]; then
+            echo "FAIL: packaging scripts hardcode v0.1; bump them in the same change as '$VERSION'" >&2
+            exit 1
+          fi
+          echo "UNIFIED_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "packaging unified $VERSION"
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-release
+
+      - name: English-only gate (shipped surfaces)
+        run: python3 scripts/english-gate.py --source
+
+      - name: Build and package Linux tarball (repo script)
+        shell: sh
+        run: sh packaging/rebuild-dist.sh --build --out-dir=dist
+
+      - name: Audit tarball (install, doctor, complete uninstall)
+        shell: sh
+        run: sh packaging/audit-install.sh "dist/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz"
+
+      - name: Generate SBOM (deterministic CycloneDX from Cargo.lock)
+        run: python3 release/make-sbom.py --out "dist/unified-$UNIFIED_VERSION-sbom.cdx.json"
+
+      - name: Verify checksums and package contents (repo gate)
+        shell: sh
+        run: |
+          set -eu
+          # Regenerate so SHA256SUMS.txt covers the tarball AND the SBOM,
+          # then verify read-only exactly as a downloader would.
+          sh release/make-checksums.sh dist
+          sh release/make-checksums.sh --check dist
+          sh release/verify-release.sh --version "$UNIFIED_VERSION" dist
+
+      - name: English-only gate (Linux artifacts)
+        run: python3 scripts/english-gate.py dist
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: unified-v0.1-linux
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            dist/unified-v0.1-linux-x86_64.tar.gz
+            dist/unified-v0.1-linux-x86_64.tar.gz.sha256
+            dist/unified-v0.1-sbom.cdx.json
+            dist/SHA256SUMS.txt
+
+  windows-package:
+    name: Windows NSIS setup
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and guard version (exactly v0.1 until scripts are bumped)
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = if ($env:GITHUB_EVENT_NAME -eq "push") { $env:GITHUB_REF_NAME } else { $env:INPUT_VERSION }
+          if ($version -notmatch '^v[0-9]+\.[0-9]+$') {
+            Write-Error "FAIL: version '$version' is not exactly two numbers (want e.g. v0.1)"
+            exit 1
+          }
+          if ($version -ne "v0.1") {
+            Write-Error "FAIL: packaging scripts hardcode v0.1; bump them in the same change as '$version'"
+            exit 1
+          }
+          "UNIFIED_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "packaging unified $version"
+
+      - name: Install Rust (stable, windows-gnu target for the packaging script)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+
+      # package-windows.ps1 requires x86_64-w64-mingw32-gcc and makensis on
+      # PATH. Chocolatey versions are deliberately unpinned here (pinning a
+      # version that does not exist would break the first run); pin them
+      # after the first green run records what actually worked.
+      - name: Install mingw-w64 and NSIS
+        shell: pwsh
+        run: |
+          choco install mingw nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $gcc = Get-ChildItem "C:\ProgramData\chocolatey\lib\mingw" -Recurse `
+                   -Filter "x86_64-w64-mingw32-gcc.exe" -ErrorAction SilentlyContinue |
+                 Select-Object -First 1
+          if (-not $gcc) { Write-Error "x86_64-w64-mingw32-gcc.exe not found after choco install mingw"; exit 1 }
+          $gcc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $nsis = Get-ChildItem "C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS" `
+                    -Filter "makensis.exe" -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+          if (-not $nsis) { Write-Error "makensis.exe not found after choco install nsis"; exit 1 }
+          $nsis.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "mingw: $($gcc.FullName)"
+          Write-Host "nsis:  $($nsis.FullName)"
+
+      - name: Build Windows binary and NSIS setup (repo script)
+        shell: pwsh
+        run: .\installer\windows\package-windows.ps1
+
+      - name: Smoke test packaged binary (doctor exit 0=pass, 1=warnings only)
+        shell: pwsh
+        run: |
+          $help = & .\dist\windows\unified.exe --help
+          $help | Select-Object -First 1
+          if (($help | Select-Object -First 1) -notmatch 'unified v0\.1') {
+            Write-Error "help does not show exactly v0.1"
+            exit 1
+          }
+          & .\dist\windows\unified.exe doctor
+          $code = $LASTEXITCODE
+          Write-Host "doctor exit: $code (0=all pass, 1=warnings only, 2=failures)"
+          if ($code -gt 1) { exit $code }
+
+      - name: English-only gate (shipped surfaces + Windows artifacts)
+        shell: pwsh
+        run: |
+          python scripts/english-gate.py --source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/english-gate.py dist/windows/unified.exe dist/windows/unified-v0.1-windows-x86_64-setup.exe installer/README.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: unified-v0.1-windows
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            dist/windows/unified-v0.1-windows-x86_64-setup.exe
+            dist/windows/unified.exe
+            dist/windows/SHA256SUMS.txt
+
+  publish:
+    name: Publish GitHub Release (empty body)
+    needs: [linux-package, windows-package]
+    # Tag push publishes; manual runs publish only with publish=true.
+    # The default manual run is a dry-run packaging proof and stops above.
+    if: github.event_name == 'push' || inputs.publish == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and guard version (exactly v0.1 until scripts are bumped)
+        shell: sh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            VERSION="$GITHUB_REF_NAME"
+          else
+            VERSION="$INPUT_VERSION"
+          fi
+          case "$VERSION" in
+            v[0-9]*.[0-9]*) ;;
+            *) echo "FAIL: version '$VERSION' is not two numbers (want e.g. v0.1)" >&2; exit 1 ;;
+          esac
+          case "$VERSION" in
+            *.*.*) echo "FAIL: version '$VERSION' has three numbers (must be exactly two)" >&2; exit 1 ;;
+          esac
+          if [ "$VERSION" != "v0.1" ]; then
+            echo "FAIL: packaging scripts hardcode v0.1; bump them in the same change as '$VERSION'" >&2
+            exit 1
+          fi
+          echo "UNIFIED_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Stage release assets and build combined SHA256SUMS.txt
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p dist-release
+          cp "release-assets/unified-v0.1-linux/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz" dist-release/
+          cp "release-assets/unified-v0.1-linux/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz.sha256" dist-release/
+          cp "release-assets/unified-v0.1-windows/unified-$UNIFIED_VERSION-windows-x86_64-setup.exe" dist-release/
+          # Fail closed: no SBOM in the Linux artifact, no publish.
+          cp "release-assets/unified-v0.1-linux/unified-$UNIFIED_VERSION-sbom.cdx.json" dist-release/
+          ls -l dist-release
+          sh release/make-checksums.sh dist-release
+          sh release/make-checksums.sh --check dist-release
+          sh release/verify-release.sh --version "$UNIFIED_VERSION" dist-release
+          cat dist-release/SHA256SUMS.txt
+
+      # Owner rule: GitHub Releases contain only versions — empty body,
+      # no release-note/report text. Title is the version alone.
+      - name: Create GitHub Release with empty body (never overwrite)
+        shell: sh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          if gh release view "$UNIFIED_VERSION" >/dev/null 2>&1; then
+            echo "FAIL: release $UNIFIED_VERSION already exists; refusing to overwrite it silently." >&2
+            echo "Delete or refresh it manually with the owner's approval, then re-run." >&2
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            gh release create "$UNIFIED_VERSION" \
+              --verify-tag \
+              --title "$UNIFIED_VERSION" \
+              --notes "" \
+              "dist-release/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz" \
+              "dist-release/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz.sha256" \
+              "dist-release/unified-$UNIFIED_VERSION-windows-x86_64-setup.exe" \
+              "dist-release/unified-$UNIFIED_VERSION-sbom.cdx.json" \
+              dist-release/SHA256SUMS.txt
+          else
+            gh release create "$UNIFIED_VERSION" \
+              --target "$GITHUB_SHA" \
+              --title "$UNIFIED_VERSION" \
+              --notes "" \
+              "dist-release/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz" \
+              "dist-release/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz.sha256" \
+              "dist-release/unified-$UNIFIED_VERSION-windows-x86_64-setup.exe" \
+              "dist-release/unified-$UNIFIED_VERSION-sbom.cdx.json" \
+              dist-release/SHA256SUMS.txt
+          fi
+          echo "published $UNIFIED_VERSION with empty release body"
