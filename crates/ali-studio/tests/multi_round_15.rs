@@ -29,8 +29,28 @@ fn clip(path: &Path, seconds: &str) {
     ]);
 }
 
+// Bare CI runners have no ffmpeg/ffprobe: these are real-render
+// integration tests, so skip gracefully there instead of failing
+// on a missing external engine. Set UNIFIED_REQUIRE_FFMPEG=1 to
+// force-run (and fail honestly) where the engines must exist.
+fn ffmpeg_tools_available() -> bool {
+    if std::env::var("UNIFIED_REQUIRE_FFMPEG").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    ["ffmpeg", "ffprobe"].iter().all(|tool| {
+        std::process::Command::new(tool)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
 #[test]
 fn live_stream_full_and_refusals() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("live");
     let cam = d.join("cam.mp4");
     clip(&cam, "4");
@@ -81,6 +101,7 @@ fn live_stream_full_and_refusals() {
 
 #[test]
 fn repair_probe_remux_sync_deinterlace_fps() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("repair");
     let src = d.join("good.mp4");
     clip(&src, "4");
@@ -138,6 +159,7 @@ fn repair_probe_remux_sync_deinterlace_fps() {
 
 #[test]
 fn library_scan_rename_organize_duplicates_catalog() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("library");
     let media = d.join("media");
     std::fs::create_dir_all(&media).unwrap();

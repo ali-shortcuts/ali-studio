@@ -2933,9 +2933,8 @@ impl Doctor {
 
 /// Short loopback HTTP GET for probing an already-running gateway.
 fn probe_http(port: u16, path: &str) -> Option<(u16, String)> {
-    use std::net::TcpStream;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(700)).ok()?;
+    let mut stream = unified_core::net::connect_timeout(&addr, std::time::Duration::from_millis(700)).ok()?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(700)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(700)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");

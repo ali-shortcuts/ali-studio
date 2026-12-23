@@ -208,7 +208,7 @@ pub fn run_caption(req: &CaptionRequest) -> Result<CaptionResult, DriverError> {
         )));
     }
     let (code, stdout, stderr) = run_with_timeout(
-        "python3",
+        &crate::driver_common::python_program(),
         &[
             script.to_string_lossy().into_owned(),
             req.input.to_string_lossy().into_owned(),

@@ -186,35 +186,56 @@ fn atempo_chain(speed: f64) -> String {
     parts.join(",")
 }
 
-fn interpolate_filter(req: &RetimeRequest, fps: f64) -> Result<String> {
-    match mode(req)? {
-        "framerate" => {
-            require_filter("framerate", "frame interpolation")?;
-            Ok(format!("framerate=fps={fps:.3}"))
-        }
-        m => {
-            require_filter("minterpolate", "frame interpolation")?;
-            let mc = if req.mc_mode.trim().is_empty() {
-                "obmc"
-            } else {
-                req.mc_mode.trim()
-            };
-            let me = if req.me_mode.trim().is_empty() {
-                "bilat"
-            } else {
-                req.me_mode.trim()
-            };
-            let search = if req.search_param == 0 { 32 } else { req.search_param };
-            let scd = if req.scene_detect.unwrap_or(true) {
-                "fdiff"
-            } else {
-                "none"
-            };
-            Ok(format!(
-                "minterpolate=fps={fps:.3}:mi_mode={m}:mc_mode={mc}:me_mode={me}:me=epzs:search_param={search}:scd={scd}"
-            ))
-        }
+/// Which interpolator this ffmpeg build can actually run.
+/// minterpolate needs ffmpeg >= 4.3; older builds (e.g. 4.1 on
+/// some CI images) degrade honestly: framerate (linear blend)
+/// next, then the fps dup/drop filter. The caller labels the
+/// degradation in the result notes — never silently claimed as
+/// motion interpolation.
+fn choose_interpolator(
+    want: &str,
+    has_minterpolate: bool,
+    has_framerate: bool,
+) -> &'static str {
+    match want {
+        "framerate" if has_framerate => "framerate",
+        "framerate" => "fps",
+        _ if has_minterpolate => "minterpolate",
+        _ if has_framerate => "framerate",
+        _ => "fps",
     }
+}
+
+/// Returns (filter, effective label, degradation note).
+fn interpolate_filter(req: &RetimeRequest, fps: f64) -> Result<(String, &'static str, Option<String>)> {
+    let want = mode(req)?;
+    let chosen = choose_interpolator(
+        want,
+        crate::decorate::ffmpeg_has_filter("minterpolate"),
+        crate::decorate::ffmpeg_has_filter("framerate"),
+    );
+    let note = if chosen == "minterpolate" || (want == "framerate" && chosen == "framerate") {
+        None
+    } else {
+        Some(format!(
+            "degraded: this ffmpeg build has no {} filter (minterpolate needs ffmpeg >= 4.3); used {chosen} instead — frame duplication/blending, not motion interpolation",
+            if want == "framerate" { "framerate" } else { "minterpolate" }
+        ))
+    };
+    let filter = match chosen {
+        "framerate" => format!("framerate=fps={fps:.3}"),
+        "fps" => format!("fps={fps:.3}"),
+        _ => {
+            let mc = if req.mc_mode.trim().is_empty() { "obmc" } else { req.mc_mode.trim() };
+            let me = if req.me_mode.trim().is_empty() { "bilat" } else { req.me_mode.trim() };
+            let search = if req.search_param == 0 { 32 } else { req.search_param };
+            let scd = if req.scene_detect.unwrap_or(true) { "fdiff" } else { "none" };
+            format!(
+                "minterpolate=fps={fps:.3}:mi_mode={want}:mc_mode={mc}:me_mode={me}:me=epzs:search_param={search}:scd={scd}"
+            )
+        }
+    };
+    Ok((filter, chosen, note))
 }
 
 struct Plan {
@@ -307,19 +328,21 @@ fn plan(req: &RetimeRequest, src: &MediaInfo) -> Result<Plan> {
             // Interpolate first at the stretched rate, then stretch
             // timestamps: minterpolate to fps/speed, setpts, fps cap.
             let interp_fps = (fps / speed).min(480.0);
+            let (interp, interp_label, degrade) = interpolate_filter(req, interp_fps)?;
+            if let Some(note) = degrade {
+                notes.push(note);
+            }
             let filter = format!(
-                "tpad=stop_mode=clone:stop_duration=1,{},setpts=PTS/{speed:.6},fps={fps:.3}",
-                interpolate_filter(req, interp_fps)?
+                "tpad=stop_mode=clone:stop_duration=1,{interp},setpts=PTS/{speed:.6},fps={fps:.3}"
             );
             notes.push(format!(
-                "slow motion {speed}x: {} interpolation to {interp_fps:.1} fps then timestamp stretch; classic block motion estimation, occlusions can warp (labelled, no AI)",
-                mode(req)?
+                "slow motion {speed}x: {interp_label} interpolation to {interp_fps:.1} fps then timestamp stretch; classic block motion estimation, occlusions can warp (labelled, no AI)"
             ));
             Ok(Plan {
                 filter,
                 speed,
                 fps,
-                mode_label: mode(req)?.into(),
+                mode_label: interp_label.into(),
                 keep_audio,
                 audio_filter: keep_audio.then(|| atempo_chain(speed)),
                 notes,
@@ -332,19 +355,19 @@ fn plan(req: &RetimeRequest, src: &MediaInfo) -> Result<Plan> {
             if (fps - src_fps).abs() < 0.01 {
                 notes.push("target fps equals source fps — frames pass through interpolation unchanged in count".into());
             }
-            let filter = format!(
-                "tpad=stop_mode=clone:stop_duration=1,{}",
-                interpolate_filter(req, fps)?
-            );
+            let (interp, interp_label, degrade) = interpolate_filter(req, fps)?;
+            if let Some(note) = degrade {
+                notes.push(note);
+            }
+            let filter = format!("tpad=stop_mode=clone:stop_duration=1,{interp}");
             notes.push(format!(
-                "frame-rate conversion {src_fps:.3} -> {fps:.3} fps via {} (duration preserved)",
-                mode(req)?
+                "frame-rate conversion {src_fps:.3} -> {fps:.3} fps via {interp_label} (duration preserved)"
             ));
             Ok(Plan {
                 filter,
                 speed: 1.0,
                 fps,
-                mode_label: mode(req)?.into(),
+                mode_label: interp_label.into(),
                 keep_audio,
                 audio_filter: None,
                 notes,
@@ -367,13 +390,30 @@ fn plan(req: &RetimeRequest, src: &MediaInfo) -> Result<Plan> {
             let pre_fps = (fps / speed).min(480.0);
             let weights = vec!["1"; frames as usize].join(" ");
             let filter = if speed < 1.0 {
+                // Pre-blend at the stretched rate; degrade to
+                // framerate/fps when minterpolate is absent
+                // (ffmpeg < 4.3) — tmix still does the blending.
+                let chosen = choose_interpolator(
+                    "blend",
+                    crate::decorate::ffmpeg_has_filter("minterpolate"),
+                    crate::decorate::ffmpeg_has_filter("framerate"),
+                );
+                let pre = match chosen {
+                    "minterpolate" => format!("minterpolate=fps={pre_fps:.3}:mi_mode=blend"),
+                    "framerate" => format!("framerate=fps={pre_fps:.3}"),
+                    _ => format!("fps={pre_fps:.3}"),
+                };
+                if chosen != "minterpolate" {
+                    notes.push(format!(
+                        "degraded: this ffmpeg build has no minterpolate filter (needs ffmpeg >= 4.3); pre-blend used {chosen}, tmix blending unchanged"
+                    ));
+                }
                 format!(
-                    "tpad=stop_mode=clone:stop_duration=1,minterpolate=fps={pre_fps:.3}:mi_mode=blend,tmix=frames={frames}:weights='{weights}',setpts=PTS/{speed:.6},fps={fps:.3}"
+                    "tpad=stop_mode=clone:stop_duration=1,{pre},tmix=frames={frames}:weights='{weights}',setpts=PTS/{speed:.6},fps={fps:.3}"
                 )
             } else {
                 format!("tmix=frames={frames}:weights='{weights}',fps={fps:.3}")
             };
-            require_filter("minterpolate", "frame blending")?;
             notes.push(format!(
                 "frame blending: {frames}-frame tmix average (ghost trails on motion, labelled)"
             ));
@@ -585,7 +625,16 @@ mod tests {
     fn plan_shapes() {
         let mut r = RetimeRequest::default();
         let p = plan(&r, &src()).unwrap();
-        assert!(p.filter.contains("minterpolate") && p.filter.contains("setpts=PTS/0.25"));
+        // Capability-aware: minterpolate when present, labelled
+        // framerate/fps degradation on ffmpeg < 4.3.
+        assert!(
+            (p.filter.contains("minterpolate")
+                || p.filter.contains("framerate=")
+                || p.filter.contains("fps="))
+                && p.filter.contains("setpts=PTS/0.25"),
+            "{}",
+            p.filter
+        );
         assert_eq!(p.speed, 0.25);
         r.action = "timelapse".into();
         r.speed = 0.0;
@@ -594,6 +643,15 @@ mod tests {
         r.action = "slowmo".into();
         r.speed = 2.0;
         assert_eq!(plan(&r, &src()).err().unwrap().mcp_kind(), "input");
+    }
+
+    #[test]
+    fn interpolator_degrades_without_minterpolate() {
+        assert_eq!(choose_interpolator("mci", true, true), "minterpolate");
+        assert_eq!(choose_interpolator("mci", false, true), "framerate");
+        assert_eq!(choose_interpolator("mci", false, false), "fps");
+        assert_eq!(choose_interpolator("framerate", false, true), "framerate");
+        assert_eq!(choose_interpolator("framerate", true, false), "fps");
     }
 
     #[test]

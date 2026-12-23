@@ -26,7 +26,6 @@ use crate::driver_common::{ffprobe_duration, run_with_timeout, DriverError};
 use crate::rust_form::Result;
 use std::path::{Path, PathBuf};
 
-const FONT: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 const TOL_S: f64 = 0.15;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,14 +181,14 @@ pub fn run_declarative_edit(req: DeclarativeEditRequest) -> Result<DeclarativeEd
         }
         let seg = req.workdir.join(format!("seg{i}.mp4"));
         if let Some(title) = &clip.title {
-            if !Path::new(FONT).is_file() {
-                return Err(DriverError::MissingTool(format!(
-                    "title font not found: {FONT} (needed for drawtext)"
-                )));
-            }
+            let font = crate::tools::overlay::resolve_font(None, None)?;
+            let font_arg = crate::tools::overlay::escape_drawtext(
+                &crate::driver_common::strip_verbatim_prefix(&font.to_string_lossy())
+                    .replace('\\', "/"),
+            );
             let safe_title = crate::tools::overlay::escape_drawtext(title);
             let vf = format!(
-                "drawtext=fontfile='{FONT}':expansion=none:text='{safe_title}':fontsize=32:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2"
+                "drawtext=fontfile='{font_arg}':expansion=none:text='{safe_title}':fontsize=32:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2"
             );
             run_ffmpeg(
                 &[
@@ -237,7 +236,7 @@ pub fn run_declarative_edit(req: DeclarativeEditRequest) -> Result<DeclarativeEd
     let list_path = req.workdir.join("concat.txt");
     let mut list = String::new();
     for seg in &segment_paths {
-        list.push_str(&format!("file '{}'\n", abs(seg).display()));
+        list.push_str(&crate::driver_common::ffmpeg_concat_entry(&abs(seg)));
     }
     std::fs::write(&list_path, list).map_err(|e| {
         DriverError::Input(format!(

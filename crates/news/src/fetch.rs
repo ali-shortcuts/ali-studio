@@ -581,7 +581,7 @@ fn connect_proxy_tcp(proxy: &ProxyConfig, deadline: Instant) -> Result<TcpStream
         .map_err(|e| format!("fetcher: proxy dns {}: {e}", proxy.host))?
         .collect();
     for addr in &addrs {
-        match TcpStream::connect_timeout(addr, remaining) {
+        match unified_core::net::connect_timeout(addr, remaining) {
             Ok(s) => {
                 s.set_timeouts(remaining);
                 return Ok(s);
@@ -856,7 +856,7 @@ fn fetch_url_inner(url: &str, opts: &FetchOptions) -> Result<FetchResponse, Stri
                     } else {
                         remaining
                     };
-                    match TcpStream::connect_timeout(addr, slice.min(remaining)) {
+                    match unified_core::net::connect_timeout(addr, slice.min(remaining)) {
                         Ok(stream) => {
                             tcp = Some(stream);
                             break;

@@ -2034,9 +2034,20 @@ mod tests {
         let args = launch_args(&config);
         assert!(args.contains(&"--remote-debugging-port=9222".to_string()));
         assert!(args.contains(&"--remote-debugging-address=127.0.0.1".to_string()));
-        assert!(args
+        // Build the expected argument from path components: on
+        // Windows `display()` renders separators as backslashes
+        // (`\data\app\one-browser\profile`), so a hard-coded
+        // forward-slash string only matches on Unix.
+        let expected_profile = Path::new("/data/app").join("one-browser").join("profile");
+        assert_eq!(config.profile_dir, expected_profile);
+        let user_data_dirs: Vec<&String> = args
             .iter()
-            .any(|a| a == "--user-data-dir=/data/app/one-browser/profile"));
+            .filter(|a| a.starts_with("--user-data-dir="))
+            .collect();
+        assert_eq!(
+            user_data_dirs,
+            vec![&format!("--user-data-dir={}", expected_profile.display())]
+        );
         // No profile reset, no incognito, no check-weakening flags.
         for forbidden in ["--incognito", "--disable-web-security", "--remote-debugging-address=0.0.0.0"] {
             assert!(!args.iter().any(|a| a.contains(forbidden)), "{forbidden}");

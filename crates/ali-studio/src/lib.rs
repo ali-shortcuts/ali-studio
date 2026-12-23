@@ -2730,7 +2730,7 @@ fn concat_sync(inputs: &[PathBuf], output: &PathBuf) -> Result<CutResult, VideoE
                 .map(|d| d.join(p))
                 .unwrap_or_else(|_| p.clone())
         });
-        list.push_str(&format!("file '{}'\n", abs.to_string_lossy().replace('\'', "'\\''")));
+        list.push_str(&crate::driver_common::ffmpeg_concat_entry(&abs));
     }
     std::fs::write(&list_path, list)?;
     let args: Vec<String> = vec![
@@ -2823,7 +2823,7 @@ pub struct DriverToolPaths {
 
 fn driver_tool_paths() -> DriverToolPaths {
     let manifest = env!("CARGO_MANIFEST_DIR");
-    let venv = format!("{manifest}/../../work/install-audio-scene/venv/bin");
+    let venv_dir = std::path::PathBuf::from(format!("{manifest}/../../work/install-audio-scene/venv"));
     let drivers = format!("{manifest}/../../work/drivers-scene-silence");
     let env_or = |var: &str, fallback: String| {
         std::env::var(var)
@@ -2831,8 +2831,8 @@ fn driver_tool_paths() -> DriverToolPaths {
             .unwrap_or_else(|_| PathBuf::from(fallback))
     };
     DriverToolPaths {
-        python: env_or("ALI_STUDIO_PYTHON", format!("{venv}/python")),
-        auto_editor: env_or("ALI_STUDIO_AUTO_EDITOR", format!("{venv}/auto-editor")),
+        python: env_or("ALI_STUDIO_PYTHON", crate::driver_common::venv_program(&venv_dir, "python").to_string_lossy().into_owned()),
+        auto_editor: env_or("ALI_STUDIO_AUTO_EDITOR", crate::driver_common::venv_program(&venv_dir, "auto-editor").to_string_lossy().into_owned()),
         vad_sidecar: env_or(
             "ALI_STUDIO_VAD_SIDECAR",
             format!("{drivers}/vad_sidecar.py"),
@@ -3325,7 +3325,23 @@ impl VideoEngine for FfmpegEngine {
             let tracks = project.timeline.tracks.len();
             let duration_s = project.timeline.duration_seconds();
             let json = project.to_otio_json()?;
-            std::fs::write(&output, &json)?;
+            // The caller names the output file; its parent may not
+            // exist yet (fresh export folder). Create it instead of
+            // failing with a bare io NotFound (CI wave-17 root cause).
+            if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    VideoError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("export-otio: cannot create output directory {}: {e}", parent.display()),
+                    ))
+                })?;
+            }
+            std::fs::write(&output, &json).map_err(|e| {
+                VideoError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("export-otio: cannot write {}: {e}", output.display()),
+                ))
+            })?;
             Ok(OtioExportResult {
                 output,
                 clips,

@@ -65,7 +65,7 @@ impl RenderPlan {
     /// file:// URL for one frame: the page reads `t` from the query
     /// and seeks. Same seek contract as the vawe driver.
     pub fn frame_url(&self, t: f64) -> String {
-        format!("file://{}?t={:.6}", self.html.display(), t)
+        format!("{}?t={:.6}", crate::driver_common::file_url(&self.html), t)
     }
 }
 
@@ -135,19 +135,15 @@ pub struct RenderReport {
     pub verified: bool,
 }
 
-/// Resolve the three subprocess tools. Env vars win, else this VM's
-/// defaults: the cached chrome-headless-shell, system ffmpeg and
-/// ffprobe. Nothing is downloaded.
+/// Resolve the three subprocess tools. Env vars win, else PATH
+/// lookup (Windows .exe aware). Nothing is downloaded.
 pub fn tool_paths() -> (PathBuf, PathBuf, PathBuf) {
-    let chrome = std::env::var("ALI_STUDIO_CHROME").unwrap_or_else(|_| {
-        "/home/hatch/.cache/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell"
-            .to_string()
-    });
-    let ffmpeg =
-        std::env::var("ALI_STUDIO_FFMPEG").unwrap_or_else(|_| "/usr/bin/ffmpeg".to_string());
-    let ffprobe =
-        std::env::var("ALI_STUDIO_FFPROBE").unwrap_or_else(|_| "/usr/bin/ffprobe".to_string());
-    (PathBuf::from(chrome), PathBuf::from(ffmpeg), PathBuf::from(ffprobe))
+    use crate::driver_common::resolve_tool;
+    (
+        resolve_tool("ALI_STUDIO_CHROME", &["chrome-headless-shell", "chrome", "chromium", "google-chrome"]),
+        resolve_tool("ALI_STUDIO_FFMPEG", &["ffmpeg"]),
+        resolve_tool("ALI_STUDIO_FFPROBE", &["ffprobe"]),
+    )
 }
 
 /// Render one composition: screenshot every frame, encode, verify with

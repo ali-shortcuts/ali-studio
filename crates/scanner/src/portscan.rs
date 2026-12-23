@@ -31,8 +31,9 @@ pub struct PortScanOptions {
     /// Maximum connection starts per second across the whole scan.
     /// `None` = bounded only by concurrency. Values are clamped to >= 1.
     pub rate_limit_per_sec: Option<u32>,
-    /// Passively read a short banner (and HEAD / on web ports) for
-    /// fingerprinting. Adds up to ~300ms per open port.
+    /// Passively read a short banner (and HEAD / on silent web
+    /// ports) for fingerprinting. Adds up to ~600ms per open port,
+    /// bounded by concurrency.
     pub grab_banner: bool,
 }
 
@@ -102,30 +103,13 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
             }
         }
     };
-    match TcpStream::connect_timeout(&addr, timeout) {
+    match unified_core::net::connect_timeout(&addr, timeout) {
         Ok(mut stream) => {
-            let mut banner = None;
-            if options.grab_banner {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-                if matches!(port, 80 | 8000 | 8080 | 8888) {
-                    let _ = stream.write_all(b"HEAD / HTTP/1.0\r\nHost: scan\r\n\r\n");
-                }
-                let mut buf = [0u8; 512];
-                if let Ok(n) = stream.read(&mut buf) {
-                    if n > 0 {
-                        banner = Some(
-                            String::from_utf8_lossy(&buf[..n])
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .chars()
-                                .take(200)
-                                .collect(),
-                        );
-                    }
-                }
-            }
+            let banner = if options.grab_banner {
+                grab_banner(&mut stream, port, Duration::from_millis(600))
+            } else {
+                None
+            };
             let fingerprint = Some(fingerprint_banner(banner.as_deref().unwrap_or(""), Some(port)));
             PortScanResult {
                 port,
@@ -138,7 +122,12 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
             }
         }
         Err(e) => {
-            let state = if e.kind() == ErrorKind::ConnectionRefused {
+            // Closed = actively refused (kind + raw OS code, so
+            // Windows WSAECONNREFUSED counts); anything else is
+            // filtered/timeout, never guessed closed.
+            let state = if unified_core::net::classify_io_error(&e)
+                == unified_core::net::NetErrorClass::Refused
+            {
                 PortState::Closed
             } else {
                 PortState::FilteredOrTimeout
@@ -154,6 +143,85 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
             }
         }
     }
+}
+
+/// Grab a service banner without losing it to TCP segmentation or a
+/// reset. Two failure modes shaped this:
+///
+/// * A single `read` returns whatever segment arrived first, so a
+///   banner split across segments (or a CRLF split between `\r` and
+///   `\n`) was truncated and fingerprinting missed it. Accumulate
+///   until the first newline, EOF, the byte cap, or the deadline;
+///   bytes already read survive a later timeout/reset.
+/// * On web ports the old code sent `HEAD /` immediately. A non-HTTP
+///   service greeting on 8080 (SSH, say) writes its banner and may
+///   close with our probe still unread in its receive buffer, which
+///   makes the kernel answer RST and can discard the banner before
+///   we read it (observed on Windows CI: `ports.banner-mismatch`
+///   never fired). So listen passively first, like nmap: greeting
+///   services identify themselves; only a silent web port gets the
+///   HEAD probe, then we read its response the same way.
+pub(crate) fn grab_banner(stream: &mut TcpStream, port: u16, budget: Duration) -> Option<String> {
+    const MAX_BANNER_BYTES: usize = 512;
+    let deadline = Instant::now() + budget;
+    // Greeting services speak first, usually at once; give them a
+    // generous slice of the budget before probing a web port.
+    let passive_until = Instant::now() + budget.min(Duration::from_millis(250));
+    let mut buf: Vec<u8> = Vec::new();
+
+    fn read_until_line(
+        stream: &mut TcpStream,
+        buf: &mut Vec<u8>,
+        until: Instant,
+        cap: usize,
+    ) {
+        let mut chunk = [0u8; 256];
+        while buf.len() < cap && !buf.contains(&b'\n') {
+            let Some(left) = until.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+                break;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break, // EOF: keep whatever arrived
+                Ok(n) => {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                // Timeout (WouldBlock/TimedOut, platform-dependent),
+                // reset, or any other error: preserve partial bytes.
+                Err(_) => break,
+            }
+        }
+    }
+
+    read_until_line(stream, &mut buf, passive_until, MAX_BANNER_BYTES);
+    if buf.is_empty() && matches!(port, 80 | 8000 | 8080 | 8888) {
+        // Silent web port: probe, then read the response line.
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+        if stream
+            .write_all(b"HEAD / HTTP/1.0\r\nHost: scan\r\n\r\n")
+            .is_ok()
+        {
+            read_until_line(stream, &mut buf, deadline, MAX_BANNER_BYTES);
+        }
+    } else if !buf.contains(&b'\n') {
+        // Partial greeting still trickling in: use the rest of the
+        // budget rather than fingerprinting a fragment.
+        read_until_line(stream, &mut buf, deadline, MAX_BANNER_BYTES);
+    }
+
+    let line: String = String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(200)
+        .collect();
+    (!line.is_empty()).then_some(line)
 }
 
 /// Scan `ports` on the single explicitly named `host`. Ports are sorted and
@@ -273,6 +341,7 @@ fn scan_ports_inner(
             ports.len()
         ));
     }
+    let host = crate::validate_host(host)?;
     let resolved: Vec<String> = (host, 80)
         .to_socket_addrs()
         .map_err(|e| format!("dns {host}: {e}"))?
@@ -361,6 +430,74 @@ mod tests {
         );
         let closed_result = report.ports.iter().find(|r| r.port == closed).unwrap();
         assert_eq!(closed_result.state, PortState::Closed);
+    }
+
+    /// Connect a client stream to a one-shot server running `serve`.
+    fn banner_pair<F>(serve: F) -> TcpStream
+    where
+        F: FnOnce(TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((s, _)) = listener.accept() {
+                serve(s);
+            }
+        });
+        TcpStream::connect(("127.0.0.1", port)).unwrap()
+    }
+
+    #[test]
+    fn banner_split_across_segments_and_crlf_is_reassembled() {
+        let mut stream = banner_pair(|mut s| {
+            for part in [&b"SSH-2.0-Open"[..], b"SSH_9.6\r", b"\n"] {
+                let _ = s.write_all(part);
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        // Port 8080: a greeting service on a web port must be heard
+        // passively, in full, despite segmentation.
+        let banner = grab_banner(&mut stream, 8080, Duration::from_millis(600));
+        assert_eq!(banner.as_deref(), Some("SSH-2.0-OpenSSH_9.6"));
+    }
+
+    #[test]
+    fn banner_greeting_then_immediate_close_survives() {
+        // The Windows CI failure shape: server greets and drops the
+        // socket at once. No probe may be sent before the greeting,
+        // or the unread probe turns the close into a reset that can
+        // discard the banner.
+        let mut stream = banner_pair(|mut s| {
+            let _ = s.write_all(b"SSH-2.0-OpenSSH_9.6\r\n");
+        });
+        let banner = grab_banner(&mut stream, 8080, Duration::from_millis(600));
+        assert_eq!(banner.as_deref(), Some("SSH-2.0-OpenSSH_9.6"));
+    }
+
+    #[test]
+    fn banner_silent_web_port_gets_head_probe() {
+        let mut stream = banner_pair(|mut s| {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req = [0u8; 128];
+            let n = s.read(&mut req).unwrap_or(0);
+            assert!(
+                String::from_utf8_lossy(&req[..n]).starts_with("HEAD /"),
+                "silent web port must be probed"
+            );
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nServer: test\r\n\r\n");
+        });
+        let banner = grab_banner(&mut stream, 8080, Duration::from_millis(900));
+        assert_eq!(banner.as_deref(), Some("HTTP/1.1 200 OK"));
+    }
+
+    #[test]
+    fn banner_partial_line_at_eof_is_kept() {
+        let mut stream = banner_pair(|mut s| {
+            let _ = s.write_all(b"220 mail ready");
+        });
+        let banner = grab_banner(&mut stream, 25, Duration::from_millis(600));
+        assert_eq!(banner.as_deref(), Some("220 mail ready"));
     }
 
     #[test]

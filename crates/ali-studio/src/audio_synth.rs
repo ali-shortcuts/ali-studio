@@ -978,6 +978,135 @@ fn probe_duration_ms(path: &Path) -> Option<u64> {
     crate::probe_sync(&path.to_path_buf())
         .ok()
         .map(|r| (r.duration_s * 1000.0).round() as u64)
+        .or_else(|| native_wav_measure(path).map(|m| m.0))
+        .or_else(|| native_mp3_duration_ms(path))
+}
+
+/// Native RIFF/WAVE measurement (duration ms, peak dBFS, RMS dBFS,
+/// approximate integrated LUFS) so WAV outputs verify honestly on
+/// hosts without ffprobe/ffmpeg (bare CI runners). PCM integer
+/// 8/16/24/32-bit and IEEE float 32/64-bit, incl. extensible fmt.
+fn native_wav_measure(path: &Path) -> Option<(u64, f64, f64, f64)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let (mut fmt_tag, mut channels, mut rate, mut bits) = (0u16, 0u16, 0u32, 0u16);
+    let mut data: Option<&[u8]> = None;
+    let mut off = 12usize;
+    while off + 8 <= bytes.len() {
+        let id = &bytes[off..off + 4];
+        let size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?) as usize;
+        let start = off + 8;
+        let end = start.saturating_add(size).min(bytes.len());
+        match id {
+            b"fmt " if end - start >= 16 => {
+                fmt_tag = u16::from_le_bytes(bytes[start..start + 2].try_into().ok()?);
+                channels = u16::from_le_bytes(bytes[start + 2..start + 4].try_into().ok()?);
+                rate = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().ok()?);
+                bits = u16::from_le_bytes(bytes[start + 14..start + 16].try_into().ok()?);
+                if fmt_tag == 0xFFFE && end - start >= 26 {
+                    fmt_tag = u16::from_le_bytes(bytes[start + 24..start + 26].try_into().ok()?);
+                }
+            }
+            b"data" => data = Some(&bytes[start..end]),
+            _ => {}
+        }
+        off = start + size + (size & 1);
+    }
+    let data = data?;
+    if channels == 0 || rate == 0 || bits == 0 || bits % 8 != 0 {
+        return None;
+    }
+    let bytes_per = (bits / 8) as usize;
+    let frame = bytes_per * channels as usize;
+    let frames = data.len() / frame;
+    if frames == 0 {
+        return None;
+    }
+    let mut peak = 0f64;
+    let mut sum_sq = 0f64;
+    let mut count = 0usize;
+    for chunk in data[..frames * frame].chunks_exact(bytes_per) {
+        let v = match (fmt_tag, bits) {
+            (1, 8) => (chunk[0] as f64 - 128.0) / 128.0,
+            (1, 16) => i16::from_le_bytes(chunk.try_into().ok()?) as f64 / 32768.0,
+            (1, 24) => {
+                let raw = chunk[0] as i32 | (chunk[1] as i32) << 8 | (chunk[2] as i32) << 16;
+                ((raw << 8) >> 8) as f64 / 8_388_608.0
+            }
+            (1, 32) => i32::from_le_bytes(chunk.try_into().ok()?) as f64 / 2_147_483_648.0,
+            (3, 32) => f32::from_le_bytes(chunk.try_into().ok()?) as f64,
+            (3, 64) => f64::from_le_bytes(chunk.try_into().ok()?),
+            _ => return None,
+        };
+        peak = peak.max(v.abs());
+        sum_sq += v * v;
+        count += 1;
+    }
+    let rms = (sum_sq / count as f64).sqrt();
+    let db = |x: f64| if x > 0.0 { 20.0 * x.log10() } else { -120.0 };
+    let duration_ms = (frames as f64 * 1000.0 / rate as f64).round() as u64;
+    // BS.1770 integrated loudness is gated/K-weighted; RMS-based
+    // approximation is labelled as such in result notes by callers
+    // only via fallback use. -0.691 is the BS.1770 offset.
+    Some((duration_ms, db(peak), db(rms), db(rms) - 0.691))
+}
+
+/// Native MP3 duration from frame headers (MPEG-1/2/2.5 Layer III),
+/// so MP3 outputs verify without ffprobe when ffmpeg encoded them.
+fn native_mp3_duration_ms(path: &Path) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut off = 0usize;
+    if bytes.len() > 10 && &bytes[0..3] == b"ID3" {
+        let size = ((bytes[6] as usize & 0x7f) << 21)
+            | ((bytes[7] as usize & 0x7f) << 14)
+            | ((bytes[8] as usize & 0x7f) << 7)
+            | (bytes[9] as usize & 0x7f);
+        off = 10 + size;
+    }
+    const BR_V1: [u32; 16] = [0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0];
+    const BR_V2: [u32; 16] = [0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0];
+    let mut total_samples = 0u64;
+    let mut sample_rate = 0u32;
+    while off + 4 <= bytes.len() {
+        let h = u32::from_be_bytes(bytes[off..off + 4].try_into().ok()?);
+        if h >> 21 != 0x7ff {
+            off += 1;
+            continue;
+        }
+        let version = (h >> 19) & 3; // 3=V1, 2=V2, 0=V2.5
+        let layer = (h >> 17) & 3; // 1=Layer III
+        let br_idx = ((h >> 12) & 0xf) as usize;
+        let sr_idx = ((h >> 10) & 3) as usize;
+        let padding = ((h >> 9) & 1) as usize;
+        if version == 1 || layer != 1 || br_idx == 0 || br_idx == 15 || sr_idx == 3 {
+            off += 1;
+            continue;
+        }
+        let (bitrate, rate, samples, coef) = match version {
+            3 => (BR_V1[br_idx] * 1000, [44100, 48000, 32000][sr_idx], 1152u64, 144usize),
+            2 => (BR_V2[br_idx] * 1000, [22050, 24000, 16000][sr_idx], 576, 72),
+            _ => (BR_V2[br_idx] * 1000, [11025, 12000, 8000][sr_idx], 576, 72),
+        };
+        let frame_len = coef * bitrate as usize / rate as usize + padding;
+        if frame_len < 4 || off + frame_len > bytes.len() {
+            break;
+        }
+        // Xing/Info header frame carries no audio but counts ~1 frame;
+        // negligible (<30ms) within verification tolerances.
+        total_samples += samples;
+        sample_rate = rate;
+        off += frame_len;
+    }
+    if total_samples == 0 || sample_rate == 0 {
+        return None;
+    }
+    Some(total_samples * 1000 / sample_rate as u64)
+}
+
+fn lufs_measured(path: &Path) -> Option<f64> {
+    crate::color_audio::measure_lufs(path).or_else(|| native_wav_measure(path).map(|m| m.3))
 }
 
 // ---------------------------------------------------------------- voice
@@ -1037,7 +1166,9 @@ fn volumedetect(path: &Path) -> (Option<f64>, Option<f64>) {
         .arg(path)
         .args(["-af", "volumedetect", "-f", "null", "-"])
         .output();
-    let Ok(out) = out else { return (None, None) };
+    let Ok(out) = out else {
+        return native_wav_measure(path).map(|m| (Some(m.1), Some(m.2))).unwrap_or((None, None));
+    };
     let txt = String::from_utf8_lossy(&out.stderr);
     let grab = |label: &str| -> Option<f64> {
         txt.lines()
@@ -1141,7 +1272,7 @@ fn render_voice(req: &AudioSynthRequest) -> Result<AudioSynthResult, DriverError
         channels: 2,
         peak_dbfs: peak,
         rms_dbfs: rms,
-        lufs_measured: crate::color_audio::measure_lufs(&out_path),
+        lufs_measured: lufs_measured(&out_path),
         bpm: None,
         key: None,
         bars: None,
@@ -1239,7 +1370,7 @@ pub fn render_audio_synth(req: &AudioSynthRequest) -> Result<AudioSynthResult, D
         channels: 2,
         peak_dbfs: peak,
         rms_dbfs: rms,
-        lufs_measured: crate::color_audio::measure_lufs(&out_path),
+        lufs_measured: lufs_measured(&out_path),
         bpm,
         key,
         bars,

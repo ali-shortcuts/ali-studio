@@ -435,8 +435,10 @@ mod tests {
         // VAD finds no speech on a sine tone (correct — Agent E), so the
         // guard is the loudness fallback and auto-editor should cut to 2.2 s.
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let venv = manifest.join("../../work/install-audio-scene/venv/bin");
-        if !venv.join("python").is_file() || !venv.join("auto-editor").is_file() {
+        let venv_dir = manifest.join("../../work/install-audio-scene/venv");
+        let venv_python = crate::driver_common::venv_program(&venv_dir, "python");
+        let venv_auto = crate::driver_common::venv_program(&venv_dir, "auto-editor");
+        if !venv_python.is_file() || !venv_auto.is_file() {
             eprintln!("SKIP: Agent E venv not present");
             return;
         }
@@ -448,10 +450,10 @@ mod tests {
         }
         let tmp = test_tmp_dir("trim");
         let opts = SilenceTrimOptions::new(
-            venv.join("python"),
+            venv_python,
             drivers.join("vad_sidecar.py"),
             drivers.join("silero_vad.onnx"),
-            venv.join("auto-editor"),
+            venv_auto,
             tmp.clone(),
         );
         let out = tmp.join("test-trimmed.mp4");
@@ -469,8 +471,11 @@ mod tests {
         // --keep semantics check: keep the SILENT 4-6 s range. If --keep
         // works, auto-editor must keep it despite the loudness cut.
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let venv = manifest.join("../../work/install-audio-scene/venv/bin");
-        if !venv.join("auto-editor").is_file() {
+        let venv_auto = crate::driver_common::venv_program(
+            &manifest.join("../../work/install-audio-scene/venv"),
+            "auto-editor",
+        );
+        if !venv_auto.is_file() {
             eprintln!("SKIP: Agent E venv not present");
             return;
         }
@@ -482,7 +487,7 @@ mod tests {
         let tmp = test_tmp_dir("keep");
         let out = tmp.join("test-kept.mp4");
         let (code, _o, err) = crate::driver_common::run_with_timeout(
-            &venv.join("auto-editor").to_string_lossy(),
+            &venv_auto.to_string_lossy(),
             &[
                 input.to_string_lossy().into_owned(),
                 "-o".into(),

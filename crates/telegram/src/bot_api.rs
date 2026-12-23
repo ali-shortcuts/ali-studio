@@ -290,7 +290,7 @@ impl HttpTransport {
             .map_err(|e| ApiError::Transport(token.redact(&format!("DNS lookup failed: {e}"))))?
             .next()
             .ok_or_else(|| ApiError::Transport("DNS lookup returned no address".to_string()))?;
-        let tcp = TcpStream::connect_timeout(&addr, self.timeout)
+        let tcp = unified_core::net::connect_timeout(&addr, self.timeout)
             .map_err(|e| ApiError::Transport(token.redact(&format!("connect failed: {e}"))))?;
         tcp.set_read_timeout(Some(self.timeout)).ok();
         tcp.set_write_timeout(Some(self.timeout)).ok();

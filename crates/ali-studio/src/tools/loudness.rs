@@ -248,7 +248,7 @@ pub fn run_loudness(req: &LoudnessRequest) -> Result<LoudnessResult, DriverError
         args.push("-o".into());
         args.push(o.to_string_lossy().into_owned());
     }
-    let (code, stdout, stderr) = run_with_timeout("python3", &args, None, req.timeout_secs, None)?;
+    let (code, stdout, stderr) = run_with_timeout(&crate::driver_common::python_program(), &args, None, req.timeout_secs, None)?;
     if code != 0 {
         return Err(DriverError::FfmpegError(format!(
             "loudness.py exited {code}: {}",

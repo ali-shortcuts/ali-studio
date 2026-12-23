@@ -1,19 +1,31 @@
-# unified v0.1 — CI: build + test on Linux and Windows (parallel jobs).
+# unified v0.1 - CI: 5 parallel machines (3 Linux + 2 Windows), wave 19.
 #
-# Prepared locally (wave 9, lane H). NOT yet run on GitHub: first run after
-# the owner's push approval is the real proof, especially the Windows job
-# (native MSVC here; the release packaging job in release.yml separately
-# uses the x86_64-pc-windows-gnu + mingw path of
-# installer/windows/package-windows.ps1, exactly as proven locally).
+# Prepared locally. NOT pushed by this lane: the parent applies it after
+# PR2 merges, to avoid a workflow-file conflict. First GitHub run after
+# that is the real proof; nothing here is claimed proven on GitHub yet.
 #
-# Rules baked in:
-#   - user-visible version is exactly two numbers: v0.1 (never a three-number form);
-#     Cargo.toml's internal 0.1.0 is tooling-only and never surfaced.
+# Design (full rationale, counts and estimates: docs/ci-wave19.md):
+#   - exactly 5 jobs total: one matrix, five entries, fail-fast off so one
+#     red shard never cancels the other four machines.
+#   - every workspace package is tested exactly once per OS (14 Linux +
+#     14 Windows package slots); the linux-core shard re-checks that
+#     against crates/*/Cargo.toml on every run, so adding a crate without
+#     assigning it to a shard fails CI instead of silently dropping it.
+#   - ali-studio is 2,476 of 4,229 wave-18 tests (59%) and by far the
+#     largest crate, so it anchors its own shard on each OS; the other
+#     shards split the remaining 1,753 tests as evenly as package
+#     boundaries allow.
+#   - source guards (version, shell syntax, English-only source gate,
+#     SBOM determinism, shard-coverage check) run once, on linux-core.
+#   - the release package build + binary English gate + smoke test run
+#     inside a sections shard on each OS (never the ali-studio shard,
+#     which is already the critical path), after that shard's tests
+#     pass; there is deliberately no sixth package job. A red studio
+#     shard still fails the whole workflow, so nothing ships on a
+#     partial pass.
+#   - user-visible version is exactly two numbers: v0.1 (never a
+#     three-number form); Cargo.toml's internal 0.1.0 is tooling-only.
 #   - no publish/push side effects: this workflow only builds and tests.
-#   - the ali-studio media crate is huge and OOMs fully optimized in small
-#     environments, so the release build mirrors packaging/rebuild-dist.sh
-#     (media crate opt-level=0; set UNIFIED_LOW_MEMORY=0 locally for full
-#     optimization on a high-RAM machine).
 
 name: CI
 
@@ -27,33 +39,179 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  # Media crate is huge; 2 parallel jobs is the Windows script's setting and
-  # a safe ceiling for hosted runners. Raise only with RAM evidence.
-  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
   UNIFIED_VERSION: v0.1
 
 jobs:
-  linux:
-    name: Linux build + test
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: ${{ matrix.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # --- Linux machine 1/3: core + orchestration + gateway ---
+          # 128 + 228 + 447 + 15 = 818 wave-18 tests. Runs the once-only
+          # source guards.
+          - shard: linux-core
+            name: Linux core/orchestration/gateway
+            os: linux
+            runs-on: ubuntu-latest
+            packages: "unified-core unified-orchestration unified-gateway agent-training"
+            guards: true
+            package-build: false
+            python: python3
+            binary: target/release/unified
+            build-jobs: "4"
+            timeout-minutes: 60
+          # --- Linux machine 2/3: website + sections + unified ---
+          # 293 + 144 + 113 + 112 + 96 + 35 + 11 + 70 = 874 tests.
+          # Owns `unified`, so it also does the Linux release build.
+          - shard: linux-sections
+            name: Linux website/news/scanner/telegram/media/skills/brain/unified
+            os: linux
+            runs-on: ubuntu-latest
+            packages: "unified-website unified-news unified-scanner unified-media unified-telegram unified-skills agent-brain unified"
+            guards: false
+            package-build: true
+            python: python3
+            binary: target/release/unified
+            build-jobs: "4"
+            timeout-minutes: 60
+          # --- Linux machine 3/3: ali-studio + engines (heaviest) ---
+          # 2,476 + 61 = 2,537 tests. Build jobs stay at 2: the media
+          # crate is huge and can OOM fully parallel in small runners.
+          - shard: linux-studio
+            name: Linux ali-studio/engines
+            os: linux
+            runs-on: ubuntu-latest
+            packages: "ali-studio unified-engines"
+            guards: false
+            package-build: false
+            python: python3
+            binary: target/release/unified
+            build-jobs: "2"
+            timeout-minutes: 90
+          # --- Windows machine 1/2: core + all sections ---
+          # 128 + 447 + 228 + 293 + 144 + 113 + 112 + 96 + 35 + 15 + 11
+          # = 1,622 tests (everything except ali-studio/engines/unified).
+          # Does the Windows release build: it already compiles nearly
+          # all of `unified`'s dependency tree, and it is far lighter
+          # than the ali-studio shard.
+          - shard: windows-sections
+            name: Windows core/sections
+            os: windows
+            runs-on: windows-latest
+            packages: "unified-core unified-gateway unified-orchestration unified-website unified-news unified-scanner unified-media unified-telegram unified-skills agent-training agent-brain"
+            guards: false
+            package-build: true
+            python: python
+            binary: target/release/unified.exe
+            build-jobs: "4"
+            timeout-minutes: 75
+          # --- Windows machine 2/2: ali-studio + engines + unified ---
+          # 2,476 + 61 + 70 = 2,607 tests (heaviest, critical path).
+          # No release build here; windows-sections carries it.
+          - shard: windows-studio
+            name: Windows ali-studio/engines/unified
+            os: windows
+            runs-on: windows-latest
+            packages: "ali-studio unified-engines unified"
+            guards: false
+            package-build: false
+            python: python
+            binary: target/release/unified.exe
+            build-jobs: "2"
+            timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: ${{ matrix.build-jobs }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
+      # Registry + git checkouts are shared by every shard on the same OS,
+      # so they use one OS-level cache; the compiled target directory is
+      # per-shard, because each shard builds a different package set.
+      - name: Cache cargo registry and git
+        uses: actions/cache@v4
         with:
-          shared-key: linux
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ matrix.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ matrix.os }}-cargo-registry-
+
+      - name: Cache cargo target (this shard)
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ matrix.os }}-${{ matrix.shard }}-target-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/*/Cargo.toml') }}
+          restore-keys: |
+            ${{ matrix.os }}-${{ matrix.shard }}-target-${{ hashFiles('Cargo.lock') }}-
+            ${{ matrix.os }}-${{ matrix.shard }}-target-
+
+      # ---- Once-only source guards (linux-core shard only) ----
+
+      - name: Shard coverage guard (every package exactly once per OS)
+        if: matrix.guards
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, re, sys
+          from collections import Counter
+
+          workspace = set()
+          for manifest in sorted(glob.glob("crates/*/Cargo.toml")):
+              text = open(manifest, encoding="utf-8").read()
+              match = re.search(r'(?m)^name\s*=\s*"([^"]+)"', text)
+              if not match:
+                  sys.exit(f"FAIL: no package name in {manifest}")
+              workspace.add(match.group(1))
+
+          ci = open(".github/workflows/ci.yml", encoding="utf-8").read()
+          entries = re.findall(
+              r'os:\s*(linux|windows)\s*\n\s+runs-on:[^\n]*\n\s+packages:\s*"([^"]+)"',
+              ci,
+          )
+          if len(entries) != 5:
+              sys.exit(f"FAIL: expected exactly 5 shards, found {len(entries)}")
+
+          ok = True
+          for os_name in ("linux", "windows"):
+              seen = Counter()
+              for entry_os, packages in entries:
+                  if entry_os == os_name:
+                      seen.update(packages.split())
+              missing = sorted(workspace - set(seen))
+              unknown = sorted(set(seen) - workspace)
+              duplicated = sorted(p for p, n in seen.items() if n != 1)
+              print(f"{os_name}: {sum(seen.values())} package slots, "
+                    f"{len(seen)} distinct, workspace has {len(workspace)}")
+              if missing:
+                  ok = False
+                  print(f"FAIL: {os_name} shards never test: {missing}")
+              if unknown:
+                  ok = False
+                  print(f"FAIL: {os_name} shards name unknown packages: {unknown}")
+              if duplicated:
+                  ok = False
+                  print(f"FAIL: {os_name} shards test more than once: {duplicated}")
+          if not ok:
+              sys.exit(1)
+          print("shard coverage OK: every package exactly once per OS")
+          PY
 
       - name: Version guard (exactly v0.1, two numbers)
+        if: matrix.guards
         shell: sh
         run: |
           set -eu
@@ -72,6 +230,7 @@ jobs:
           echo "version guard OK: $UNIFIED_VERSION"
 
       - name: Shell syntax check (packaging/installer/release scripts)
+        if: matrix.guards
         shell: sh
         run: |
           set -eu
@@ -80,9 +239,11 @@ jobs:
           done
 
       - name: English-only gate (shipped surfaces)
+        if: matrix.guards
         run: python3 scripts/english-gate.py --source
 
       - name: SBOM smoke test (deterministic CycloneDX from Cargo.lock)
+        if: matrix.guards
         shell: sh
         run: |
           set -eu
@@ -91,73 +252,50 @@ jobs:
           cmp "$RUNNER_TEMP/unified-v0.1-sbom.cdx.json" "$RUNNER_TEMP/unified-v0.1-sbom-again.cdx.json"
           echo "SBOM deterministic and generated cleanly"
 
-      - name: Test workspace
-        run: cargo test --workspace --locked
+      # ---- This shard's tests (every package on exactly one machine) ----
+
+      - name: Test shard packages (${{ matrix.shard }})
+        shell: bash
+        run: |
+          set -eu
+          args=""
+          for package in ${{ matrix.packages }}; do
+            args="$args -p $package"
+          done
+          echo "cargo test$args --locked --no-fail-fast"
+          cargo test $args --locked --no-fail-fast
+
+      # ---- Release package build, only after this shard's tests pass ----
+      # Runs in a sections shard per OS (linux-sections,
+      # windows-sections), after that shard's tests; no separate sixth
+      # job, and never on the ali-studio critical path. Mirrors
+      # packaging/rebuild-dist.sh (media crate opt-level=0).
 
       - name: Build release binary (mirrors packaging/rebuild-dist.sh)
+        if: matrix.package-build
         run: >-
           cargo build --release --locked -p unified
           --config 'profile.release.package.ali-studio.opt-level=0'
           --config 'profile.release.package.ali-studio.codegen-units=256'
 
-      - name: English-only gate (built Linux binary)
-        run: python3 scripts/english-gate.py target/release/unified
+      - name: English-only gate (built binary)
+        if: matrix.package-build
+        shell: bash
+        run: ${{ matrix.python }} scripts/english-gate.py ${{ matrix.binary }}
 
       - name: Smoke test (help shows v0.1; doctor exit 0=pass, 1=warnings only)
-        shell: sh
+        if: matrix.package-build
+        shell: bash
         run: |
           set -eu
-          ./target/release/unified --help | head -n 1
-          ./target/release/unified --help | head -n 1 | grep -q 'unified v0\.1'
+          ./${{ matrix.binary }} --help | head -n 1
+          ./${{ matrix.binary }} --help | head -n 1 | grep -q 'unified v0\.1'
           set +e
-          ./target/release/unified doctor
+          ./${{ matrix.binary }} doctor
           code=$?
           set -e
           echo "doctor exit: $code (0=all pass, 1=warnings only, 2=failures)"
-          [ "$code" -le 1 ]
-
-  windows:
-    name: Windows build + test
-    runs-on: windows-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust (stable, native MSVC target)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: windows
-
-      - name: Test workspace
-        run: cargo test --workspace --locked
-
-      - name: Build release binary (media crate unoptimized, as packaged)
-        run: >-
-          cargo build --release --locked -p unified
-          --config 'profile.release.package.ali-studio.opt-level=0'
-          --config 'profile.release.package.ali-studio.codegen-units=256'
-
-      - name: English-only gate (shipped surfaces + built Windows binary)
-        shell: pwsh
-        run: |
-          python scripts/english-gate.py --source
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/english-gate.py target/release/unified.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Smoke test (help shows v0.1; doctor exit 0=pass, 1=warnings only)
-        shell: pwsh
-        run: |
-          $help = & .\target\release\unified.exe --help
-          $help | Select-Object -First 1
-          if (($help | Select-Object -First 1) -notmatch 'unified v0\.1') {
-            Write-Error "help does not show exactly v0.1"
-            exit 1
-          }
-          & .\target\release\unified.exe doctor
-          $code = $LASTEXITCODE
-          Write-Host "doctor exit: $code (0=all pass, 1=warnings only, 2=failures)"
-          if ($code -gt 1) { exit $code }
+          case "$code" in
+            0|1) echo "doctor smoke OK (warnings, if any, are accepted)" ;;
+            *) echo "FAIL: doctor reported failures or could not run" >&2; exit "$code" ;;
+          esac

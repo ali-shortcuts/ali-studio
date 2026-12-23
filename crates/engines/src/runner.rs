@@ -9,7 +9,7 @@
 //! * The program must be a bare name (`[A-Za-z0-9._-]+`, resolved via
 //!   PATH by the OS) or an existing file path. Anything else is
 //!   rejected before spawn.
-//! * stdin is `/dev/null`; the environment is cleared and rebuilt
+//! * stdin is the null device; the environment is cleared and rebuilt
 //!   from a small allowlist (PATH, HOME, LANG, TMPDIR, SystemRoot /
 //!   TEMP on Windows) so secrets in the parent environment do not
 //!   leak into engine processes.
@@ -188,7 +188,13 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear();
-    for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SystemRoot", "TEMP", "TMP"] {
+    for key in [
+        "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SystemRoot", "TEMP", "TMP",
+        // Windows engine processes (ffmpeg/blender) routinely need
+        // these to locate DLLs, fonts and per-user config; none of
+        // them is a secret.
+        "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "WINDIR",
+    ] {
         if let Some(v) = std::env::var_os(key) {
             cmd.env(key, v);
         }
@@ -402,7 +408,54 @@ pub fn parse_hms(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
     use std::path::Path;
+
+    /// Cross-platform child process for the runner tests: the test
+    /// binary re-executes itself with a marker argument instead of
+    /// depending on Unix-only utilities (/bin/echo, /bin/sleep,
+    /// /bin/sh), which do not exist on Windows. Without the marker
+    /// (the normal test-suite run) this is a no-op.
+    #[test]
+    fn child_process_helper() {
+        let args: Vec<String> = std::env::args().collect();
+        let Some(pos) = args.iter().position(|a| a == "--engines-child") else {
+            return;
+        };
+        match args.get(pos + 1).map(String::as_str) {
+            Some("echo") => {
+                println!("{}", args.get(pos + 2).cloned().unwrap_or_default());
+            }
+            Some("sleep") => std::thread::sleep(Duration::from_secs(30)),
+            Some("spew") => {
+                let stdout = std::io::stdout();
+                let mut lock = stdout.lock();
+                let chunk = [b'a'; 8192];
+                let mut remaining = 2_000_000usize;
+                while remaining > 0 {
+                    let n = remaining.min(chunk.len());
+                    lock.write_all(&chunk[..n]).unwrap();
+                    remaining -= n;
+                }
+                lock.flush().unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    fn child_spec(mode: &str, extra: &[&str]) -> CommandSpec {
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut args = vec![
+            "--exact".to_string(),
+            "runner::tests::child_process_helper".to_string(),
+            "--nocapture".to_string(),
+            "--".to_string(),
+            "--engines-child".to_string(),
+            mode.to_string(),
+        ];
+        args.extend(extra.iter().map(|a| a.to_string()));
+        CommandSpec::new(exe, args)
+    }
 
     #[test]
     fn program_validation_rejects_shell_syntax() {
@@ -411,8 +464,12 @@ mod tests {
         for bad in ["ffmpeg; rm -rf ~", "ffmpeg $(id)", "ffmpeg|cat", "a b", "", "`id`"] {
             assert!(validate_program(Path::new(bad)).is_err(), "accepted {bad:?}");
         }
-        assert!(validate_program(Path::new("/nonexistent/ffmpeg")).is_err());
-        assert!(validate_program(Path::new("/bin/true")).is_ok());
+        let missing = std::env::temp_dir().join("definitely-not-an-engine-xyz").join("ffmpeg");
+        assert!(validate_program(&missing).is_err());
+        // An existing file path is accepted on every platform (the
+        // test binary itself; /bin/true does not exist on Windows).
+        let exe = std::env::current_exe().expect("test binary path");
+        assert!(validate_program(&exe).is_ok());
     }
 
     #[test]
@@ -421,7 +478,7 @@ mod tests {
         let marker = std::env::temp_dir().join("engines-shell-injection-marker");
         let _ = std::fs::remove_file(&marker);
         let payload = format!("x; touch {} ; echo $(touch {})", marker.display(), marker.display());
-        let spec = CommandSpec::new("/bin/echo", vec![payload.clone()]);
+        let spec = child_spec("echo", &[&payload]);
         let out = run(&spec, None).unwrap();
         assert!(out.success);
         assert!(out.stdout.contains(&payload));
@@ -430,8 +487,7 @@ mod tests {
 
     #[test]
     fn timeout_kills_and_reports() {
-        let spec = CommandSpec::new("/bin/sleep", vec!["30".into()])
-            .with_timeout(Duration::from_millis(300));
+        let spec = child_spec("sleep", &[]).with_timeout(Duration::from_millis(300));
         let started = Instant::now();
         let out = run(&spec, None).unwrap();
         assert!(out.timed_out && !out.success);
@@ -441,13 +497,9 @@ mod tests {
     #[test]
     fn output_is_bounded_and_truncation_is_reported() {
         // ~2 MiB of output through a 16 KiB cap.
-        let spec = CommandSpec {
-            program: "/bin/sh".into(), // test-only: generating bytes; args are ours
-            args: vec!["-c".into(), "head -c 2000000 /dev/zero | tr '\\0' 'a'".into()],
-            timeout: Duration::from_secs(20),
-            max_output_bytes: 16 * 1024,
-            cwd: None,
-        };
+        let mut spec = child_spec("spew", &[]);
+        spec.timeout = Duration::from_secs(20);
+        spec.max_output_bytes = 16 * 1024;
         let out = run(&spec, None).unwrap();
         assert!(out.success);
         assert!(out.stdout.len() <= 16 * 1024);

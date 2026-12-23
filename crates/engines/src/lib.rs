@@ -165,7 +165,7 @@ pub fn capability_table(ffmpeg_present: bool, blender_present: bool) -> Vec<Capa
         row("MP4/MOV container probe subset + PNG/JPEG/GIF header dimensions", Execution::NativeRust,
             "Wave 15 native slice (container.rs): brands, duration, track kind/size/codec fourcc, faststart. Full probing stays ffprobe."),
         row("media-engine inventory, bundling audit, conversion roadmap", Execution::NativeRust,
-            "Wave 15 (inventory.rs): 9 known engines inventoried, only ffmpeg/ffprobe/blender used; a bundle is claimed only when binaries are really present."),
+            "Wave 15 (inventory.rs): 10 known engines inventoried (incl. licence-gated Remotion, never invoked), only ffmpeg/ffprobe/blender used; a bundle is claimed only when binaries are really present."),
         row("timeline interchange authoring (EDL/OTIO/MLT/FCPXML/OBS/VSE documents)", Execution::NativeRust,
             "Wave 16 native slice (timeline.rs): documents authored from supplied clip lists; opening/rendering stays with the editor/engine."),
         row("scene/silence detection over supplied scores/levels + loudness gain decision", Execution::NativeRust,

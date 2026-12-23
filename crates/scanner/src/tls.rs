@@ -1052,7 +1052,7 @@ fn probe_hello(
     timeout: Duration,
 ) -> Result<ServerFlight, String> {
     let timeout = timeout.clamp(Duration::from_millis(100), Duration::from_secs(15));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+    let mut stream = unified_core::net::connect_timeout(&addr, timeout)
         .map_err(|e| format!("connect {addr}: {e}"))?;
     stream
         .set_read_timeout(Some(timeout))

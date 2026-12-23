@@ -591,7 +591,7 @@ fn run_remaining(dir: &Path) {
 // transcription subprocess. That refusal is recorded, not hidden.
 
 fn run_wave6(dir: &Path) {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
     let tc = PathBuf::from(
         std::env::var("MEDIA_WAVE6_TOOLCHAINS")
             .unwrap_or_else(|_| format!("{home}/workspace/toolchains/media-wave6")),
@@ -607,13 +607,13 @@ fn run_wave6(dir: &Path) {
     // Documented Ali Studio env resolution for every external tool.
     let set = |k: &str, v: PathBuf| std::env::set_var(k, v);
     set("ALI_STUDIO_FFMPEG_SKILL_DIR", tc.join("ffmpeg-skill"));
-    set("ALI_STUDIO_PYTHON", tc.join("venv/bin/python"));
-    set("ALI_STUDIO_AUTO_EDITOR", tc.join("venv/bin/auto-editor"));
+    set("ALI_STUDIO_PYTHON", tc.join(if cfg!(windows) { "venv/Scripts/python.exe" } else { "venv/bin/python" }));
+    set("ALI_STUDIO_AUTO_EDITOR", tc.join(if cfg!(windows) { "venv/Scripts/auto-editor.exe" } else { "venv/bin/auto-editor" }));
     set("ALI_STUDIO_VAD_SIDECAR", tc.join("sidecars/vad_sidecar.py"));
     set("ALI_STUDIO_VAD_MODEL", tc.join("models/silero_vad.onnx"));
-    set("ALI_STUDIO_WHISPER_CPP", tc.join("whisper.cpp/build/bin/whisper-cli"));
+    set("ALI_STUDIO_WHISPER_CPP", tc.join(if cfg!(windows) { "whisper.cpp/build/bin/Release/whisper-cli.exe" } else { "whisper.cpp/build/bin/whisper-cli" }));
     set("ALI_STUDIO_WHISPER_MODEL", tc.join("models/ggml-base.bin"));
-    set("ALI_STUDIO_FW_PYTHON", tc.join("venv/bin/python"));
+    set("ALI_STUDIO_FW_PYTHON", tc.join(if cfg!(windows) { "venv/Scripts/python.exe" } else { "venv/bin/python" }));
     set("ALI_STUDIO_FW_SIDECAR", tc.join("sidecars/transcribe.py"));
     std::env::set_var("TMPDIR", &tmp);
     std::env::set_var("NPM_CONFIG_OFFLINE", "true");
@@ -677,7 +677,7 @@ fn run_wave6(dir: &Path) {
             "output": o("silence-trim.mp4"), "overwrite": true}),
             Some(o("silence-trim.mp4")), 300),
         ("transcribe-cpp", "attempt", json!({"input": f("clip.mp4"),
-            "opts": {"binary": s(&tc.join("whisper.cpp/build/bin/whisper-cli")),
+            "opts": {"binary": s(&tc.join(if cfg!(windows) { "whisper.cpp/build/bin/Release/whisper-cli.exe" } else { "whisper.cpp/build/bin/whisper-cli" })),
                      "model": s(&tc.join("models/ggml-base.bin")),
                      "language": {"Code": "en"}, "split_on_word": true,
                      "threads": 2, "timeout_secs": 300},
@@ -685,7 +685,7 @@ fn run_wave6(dir: &Path) {
             Some(o("transcribe-cpp.srt")), 300),
         ("transcribe-fast", "attempt", json!({"input": f("clip.mp4"),
             "model": s(&tc.join("models/faster-whisper-base")), "lang": "en",
-            "python": s(&tc.join("venv/bin/python")),
+            "python": s(&tc.join(if cfg!(windows) { "venv/Scripts/python.exe" } else { "venv/bin/python" })),
             "sidecar": s(&tc.join("sidecars/transcribe.py")),
             "timeout_secs": 300, "out_srt": o("transcribe-fast.srt"),
             "execute_real": false}),

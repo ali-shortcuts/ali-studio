@@ -96,8 +96,25 @@ fn req(action: &str) -> ArchiveRequest {
     }
 }
 
+fn tool_available(name: &str) -> bool {
+    Command::new(name)
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 #[test]
 fn pack_verify_corrupt_unpack_snapshot_diff_consolidate() {
+    // This round-trip generates real media and consolidates it,
+    // which needs the external ffmpeg/ffprobe engines. On hosts
+    // without them (bare CI runners) skip gracefully instead of
+    // panicking on spawn; the archive logic itself is exercised
+    // wherever the engines exist.
+    if !tool_available("ffmpeg") || !tool_available("ffprobe") {
+        eprintln!("skipping archive e2e: ffmpeg/ffprobe not available");
+        return;
+    }
     let root = dir("e2e");
     let project = make_project(&root);
     let pack_path = root.join("demo.alipack");

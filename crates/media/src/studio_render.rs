@@ -1130,7 +1130,10 @@ pub fn render_project_with_options(
     let list_file = work_dir.join("concat.txt");
     let list: String = segment_paths
         .iter()
-        .map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\'', "'\\''")))
+        .map(|p| {
+            let norm = p.to_string_lossy().replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "").replace('\\', "/");
+            format!("file '{}'\n", norm.replace('\'', "'\\''"))
+        })
         .collect();
     std::fs::write(&list_file, list).map_err(|e| e.to_string())?;
     let joined = work_dir.join("joined.mp4");
@@ -1350,6 +1353,9 @@ pub fn preflight_render(
         != Some("mp4") {
         errors.push(format!("output must be an .mp4 file: {}", output.display()));
     }
+    // Windows directories commonly carry the read-only attribute
+    // while remaining writable, so this check is Unix-only.
+    #[cfg(not(windows))]
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() && parent.exists()
             && std::fs::metadata(parent).map(|m| m.permissions().readonly()).unwrap_or(false) {

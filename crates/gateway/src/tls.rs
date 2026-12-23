@@ -1137,7 +1137,7 @@ fn connect_std_cancellable(
             } else {
                 remaining
             };
-            match TcpStream::connect_timeout(addr, slice) {
+            match unified_core::net::connect_timeout(addr, slice) {
                 Ok(sock) => {
                     let _ = sock.set_nodelay(true);
                     if let Some(cancel) = cancel {
@@ -1150,10 +1150,8 @@ fn connect_std_cancellable(
                     last_err = format!("connect {host}:{port}: {e}");
                     // Only a slice timeout is retried on the same
                     // address; refusal/unreachable moves on.
-                    let timed_out = matches!(
-                        e.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    );
+                    let timed_out =
+                        unified_core::net::classify_io_error(&e).is_timeout_like();
                     if cancel.is_none() || !timed_out {
                         break;
                     }

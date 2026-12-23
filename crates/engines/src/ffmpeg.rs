@@ -337,7 +337,14 @@ pub fn trim(
 /// Escape one path for an ffmpeg concat-demuxer list file:
 /// `file '<path>'` with `'` written as `'\''`.
 pub fn concat_list_entry(path: &Path) -> String {
-    format!("file '{}'\n", path.to_string_lossy().replace('\'', "'\\''"))
+    // Windows canonical paths carry a verbatim prefix and backslashes
+    // (escape characters in ffmpeg's list parser); normalise both.
+    let raw = path.to_string_lossy();
+    let norm = raw
+        .replace(r"\\?\UNC\", r"\\")
+        .replace(r"\\?\", "")
+        .replace('\\', "/");
+    format!("file '{}'\n", norm.replace('\'', "'\\''"))
 }
 
 pub fn concat(ctx: &FfmpegContext, inputs: &[PathBuf], output: &Path, list_file: &Path) -> EResult<JobPlan> {

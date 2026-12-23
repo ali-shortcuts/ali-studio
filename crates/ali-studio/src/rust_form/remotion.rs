@@ -487,8 +487,11 @@ pub struct RemotionResult {
 /// npx may try to fetch Remotion when it is absent; offline that
 /// fails fast and the result is simply "not installed".
 fn remotion_available() -> bool {
+    let npx = crate::driver_common::find_on_path("npx")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "npx".to_string());
     match crate::driver_common::run_with_timeout(
-        "npx",
+        &npx,
         &["remotion".to_string(), "--version".to_string()],
         None,
         30,
