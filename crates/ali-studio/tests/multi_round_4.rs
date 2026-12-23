@@ -37,8 +37,13 @@ fn sdr_clip(d: &Path) -> PathBuf {
         "-y", "-v", "error",
         "-f", "lavfi", "-i",
         "gradients=size=320x180:rate=10:duration=2:c0=0x102040:c1=0xf0c080:c2=0x20a060:c3=0x8020a0",
+        "-f", "lavfi", "-i", "color=c=white:size=40x40:rate=10:duration=2",
         "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-        "-vf", "drawbox=x='20+60*t':y=70:w=40:h=40:color=white:t=fill",
+        // Overlay x is per-frame; drawbox x is config-time only and
+        // its `t` is thickness, so drawbox=x='20+60*t' fails on
+        // ffmpeg 9.1. Clamp inside the 320px frame.
+        "-filter_complex", "[0:v][1:v]overlay=x='min(20+60*t,270)':y=70[v]",
+        "-map", "[v]", "-map", "2:a",
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
         "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
         "-c:a", "aac", "-shortest",
@@ -47,8 +52,28 @@ fn sdr_clip(d: &Path) -> PathBuf {
     src
 }
 
+// Bare CI runners have no ffmpeg/ffprobe: these are real-render
+// integration tests, so skip gracefully there instead of failing
+// on a missing external engine. Set UNIFIED_REQUIRE_FFMPEG=1 to
+// force-run (and fail honestly) where the engines must exist.
+fn ffmpeg_tools_available() -> bool {
+    if std::env::var("UNIFIED_REQUIRE_FFMPEG").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    ["ffmpeg", "ffprobe"].iter().all(|tool| {
+        std::process::Command::new(tool)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
 #[test]
 fn hdr_end_to_end() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("hdr");
     let src = sdr_clip(&d);
 
@@ -126,6 +151,7 @@ fn hdr_end_to_end() {
 
 #[test]
 fn retime_end_to_end() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("retime");
     let src = sdr_clip(&d);
 
@@ -189,6 +215,7 @@ fn retime_end_to_end() {
 
 #[test]
 fn scale_end_to_end() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("scale");
     let src = sdr_clip(&d);
 

@@ -32,8 +32,28 @@ fn make_clip(dir: &PathBuf) -> String {
     src.display().to_string()
 }
 
+// Bare CI runners have no ffmpeg/ffprobe: these are real-render
+// integration tests, so skip gracefully there instead of failing
+// on a missing external engine. Set UNIFIED_REQUIRE_FFMPEG=1 to
+// force-run (and fail honestly) where the engines must exist.
+fn ffmpeg_tools_available() -> bool {
+    if std::env::var("UNIFIED_REQUIRE_FFMPEG").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    ["ffmpeg", "ffprobe"].iter().all(|tool| {
+        std::process::Command::new(tool)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
 #[test]
 fn vfx_end_to_end() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let dir = std::env::temp_dir().join(format!("ali-vfx-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = make_clip(&dir);

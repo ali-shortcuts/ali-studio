@@ -29,8 +29,28 @@ fn tone(path: &Path, freq: u32, seconds: &str) {
     ]);
 }
 
+// Bare CI runners have no ffmpeg/ffprobe: these are real-render
+// integration tests, so skip gracefully there instead of failing
+// on a missing external engine. Set UNIFIED_REQUIRE_FFMPEG=1 to
+// force-run (and fail honestly) where the engines must exist.
+fn ffmpeg_tools_available() -> bool {
+    if std::env::var("UNIFIED_REQUIRE_FFMPEG").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    ["ffmpeg", "ffprobe"].iter().all(|tool| {
+        std::process::Command::new(tool)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
 #[test]
 fn anim_studio_full_and_refusal() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("anim");
     let voice = d.join("voice.wav");
     tone(&voice, 300, "6");
@@ -91,6 +111,7 @@ fn page(title: &str, label_a: &str, label_b: &str, bubble: &str) -> ComicPage {
 
 #[test]
 fn comic_full_manga_and_refusal() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("comic");
     let music = d.join("music.wav");
     tone(&music, 392, "11");
@@ -126,6 +147,7 @@ fn comic_full_manga_and_refusal() {
 
 #[test]
 fn audiobook_build_waveform_info_and_refusal() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("book");
     let ch1 = d.join("ch1.wav");
     let ch2 = d.join("ch2.wav");

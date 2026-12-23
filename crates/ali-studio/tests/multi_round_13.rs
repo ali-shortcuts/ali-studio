@@ -25,8 +25,15 @@ fn ffmpeg(args: &[&str]) {
 
 fn clip(path: &Path, color: &str, seconds: &str, audio_expr: Option<&str>) {
     let video = format!("color=c={color}:s=640x360:r=24:d={seconds}");
+    // Moving white box via overlay: drawbox geometry is evaluated
+    // once at config time and its `t` is the thickness, not time,
+    // so `drawbox=x='40+70*t'` is out of range on ffmpeg 9.1
+    // ("Position, size or thickness out of range"). Overlay `x`
+    // is per-frame; clamp so the 90px box stays inside 640px.
+    let box_src = format!("color=c=white:s=90x90:r=24:d={seconds}");
     let mut args = vec![
         "-y", "-v", "error", "-f", "lavfi", "-i", &video,
+        "-f", "lavfi", "-i", &box_src,
     ];
     let audio;
     if let Some(expr) = audio_expr {
@@ -34,18 +41,40 @@ fn clip(path: &Path, color: &str, seconds: &str, audio_expr: Option<&str>) {
         args.extend(["-f", "lavfi", "-i", &audio]);
     }
     args.extend([
-        "-vf", "drawbox=x='40+70*t':y=130:w=90:h=90:color=white:t=fill",
+        "-filter_complex",
+        "[0:v][1:v]overlay=x='min(40+70*t,540)':y=130[v]",
+        "-map", "[v]",
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
     ]);
     if audio_expr.is_some() {
-        args.extend(["-c:a", "aac", "-shortest"]);
+        args.extend(["-map", "2:a", "-c:a", "aac", "-shortest"]);
     }
     args.push(path.to_str().unwrap());
     ffmpeg(&args);
 }
 
+// Bare CI runners have no ffmpeg/ffprobe: these are real-render
+// integration tests, so skip gracefully there instead of failing
+// on a missing external engine. Set UNIFIED_REQUIRE_FFMPEG=1 to
+// force-run (and fail honestly) where the engines must exist.
+fn ffmpeg_tools_available() -> bool {
+    if std::env::var("UNIFIED_REQUIRE_FFMPEG").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    ["ffmpeg", "ffprobe"].iter().all(|tool| {
+        std::process::Command::new(tool)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
 #[test]
 fn music_video_full_and_refusal() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("mv");
     let a = d.join("a.mp4");
     let b = d.join("b.mp4");
@@ -96,6 +125,7 @@ fn music_video_full_and_refusal() {
 
 #[test]
 fn interview_full_and_refusal() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("iv");
     let a = d.join("host.mp4");
     let b = d.join("guest.mp4");
@@ -141,6 +171,7 @@ fn interview_full_and_refusal() {
 
 #[test]
 fn travel_vlog_full_and_refusal() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("tv");
     let source = d.join("trip.mp4");
     clip(&source, "0x206040", "9",

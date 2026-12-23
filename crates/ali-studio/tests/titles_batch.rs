@@ -41,8 +41,28 @@ fn src_mp4(d: &PathBuf) -> String {
     src.to_string_lossy().into_owned()
 }
 
+// Bare CI runners have no ffmpeg/ffprobe: these are real-render
+// integration tests, so skip gracefully there instead of failing
+// on a missing external engine. Set UNIFIED_REQUIRE_FFMPEG=1 to
+// force-run (and fail honestly) where the engines must exist.
+fn ffmpeg_tools_available() -> bool {
+    if std::env::var("UNIFIED_REQUIRE_FFMPEG").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    ["ffmpeg", "ffprobe"].iter().all(|tool| {
+        std::process::Command::new(tool)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
 #[test]
 fn decorate_titles_watermark_subtitles() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("deco");
     let src = src_mp4(&d);
     let logo = d.join("logo.png");
@@ -115,6 +135,7 @@ fn decorate_titles_watermark_subtitles() {
 
 #[test]
 fn decorate_stabilize_and_speed_ramp() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("stab");
     let src = src_mp4(&d);
     let out = d.join("out.mp4");
@@ -139,6 +160,7 @@ fn decorate_stabilize_and_speed_ramp() {
 
 #[test]
 fn batch_queue_run_and_resume() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let d = dir("batch");
     let src = src_mp4(&d);
     let queue_path = d.join("queue.json");

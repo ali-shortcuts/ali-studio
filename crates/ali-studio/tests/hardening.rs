@@ -239,6 +239,12 @@ fn overlay_filter_injection_neutralised() {
 
 #[test]
 fn chatty_child_does_not_deadlock() {
+    if std::process::Command::new("python3").arg("--version")
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status().map(|s| !s.success()).unwrap_or(true) {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
     // ~2 MiB of stdout: old read-after-exit deadlocked on the pipe.
     let (code, stdout, _) = run_with_timeout(
         "python3",

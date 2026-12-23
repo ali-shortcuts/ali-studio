@@ -21,8 +21,28 @@ fn ffmpeg(args: &[&str]) {
     );
 }
 
+// Bare CI runners have no ffmpeg/ffprobe: these are real-render
+// integration tests, so skip gracefully there instead of failing
+// on a missing external engine. Set UNIFIED_REQUIRE_FFMPEG=1 to
+// force-run (and fail honestly) where the engines must exist.
+fn ffmpeg_tools_available() -> bool {
+    if std::env::var("UNIFIED_REQUIRE_FFMPEG").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    ["ffmpeg", "ffprobe"].iter().all(|tool| {
+        std::process::Command::new(tool)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
 #[test]
 fn map_route_gpx_and_info() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let gpx = tmp("route.gpx");
     std::fs::write(
         &gpx,
@@ -87,6 +107,7 @@ fn map_route_gpx_and_info() {
 
 #[test]
 fn lyric_video_full_with_audio() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     // 4 s click+ tone audio at 120 BPM.
     let audio = tmp("song.wav");
     ffmpeg(&[
@@ -164,6 +185,7 @@ fn lyric_video_full_with_audio() {
 
 #[test]
 fn sports_freeze_scorebug_annotations() {
+    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
     let src = tmp("match.mp4");
     ffmpeg(&[
         "-y", "-v", "error",
