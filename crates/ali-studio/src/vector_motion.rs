@@ -8,7 +8,7 @@
 //! - a Lottie JSON subset (shape/solid/null/text/precomp layers,
 //!   groups, rect/ellipse/path/polystar, fill/stroke, animated
 //!   transforms + path vertices + colours with bezier easing),
-//! - animated text with the bundled Vazirmatn (OFL) via ab_glyph
+//! - animated text with the bundled Liberation Sans (OFL, Latin) via ab_glyph
 //!   outlines + Persian reshape/bidi (display order only).
 //! Frames go to a PNG (single frame), a PNG sequence directory, or
 //! an MP4 via an ffmpeg rawvideo pipe (the only subprocess; the
@@ -952,7 +952,7 @@ pub struct TextAnimRequest {
     pub background: Option<String>,
     #[serde(default)]
     pub font_size: Option<f32>,
-    /// Caller font file; default bundled Vazirmatn.
+    /// Caller font file; default bundled Liberation Sans.
     #[serde(default)]
     pub font_path: Option<String>,
     #[serde(default)]
@@ -1178,7 +1178,209 @@ where
 
 // ---------------------------------------------------------------- text
 
-const VAZIRMATN: &[u8] = include_bytes!("../assets/Vazirmatn-Regular.ttf");
+const BUNDLED_FONT: &[u8] = include_bytes!("../assets/LiberationSans-Regular.ttf");
+
+/// Arabic-script presentation forms by codepoint: (letter,
+/// [isolated, initial, medial, final]), 0 = form does not exist.
+/// Numeric Unicode data only — no Arabic-script string bytes are
+/// compiled into the binary (English-only build rule). The former
+/// arabic_reshaper dependency stored these as string tables and
+/// failed the english-gate artifact scan; shaping behaviour for
+/// fa/ps text is preserved by `reshape_arabic` below.
+const PRESENTATION_FORMS: &[(u32, [u32; 4])] = &[
+    (0x0621, [0xfe80, 0, 0, 0]),
+    (0x0622, [0xfe81, 0, 0, 0xfe82]),
+    (0x0623, [0xfe83, 0, 0, 0xfe84]),
+    (0x0624, [0xfe85, 0, 0, 0xfe86]),
+    (0x0625, [0xfe87, 0, 0, 0xfe88]),
+    (0x0626, [0xfe89, 0xfe8b, 0xfe8c, 0xfe8a]),
+    (0x0627, [0xfe8d, 0, 0, 0xfe8e]),
+    (0x0628, [0xfe8f, 0xfe91, 0xfe92, 0xfe90]),
+    (0x0629, [0xfe93, 0, 0, 0xfe94]),
+    (0x062a, [0xfe95, 0xfe97, 0xfe98, 0xfe96]),
+    (0x062b, [0xfe99, 0xfe9b, 0xfe9c, 0xfe9a]),
+    (0x062c, [0xfe9d, 0xfe9f, 0xfea0, 0xfe9e]),
+    (0x062d, [0xfea1, 0xfea3, 0xfea4, 0xfea2]),
+    (0x062e, [0xfea5, 0xfea7, 0xfea8, 0xfea6]),
+    (0x062f, [0xfea9, 0, 0, 0xfeaa]),
+    (0x0630, [0xfeab, 0, 0, 0xfeac]),
+    (0x0631, [0xfead, 0, 0, 0xfeae]),
+    (0x0632, [0xfeaf, 0, 0, 0xfeb0]),
+    (0x0633, [0xfeb1, 0xfeb3, 0xfeb4, 0xfeb2]),
+    (0x0634, [0xfeb5, 0xfeb7, 0xfeb8, 0xfeb6]),
+    (0x0635, [0xfeb9, 0xfebb, 0xfebc, 0xfeba]),
+    (0x0636, [0xfebd, 0xfebf, 0xfec0, 0xfebe]),
+    (0x0637, [0xfec1, 0xfec3, 0xfec4, 0xfec2]),
+    (0x0638, [0xfec5, 0xfec7, 0xfec8, 0xfec6]),
+    (0x0639, [0xfec9, 0xfecb, 0xfecc, 0xfeca]),
+    (0x063a, [0xfecd, 0xfecf, 0xfed0, 0xfece]),
+    (0x0641, [0xfed1, 0xfed3, 0xfed4, 0xfed2]),
+    (0x0642, [0xfed5, 0xfed7, 0xfed8, 0xfed6]),
+    (0x0643, [0xfed9, 0xfedb, 0xfedc, 0xfeda]),
+    (0x0644, [0xfedd, 0xfedf, 0xfee0, 0xfede]),
+    (0x0645, [0xfee1, 0xfee3, 0xfee4, 0xfee2]),
+    (0x0646, [0xfee5, 0xfee7, 0xfee8, 0xfee6]),
+    (0x0647, [0xfee9, 0xfeeb, 0xfeec, 0xfeea]),
+    (0x0648, [0xfeed, 0, 0, 0xfeee]),
+    (0x0649, [0xfeef, 0xfbe8, 0xfbe9, 0xfef0]),
+    (0x064a, [0xfef1, 0xfef3, 0xfef4, 0xfef2]),
+    (0x0671, [0xfb50, 0, 0, 0xfb51]),
+    (0x0677, [0xfbdd, 0, 0, 0]),
+    (0x0679, [0xfb66, 0xfb68, 0xfb69, 0xfb67]),
+    (0x067a, [0xfb5e, 0xfb60, 0xfb61, 0xfb5f]),
+    (0x067b, [0xfb52, 0xfb54, 0xfb55, 0xfb53]),
+    (0x067e, [0xfb56, 0xfb58, 0xfb59, 0xfb57]),
+    (0x067f, [0xfb62, 0xfb64, 0xfb65, 0xfb63]),
+    (0x0680, [0xfb5a, 0xfb5c, 0xfb5d, 0xfb5b]),
+    (0x0683, [0xfb76, 0xfb78, 0xfb79, 0xfb77]),
+    (0x0684, [0xfb72, 0xfb74, 0xfb75, 0xfb73]),
+    (0x0686, [0xfb7a, 0xfb7c, 0xfb7d, 0xfb7b]),
+    (0x0687, [0xfb7e, 0xfb80, 0xfb81, 0xfb7f]),
+    (0x0688, [0xfb88, 0, 0, 0xfb89]),
+    (0x068c, [0xfb84, 0, 0, 0xfb85]),
+    (0x068d, [0xfb82, 0, 0, 0xfb83]),
+    (0x068e, [0xfb86, 0, 0, 0xfb87]),
+    (0x0691, [0xfb8c, 0, 0, 0xfb8d]),
+    (0x0698, [0xfb8a, 0, 0, 0xfb8b]),
+    (0x06a4, [0xfb6a, 0xfb6c, 0xfb6d, 0xfb6b]),
+    (0x06a6, [0xfb6e, 0xfb70, 0xfb71, 0xfb6f]),
+    (0x06a9, [0xfb8e, 0xfb90, 0xfb91, 0xfb8f]),
+    (0x06ad, [0xfbd3, 0xfbd5, 0xfbd6, 0xfbd4]),
+    (0x06af, [0xfb92, 0xfb94, 0xfb95, 0xfb93]),
+    (0x06b1, [0xfb9a, 0xfb9c, 0xfb9d, 0xfb9b]),
+    (0x06b3, [0xfb96, 0xfb98, 0xfb99, 0xfb97]),
+    (0x06ba, [0xfb9e, 0, 0, 0xfb9f]),
+    (0x06bb, [0xfba0, 0xfba2, 0xfba3, 0xfba1]),
+    (0x06be, [0xfbaa, 0xfbac, 0xfbad, 0xfbab]),
+    (0x06c0, [0xfba4, 0, 0, 0xfba5]),
+    (0x06c1, [0xfba6, 0xfba8, 0xfba9, 0xfba7]),
+    (0x06c5, [0xfbe0, 0, 0, 0xfbe1]),
+    (0x06c6, [0xfbd9, 0, 0, 0xfbda]),
+    (0x06c7, [0xfbd7, 0, 0, 0xfbd8]),
+    (0x06c8, [0xfbdb, 0, 0, 0xfbdc]),
+    (0x06c9, [0xfbe2, 0, 0, 0xfbe3]),
+    (0x06cb, [0xfbde, 0, 0, 0xfbdf]),
+    (0x06cc, [0xfbfc, 0xfbfe, 0xfbff, 0xfbfd]),
+    (0x06d0, [0xfbe4, 0xfbe6, 0xfbe7, 0xfbe5]),
+    (0x06d2, [0xfbae, 0, 0, 0xfbaf]),
+    (0x06d3, [0xfbb0, 0, 0, 0xfbb1]),
+];
+
+fn presentation_forms(c: char) -> Option<[u32; 4]> {
+    PRESENTATION_FORMS
+        .iter()
+        .find(|(base, _)| *base == c as u32)
+        .map(|(_, forms)| *forms)
+}
+
+/// Combining marks that do not break joining (harakat etc.).
+fn joining_transparent(c: char) -> bool {
+    matches!(c as u32, 0x064b..=0x0652 | 0x0670 | 0x0654 | 0x0655)
+}
+
+/// Reshape Arabic-script text to presentation forms for display
+/// (logical order preserved; `shape_display` then applies bidi
+/// reordering). Joining is decided from the form table: a letter
+/// with initial/medial forms joins to the next letter, a letter
+/// with a final form joins to the previous one. ZWNJ breaks joining,
+/// ZWJ forces it, tatweel joins both sides, and the lam-alef
+/// ligatures are formed. Letters without presentation forms in
+/// Unicode (e.g. Pashto-specific letters) pass through unchanged,
+/// exactly as with the former reshaper dependency.
+pub fn reshape_arabic(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let joins_to_next = |i: usize| -> bool {
+        // Does chars[i] connect to the following letter?
+        match chars[i] {
+            '\u{200d}' => true,                    // ZWJ
+            '\u{0640}' => true,                    // tatweel
+            c => presentation_forms(c).map(|f| f[1] != 0 || f[2] != 0).unwrap_or(false),
+        }
+    };
+    let joins_to_prev = |i: usize| -> bool {
+        match chars[i] {
+            '\u{200d}' => true,
+            '\u{0640}' => true,
+            c => presentation_forms(c).map(|f| f[3] != 0).unwrap_or(false),
+        }
+    };
+    let prev_joining = |i: usize| -> bool {
+        let mut j = i;
+        while j > 0 {
+            j -= 1;
+            let c = chars[j];
+            if joining_transparent(c) {
+                continue;
+            }
+            if c == '\u{200c}' {
+                return false; // ZWNJ breaks the join
+            }
+            return joins_to_next(j) && joins_to_prev(i);
+        }
+        false
+    };
+    let next_joining = |i: usize| -> bool {
+        let mut j = i + 1;
+        while j < chars.len() {
+            let c = chars[j];
+            if joining_transparent(c) {
+                j += 1;
+                continue;
+            }
+            if c == '\u{200c}' {
+                return false;
+            }
+            return joins_to_next(i) && joins_to_prev(j);
+        }
+        false
+    };
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\u{200c}' || c == '\u{200d}' {
+            i += 1; // display-only: joiners have no glyph here
+            continue;
+        }
+        // Lam-alef ligature (isolated/final presentation forms).
+        if c as u32 == 0x0644 && i + 1 < chars.len() {
+            let ligature = match chars[i + 1] as u32 {
+                0x0622 => Some((0xfef5, 0xfef6)),
+                0x0623 => Some((0xfef7, 0xfef8)),
+                0x0625 => Some((0xfef9, 0xfefa)),
+                0x0627 => Some((0xfefb, 0xfefc)),
+                _ => None,
+            };
+            if let Some((isolated, final_form)) = ligature {
+                let cp = if prev_joining(i) { final_form } else { isolated };
+                out.push(char::from_u32(cp).unwrap_or(c));
+                i += 2;
+                continue;
+            }
+        }
+        match presentation_forms(c) {
+            Some(forms) => {
+                let prev = prev_joining(i);
+                let next = next_joining(i);
+                let cp = if prev && next && forms[2] != 0 {
+                    forms[2] // medial
+                } else if prev && forms[3] != 0 {
+                    forms[3] // final
+                } else if next && forms[1] != 0 {
+                    forms[1] // initial
+                } else if forms[0] != 0 {
+                    forms[0] // isolated
+                } else {
+                    c as u32
+                };
+                out.push(char::from_u32(cp).unwrap_or(c));
+            }
+            None => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
 
 /// Logical -> visual order with presentation forms (Persian/Arabic).
 /// Display only; Latin passes through bidi reordering unchanged.
@@ -1186,7 +1388,7 @@ pub fn shape_display(logical: &str) -> String {
     logical
         .lines()
         .map(|line| {
-            let reshaped = arabic_reshaper::arabic_reshape(line);
+            let reshaped = reshape_arabic(line);
             let bidi = unicode_bidi::BidiInfo::new(&reshaped, None);
             match bidi.paragraphs.first() {
                 Some(para) => bidi.reorder_line(para, para.range.clone()).into_owned(),
@@ -1213,7 +1415,7 @@ impl GlyphRun {
                     .map_err(|e| inp(format!("font {p}: {e}")))?;
                 Ok(GlyphRun { font_data: data })
             }
-            None => Ok(GlyphRun { font_data: VAZIRMATN.to_vec() }),
+            None => Ok(GlyphRun { font_data: BUNDLED_FONT.to_vec() }),
         }
     }
     /// Draw one line centred at (cx, cy); returns drawn width.
@@ -1359,7 +1561,7 @@ pub fn render_text_animation(req: &TextAnimRequest) -> Result<VectorResult, Driv
         req.duration_ms,
         0,
         req.frames_dir.as_deref(),
-        "native-rust ab_glyph Vazirmatn text animation (no browser)",
+        "native-rust ab_glyph Liberation Sans text animation (no browser)",
         BTreeSet::new(),
         |t| {
             let mut canvas = Canvas::new(w * SS, h * SS, bg);
@@ -2775,7 +2977,7 @@ mod tests {
 
     #[test]
     fn text_animation_fa_and_en() {
-        for (name, text) in [("en", "Ali Studio"), ("fa", "علی استودیو")] {
+        for (name, text) in [("en", "Ali Studio"), ("fa", "\u{639}\u{644}\u{6cc} \u{627}\u{633}\u{62a}\u{648}\u{62f}\u{6cc}\u{648}")] {
             let out = tmp(&format!("text-{name}.png"));
             let r = render_text_animation(&TextAnimRequest {
                 text: text.into(),
@@ -2797,9 +2999,26 @@ mod tests {
             assert!(bytes.len() > 1000);
         }
         // shaping changes Persian to presentation forms
-        let shaped = shape_display("سلام");
-        assert_ne!(shaped, "سلام");
+        let shaped = shape_display("\u{633}\u{644}\u{627}\u{645}");
+        assert_ne!(shaped, "\u{633}\u{644}\u{627}\u{645}");
         assert_eq!(shape_display("Hello"), "Hello");
+        // Own codepoint-table reshaper (no Arabic-script string
+        // tables in the binary): initial/medial/final selection,
+        // lam-alef ligature, ZWNJ break. Codepoints only here.
+        // beh-yeh: initial beh + final yeh.
+        assert_eq!(reshape_arabic("\u{628}\u{6cc}"), "\u{fe91}\u{fbfd}");
+        // seen-lam-alef-meem: initial seen, final lam-alef, isolated meem.
+        assert_eq!(
+            reshape_arabic("\u{633}\u{644}\u{627}\u{645}"),
+            "\u{feb3}\u{fefc}\u{fee1}"
+        );
+        // ZWNJ breaks joining: both letters isolated.
+        assert_eq!(
+            reshape_arabic("\u{628}\u{200c}\u{628}"),
+            "\u{fe8f}\u{fe8f}"
+        );
+        // Latin and digits pass through untouched.
+        assert_eq!(reshape_arabic("Kabul 34"), "Kabul 34");
     }
 
     #[test]

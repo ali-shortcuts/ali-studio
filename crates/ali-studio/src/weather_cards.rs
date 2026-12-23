@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WeatherDay {
-    /// Caller label, e.g. "Today" / "شنبه".
+    /// Caller label, e.g. "Today" / "Saturday".
     pub label: String,
     /// sunny | partly | cloudy | rain | storm | snow | fog | clear-night
     #[serde(default)]

@@ -278,9 +278,9 @@ mod tests {
 
     #[test]
     fn align_refuses_unverified_model_as_not_measured() {
-        let seg = Segment::new(0, 2000, "سلام دنیا", "fa").unwrap();
+        let seg = Segment::new(0, 2000, "\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}", "fa").unwrap();
         let model = LocalAlignModel::new("fa", "/models/fa");
-        let words = vec![Word::timed("سلام", 100, 900), Word::timed("دنیا", 1000, 1800)];
+        let words = vec![Word::timed("\u{633}\u{644}\u{627}\u{645}", 100, 900), Word::timed("\u{62f}\u{646}\u{6cc}\u{627}", 1000, 1800)];
         assert_eq!(align_segment(&seg, &words, &model).unwrap_err().mcp_kind(), "not_measured");
     }
 

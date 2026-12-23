@@ -259,9 +259,9 @@ mod tests {
         let mut j = WhisperXJob::new("talk-fa.mp3", 10_000, "fa").unwrap();
         j.load_audio().unwrap();
         j.vad_segment(vec![VadInterval::new(0, 5000).unwrap()]).unwrap();
-        j.supply_segments(vec![Segment::new(0, 2000, "سلام دنیا", "fa").unwrap()]).unwrap();
+        j.supply_segments(vec![Segment::new(0, 2000, "\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}", "fa").unwrap()]).unwrap();
         let model = LocalAlignModel::new("fa", "/models/jonatasgrosman-wav2vec2-large-xlsr-53-persian");
-        let words = vec![vec![Word::timed("سلام", 100, 900), Word::timed("دنیا", 1000, 1800)]];
+        let words = vec![vec![Word::timed("\u{633}\u{644}\u{627}\u{645}", 100, 900), Word::timed("\u{62f}\u{646}\u{6cc}\u{627}", 1000, 1800)]];
         assert_eq!(j.align(&model, &words).unwrap_err().mcp_kind(), "not_measured");
         assert_eq!(j.stage, Stage::Transcribed, "failed alignment keeps the previous stage");
     }

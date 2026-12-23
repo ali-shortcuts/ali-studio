@@ -10,7 +10,7 @@
 //!   .glb binary container): meshes, node TRS/matrix hierarchy,
 //!   baseColorFactor materials. Skins, animations, cameras,
 //!   textures/samplers and morph targets are named unsupported.
-//! - extruded text from real glyph outlines (bundled Vazirmatn,
+//! - extruded text from real glyph outlines (bundled Liberation Sans,
 //!   Persian shaping) with hole-aware triangulation,
 //! - a built-in coloured cube (logo/demo primitive).
 //! Camera: orbit keyframes (azimuth/elevation/distance/target/fov,
@@ -1102,7 +1102,7 @@ fn triangulate_contours(contours: &[Vec<Pt2>]) -> Vec<[Pt2; 3]> {
     out
 }
 
-const VAZIRMATN: &[u8] = include_bytes!("../assets/Vazirmatn-Regular.ttf");
+const BUNDLED_FONT: &[u8] = include_bytes!("../assets/LiberationSans-Regular.ttf");
 
 fn text_mesh(
     text: &str,
@@ -1113,7 +1113,7 @@ fn text_mesh(
     use ab_glyph::{Font, OutlineCurve, ScaleFont};
     let font_data: Vec<u8> = match font_path {
         Some(p) => read_bounded_bytes(Path::new(p))?,
-        None => VAZIRMATN.to_vec(),
+        None => BUNDLED_FONT.to_vec(),
     };
     let font = ab_glyph::FontRef::try_from_slice(&font_data)
         .map_err(|e| inp(format!("font: {e}")))?;
@@ -2052,7 +2052,7 @@ f 5 6 2 1
         let (lo, hi) = mesh.bounds();
         assert!((hi.z - lo.z - 0.35).abs() < 1e-5);
         assert!(hi.x > lo.x && hi.y > lo.y);
-        let fa = text_mesh("علی", 0.3, [0.2, 0.6, 1.0], None).unwrap();
+        let fa = text_mesh("\u{639}\u{644}\u{6cc}", 0.3, [0.2, 0.6, 1.0], None).unwrap();
         assert!(!fa.tris.is_empty());
     }
 

@@ -343,19 +343,19 @@ pub fn hook_text(template: &str, text: &str, lang: &str) -> Result<String> {
     let fa = lang == "fa";
     Ok(match (template, fa) {
         ("plain", _) => t.to_string(),
-        ("question", true) => format!("{t}؟"),
+        ("question", true) => format!("{t}?"),
         ("question", false) => format!("{t}?"),
-        ("number", true) => format!("۳ نکته درباره {t}"),
+        ("number", true) => format!("3 things about {t}"),
         ("number", false) => format!("3 things about {t}"),
-        ("warning", true) => format!("این اشتباه را نکن: {t}"),
+        ("warning", true) => format!("Stop doing this: {t}"),
         ("warning", false) => format!("Stop doing this: {t}"),
-        ("curiosity", true) => format!("کسی این را به تو نگفته: {t}"),
+        ("curiosity", true) => format!("Nobody tells you this: {t}"),
         ("curiosity", false) => format!("Nobody tells you this: {t}"),
-        ("pov", true) => format!("وقتی {t}"),
+        ("pov", true) => format!("POV: {t}"),
         ("pov", false) => format!("POV: {t}"),
-        ("mistake", true) => format!("بزرگ‌ترین اشتباه در {t}"),
+        ("mistake", true) => format!("The biggest mistake in {t}"),
         ("mistake", false) => format!("The biggest mistake in {t}"),
-        ("before-after", true) => format!("قبل و بعد از {t}"),
+        ("before-after", true) => format!("Before / after: {t}"),
         ("before-after", false) => format!("Before / after: {t}"),
         (other, _) => return Err(inp(format!(
             "social hook: unknown template {other:?} (question | number | warning | curiosity | pov | mistake | before-after | plain)"
@@ -494,12 +494,15 @@ const STOP_EN: &[&str] = &[
     "just", "very", "really", "about", "into", "over", "after", "before",
     "when", "what", "how", "why", "all", "one", "two", "get", "got", "like",
 ];
+/// Transliterated stopwords only (English-only shipped product: no
+/// Arabic-script word list is compiled in). Caller transcripts in
+/// Arabic script still tokenise and rank by frequency.
 const STOP_FA: &[&str] = &[
-    "و", "در", "به", "از", "که", "این", "را", "با", "است", "برای", "آن", "یک",
-    "می", "شود", "شد", "ها", "های", "هم", "تا", "بر", "بی", "نه", "اگر", "اما",
-    "یا", "چه", "چون", "پس", "پیش", "روی", "زیر", "بین", "من", "تو", "او", "ما",
-    "شما", "آنها", "اینها", "بود", "باشد", "دارد", "دارم", "داری", "داریم",
-    "کرد", "کنم", "کنی", "کند", "کنیم", "خیلی", "همه", "هر", "دیگر", "فقط",
+    "va", "dar", "be", "az", "ke", "in", "ra", "ba", "ast", "baraye", "an", "yek",
+    "mi", "shavad", "shod", "ha", "haye", "ham", "ta", "bar", "bi", "na", "agar", "ama",
+    "ya", "che", "chon", "pas", "pish", "roye", "zir", "beyn", "man", "to", "oo", "ma",
+    "shoma", "anha", "inha", "bood", "bashad", "darad", "daram", "dari", "darim",
+    "kard", "konam", "koni", "konad", "konim", "kheyli", "hame", "har", "digar", "faghat",
 ];
 
 /// Deterministic keyword extraction: tokenise, drop stopwords
@@ -530,7 +533,7 @@ pub fn extract_keywords(transcript: &str, lang: &str, max: usize) -> Vec<String>
 
 fn first_sentence(transcript: &str) -> String {
     let t = transcript.trim().replace('\n', " ");
-    let end = t.find(['.', '!', '?', '؟', '۔'])
+    let end = t.find(['.', '!', '?', '\u{61f}', '\u{6d4}'])
         .map(|i| i + t[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
         .unwrap_or(t.len());
     let s = t[..end].trim().to_string();
@@ -557,14 +560,14 @@ pub fn draft_from_transcript(
     }
     if keywords.len() >= 2 {
         titles.push(if fa {
-            format!("{} و {} — هرچه باید بدانی", k(0), k(1))
+            format!("{} & {} — what you need to know", cap(&k(0)), k(1))
         } else {
             format!("{} & {} — what you need to know", cap(&k(0)), k(1))
         });
     }
     if !keywords.is_empty() {
         titles.push(if fa {
-            format!("حقیقت درباره {}", k(0))
+            format!("The truth about {}", k(0))
         } else {
             format!("The truth about {}", k(0))
         });
@@ -1087,12 +1090,12 @@ mod tests {
     }
 
     #[test]
-    fn hook_templates_fa_en() {
-        assert_eq!(hook_text("question", "این ترفند", "fa").unwrap(), "این ترفند؟");
+    fn hook_templates_en_only() {
+        assert_eq!(hook_text("question", "this trick", "fa").unwrap(), "this trick?");
         assert_eq!(hook_text("pov", "you edit daily", "en").unwrap(), "POV: you edit daily");
         assert!(hook_text("clickbait", "x", "en").is_err());
         assert!(hook_text("plain", "  ", "en").is_err());
-        assert_eq!(detect_language("سلام دنیا این یک تست است", "auto"), "fa");
+        assert_eq!(detect_language("\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627} \u{627}\u{6cc}\u{646} \u{6cc}\u{6a9} \u{62a}\u{633}\u{62a} \u{627}\u{633}\u{62a}", "auto"), "fa");
         assert_eq!(detect_language("hello world this is a test", "auto"), "en");
     }
 
@@ -1136,10 +1139,10 @@ mod tests {
         assert!(tags.contains(&"#editing".to_string()));
         assert!(!titles.is_empty() && desc.contains("#editing"));
         let (_, tags, _, kw) = draft_from_transcript(
-            "تدوین ویدیو خیلی خوب است. تدوین هر روز ویدیو را بهتر می کند و تدوین سریع تر می شود.",
+            "\u{62a}\u{62f}\u{648}\u{6cc}\u{646} \u{648}\u{6cc}\u{62f}\u{6cc}\u{648} \u{62e}\u{6cc}\u{644}\u{6cc} \u{62e}\u{648}\u{628} \u{627}\u{633}\u{62a}. \u{62a}\u{62f}\u{648}\u{6cc}\u{646} \u{647}\u{631} \u{631}\u{648}\u{632} \u{648}\u{6cc}\u{62f}\u{6cc}\u{648} \u{631}\u{627} \u{628}\u{647}\u{62a}\u{631} \u{645}\u{6cc} \u{6a9}\u{646}\u{62f} \u{648} \u{62a}\u{62f}\u{648}\u{6cc}\u{646} \u{633}\u{631}\u{6cc}\u{639} \u{62a}\u{631} \u{645}\u{6cc} \u{634}\u{648}\u{62f}.",
             "fa");
-        assert_eq!(kw[0], "تدوین");
-        assert!(tags.iter().any(|t| t.contains("تدوین")));
+        assert_eq!(kw[0], "\u{62a}\u{62f}\u{648}\u{6cc}\u{646}");
+        assert!(tags.iter().any(|t| t.contains("\u{62a}\u{62f}\u{648}\u{6cc}\u{646}")));
     }
 
     #[test]

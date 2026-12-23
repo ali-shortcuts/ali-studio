@@ -256,11 +256,12 @@ fn find_font(caller: &Option<String>) -> Option<PathBuf> {
         let p = PathBuf::from(p);
         return if p.is_file() { Some(p) } else { None };
     }
-    // Bundled Vazirmatn (UI crate assets) relative to exe / cwd, then
+    // Bundled Liberation Sans (UI crate assets) relative to exe / cwd, then
     // common system fonts. Absence is labelled, never faked.
     let candidates = [
-        "crates/ali-studio-ui/assets/Vazirmatn-Regular.ttf",
-        "assets/Vazirmatn-Regular.ttf",
+        "crates/ali-studio/assets/LiberationSans-Regular.ttf",
+        "assets/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
@@ -947,15 +948,17 @@ pub struct WordTiming {
 }
 
 /// Filler words (normalised). Deliberately conservative: ambiguous
-/// discourse words (like / خب / یعنی) are NOT removed.
+/// discourse words (like / well / you know) are NOT removed.
 pub const FILLERS_EN: &[&str] = &["um", "uh", "erm", "er", "ah", "hmm", "mm", "uhh", "umm"];
-pub const FILLERS_FA: &[&str] = &["ام", "اِم", "اه", "اَه", "اوم", "هوم", "اِ", "ا"];
+/// Transliterated filler forms only; the shipped product is English-only,
+/// so no Arabic-script word list is compiled in.
+pub const FILLERS_FA: &[&str] = &["am", "ah", "oom", "hoom"];
 
 pub fn normalize_word(text: &str) -> String {
     text.trim()
         .trim_matches(|c: char| {
             c.is_ascii_punctuation()
-                || matches!(c, '،' | '؛' | '؟' | '«' | '»' | '…' | '\u{200c}')
+                || matches!(c, '\u{60c}' | '\u{61b}' | '\u{61f}' | '\u{ab}' | '\u{bb}' | '\u{2026}' | '\u{200c}')
         })
         .to_lowercase()
 }
@@ -1219,19 +1222,19 @@ mod tests {
     }
 
     #[test]
-    fn filler_plan_en_fa_and_retime() {
+    fn filler_plan_en_translit_and_retime() {
         let words = vec![
             WordTiming { start_ms: 0, end_ms: 400, text: s("Hello") },
             WordTiming { start_ms: 500, end_ms: 700, text: s("um,") },
             WordTiming { start_ms: 800, end_ms: 1200, text: s("world") },
-            WordTiming { start_ms: 5000, end_ms: 5400, text: s("سلام") },
-            WordTiming { start_ms: 5500, end_ms: 5700, text: s("ام") },
-            WordTiming { start_ms: 5800, end_ms: 6200, text: s("دنیا") },
+            WordTiming { start_ms: 5000, end_ms: 5400, text: s("salam") },
+            WordTiming { start_ms: 5500, end_ms: 5700, text: s("am") },
+            WordTiming { start_ms: 5800, end_ms: 6200, text: s("donya") },
         ];
         assert!(is_filler("Um!"));
-        assert!(is_filler("ام"));
+        assert!(is_filler("am"));
         assert!(!is_filler("like"));
-        assert!(!is_filler("خب"));
+        assert!(!is_filler("khob"));
         let (ranges, removed, retimed) =
             plan_filler_removal(&words, 7000, 80, Some(1000), true);
         assert_eq!(removed.len(), 2);
