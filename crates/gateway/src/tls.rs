@@ -113,6 +113,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use unified_core::TlsConfig;
 
+use crate::wave18::ProxyConfig;
+
 /// The ring crypto provider, passed explicitly to every rustls builder
 /// (no process-global default to install). Upstream deprecates ring for
 /// lacking post-quantum groups; it is kept deliberately because it builds
@@ -621,7 +623,18 @@ fn client_config_alpn(
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// Lossy text form (JSON/SSE callers).
     pub body: String,
+    /// Exact response bytes (wave 18 media passthrough: audio /
+    /// image payloads must not pass through lossy UTF-8).
+    pub body_bytes: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn new(status: u16, headers: Vec<(String, String)>, body: String) -> Self {
+        let body_bytes = body.as_bytes().to_vec();
+        Self { status, headers, body, body_bytes }
+    }
 }
 
 /// Upper bound honoured for an upstream `Retry-After` (7 days). A larger
@@ -893,6 +906,20 @@ fn build_request(
     headers: &[(String, String)],
     body: &str,
 ) -> String {
+    String::from_utf8_lossy(&build_request_bytes(
+        method, path, host, port, default_port, headers, body.as_bytes()))
+        .into_owned()
+}
+
+fn build_request_bytes(
+    method: &str,
+    path: &str,
+    host: &str,
+    port: u16,
+    default_port: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Vec<u8> {
     let host_header = if host.contains(':') {
         format!("[{host}]:{port}")
     } else if port == default_port {
@@ -913,8 +940,9 @@ fn build_request(
         req.push_str(&format!("{}: {}\r\n", clean(k), clean(v)));
     }
     req.push_str("\r\n");
-    req.push_str(body);
-    req
+    let mut out = req.into_bytes();
+    out.extend_from_slice(body);
+    out
 }
 
 /// True once `raw` holds a complete response head plus the full body
@@ -923,18 +951,22 @@ fn build_request(
 /// Responses with neither length nor chunking (e.g. an SSE stream) are
 /// complete only at EOF.
 fn response_complete(raw: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(raw);
-    let Some(split) = text.find("\r\n\r\n") else { return false };
-    let head = &text[..split];
+    // Byte-accurate: a binary body must not be measured through
+    // lossy UTF-8 (replacement chars inflate the length and would
+    // truncate media payloads early).
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..split]);
     let status: u16 = head.split_whitespace().nth(1)
         .and_then(|s| s.parse().ok()).unwrap_or(0);
     if matches!(status, 204 | 304) {
         return true;
     }
-    let body = &text[split + 4..];
+    let body = &raw[split + 4..];
     let lower = head.to_ascii_lowercase();
     if lower.contains("transfer-encoding: chunked") {
-        return chunked_body_complete(body);
+        return chunked_body_complete_bytes(body);
     }
     for line in lower.lines() {
         if let Some(v) = line.strip_prefix("content-length:") {
@@ -946,16 +978,19 @@ fn response_complete(raw: &[u8]) -> bool {
     false
 }
 
-fn chunked_body_complete(s: &str) -> bool {
-    let mut rest = s;
+fn chunked_body_complete_bytes(body: &[u8]) -> bool {
+    let mut rest = body;
     loop {
-        let Some(nl) = rest.find("\r\n") else { return false };
-        let size_str = rest[..nl].split(';').next().unwrap_or("").trim();
+        let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let size_str = String::from_utf8_lossy(&rest[..nl]);
+        let size_str = size_str.split(';').next().unwrap_or("").trim();
         let Ok(size) = usize::from_str_radix(size_str, 16) else {
             return false;
         };
         if size == 0 {
-            return true; // terminal chunk (trailers, if any, are ignored)
+            return true;
         }
         let start = nl + 2;
         if rest.len() < start + size + 2 {
@@ -964,6 +999,7 @@ fn chunked_body_complete(s: &str) -> bool {
         rest = &rest[start + size + 2..];
     }
 }
+
 
 /// Read a full response from `reader`. `tolerate_read_error` (TLS) keeps
 /// a complete-looking response when the peer closes without
@@ -996,7 +1032,7 @@ fn read_http_response<R: Read>(
             Err(e) => return Err(format!("read from {label}: {e}")),
         }
     }
-    parse_http_response(&String::from_utf8_lossy(&raw))
+    parse_http_response_bytes(&raw)
 }
 
 /// HTTPS provider client (rustls, verified), returning status,
@@ -1014,7 +1050,7 @@ pub fn https_request_with_headers(
     timeout: Duration,
     extra_ca_pem: Option<&str>,
 ) -> Result<HttpResponse, String> {
-    https_request_negotiated_inner(method, url, headers, body, timeout, extra_ca_pem, None, None)
+    https_request_negotiated_inner(method, url, headers, body, timeout, extra_ca_pem, None, None, None)
         .map(|(resp, _protocol)| resp)
 }
 
@@ -1030,7 +1066,7 @@ pub fn https_request_with_client_auth(
     extra_ca_pem: Option<&str>,
     client_cert: Option<(&str, &str)>,
 ) -> Result<HttpResponse, String> {
-    https_request_negotiated_inner(method, url, headers, body, timeout, extra_ca_pem, client_cert, None)
+    https_request_negotiated_inner(method, url, headers, body, timeout, extra_ca_pem, client_cert, None, None)
         .map(|(resp, _protocol)| resp)
 }
 
@@ -1045,7 +1081,7 @@ pub fn https_request_negotiated(
     timeout: Duration,
     extra_ca_pem: Option<&str>,
 ) -> Result<(HttpResponse, NegotiatedProtocol), String> {
-    https_request_negotiated_inner(method, url, headers, body, timeout, extra_ca_pem, None, None)
+    https_request_negotiated_inner(method, url, headers, body, timeout, extra_ca_pem, None, None, None)
 }
 
 /// [`https_request_negotiated`] with a [`RequestCancel`]: cancelling
@@ -1063,7 +1099,7 @@ pub fn https_request_negotiated_cancellable(
     cancel: &RequestCancel,
 ) -> Result<(HttpResponse, NegotiatedProtocol), String> {
     https_request_negotiated_inner(
-        method, url, headers, body, timeout, extra_ca_pem, None, Some(cancel))
+        method, url, headers, body, timeout, extra_ca_pem, None, Some(cancel), None)
     .map_err(|e| {
         if cancel.is_cancelled() {
             REQUEST_CANCELLED.to_string()
@@ -1105,6 +1141,46 @@ impl OutboundFailure {
 /// same address (a fresh socket each time; only the successful one
 /// is kept); a refusal moves to the next address at once, exactly
 /// as a plain connect. DNS resolution is not interruptible.
+
+/// Wave 19 DNS pinning: validated addresses registered by the
+/// gateway's egress check for `host:port`, dialed verbatim by
+/// [`connect_std_cancellable`] instead of resolving again (which
+/// could rebind to a denied address between check and connect).
+/// Entries expire; TLS SNI / Host still name the original host.
+static DNS_PINS: std::sync::Mutex<
+    Option<std::collections::HashMap<(String, u16), (Vec<std::net::SocketAddr>, std::time::Instant)>>,
+> = std::sync::Mutex::new(None);
+
+pub fn register_dns_pins(host: &str, port: u16, addrs: Vec<std::net::SocketAddr>, ttl: Duration) {
+    if addrs.is_empty() {
+        return;
+    }
+    let mut guard = DNS_PINS.lock().unwrap();
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    map.retain(|_, (_, expiry)| *expiry > std::time::Instant::now());
+    if map.len() > 512 {
+        map.clear();
+    }
+    map.insert(
+        (host.trim().trim_matches(['[', ']']).to_ascii_lowercase(), port),
+        (addrs, std::time::Instant::now() + ttl),
+    );
+}
+
+fn pinned_addrs(host: &str, port: u16) -> Option<Vec<std::net::SocketAddr>> {
+    let mut guard = DNS_PINS.lock().unwrap();
+    let map = guard.as_mut()?;
+    let key = (host.trim().trim_matches(['[', ']']).to_ascii_lowercase(), port);
+    match map.get(&key) {
+        Some((addrs, expiry)) if *expiry > std::time::Instant::now() => Some(addrs.clone()),
+        Some(_) => {
+            map.remove(&key);
+            None
+        }
+        None => None,
+    }
+}
+
 fn connect_std_cancellable(
     host: &str,
     port: u16,
@@ -1112,10 +1188,13 @@ fn connect_std_cancellable(
     cancel: Option<&RequestCancel>,
 ) -> Result<TcpStream, String> {
     use std::net::ToSocketAddrs as _;
-    let addrs: Vec<std::net::SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
-        .collect();
+    let addrs: Vec<std::net::SocketAddr> = match pinned_addrs(host, port) {
+        Some(pinned) => pinned,
+        None => (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+            .collect(),
+    };
     if addrs.is_empty() {
         return Err(format!("resolve {host}:{port}: no addresses"));
     }
@@ -1137,7 +1216,7 @@ fn connect_std_cancellable(
             } else {
                 remaining
             };
-            match unified_core::net::connect_timeout(addr, slice) {
+            match TcpStream::connect_timeout(addr, slice) {
                 Ok(sock) => {
                     let _ = sock.set_nodelay(true);
                     if let Some(cancel) = cancel {
@@ -1150,8 +1229,10 @@ fn connect_std_cancellable(
                     last_err = format!("connect {host}:{port}: {e}");
                     // Only a slice timeout is retried on the same
                     // address; refusal/unreachable moves on.
-                    let timed_out =
-                        unified_core::net::classify_io_error(&e).is_timeout_like();
+                    let timed_out = matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    );
                     if cancel.is_none() || !timed_out {
                         break;
                     }
@@ -1168,6 +1249,210 @@ fn connect_std_cancellable(
     Err(last_err)
 }
 
+
+/// Wave 18: open a TCP tunnel to `host:port` through `proxy`
+/// (HTTP CONNECT or SOCKS5). The returned socket speaks the origin
+/// protocol directly; TLS (when the target is https) is layered on
+/// top by the caller, so certificate verification still names the
+/// origin host, never the proxy. Proxy credentials travel only in
+/// the CONNECT/SOCKS handshake, never in errors.
+pub fn proxy_connect(
+    proxy: &ProxyConfig,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<&RequestCancel>,
+) -> Result<TcpStream, String> {
+    let mut sock = connect_std_cancellable(&proxy.host, proxy.port, timeout, cancel)
+        .map_err(|e| format!("proxy {} connect failed: {e}", proxy.redacted()))?;
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+    if let Some(cancel) = cancel {
+        cancel.register_socket(&sock);
+        cancel.check()?;
+    }
+    let result = if proxy.is_socks() {
+        socks5_handshake(&mut sock, proxy, host, port)
+    } else {
+        http_connect_handshake(&mut sock, proxy, host, port)
+    };
+    result.map_err(|e| {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            REQUEST_CANCELLED.to_string()
+        } else {
+            format!("proxy {} tunnel to {host}:{port} failed: {e}", proxy.redacted())
+        }
+    })?;
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
+    Ok(sock)
+}
+
+fn http_connect_handshake(
+    sock: &mut TcpStream,
+    proxy: &ProxyConfig,
+    host: &str,
+    port: u16,
+) -> Result<(), String> {
+    let authority = authority(host, port, 0);
+    let mut req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: close\r\n"
+    );
+    if let Some(auth) = proxy.basic_auth() {
+        req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    sock.write_all(req.as_bytes()).map_err(|e| format!("CONNECT write: {e}"))?;
+    let _ = sock.flush();
+    // Read the response head byte-wise so no tunnel bytes are eaten.
+    let mut head: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if head.len() > MAX_TRANSPORT_HEAD {
+            return Err("CONNECT response head too large".into());
+        }
+        match sock.read(&mut byte) {
+            Ok(0) => return Err("proxy closed during CONNECT".into()),
+            Ok(_) => {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n") {
+                    break;
+                }
+            }
+            Err(e) => return Err(format!("CONNECT read: {e}")),
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "malformed CONNECT response".to_string())?;
+    if status != 200 {
+        return Err(format!("proxy CONNECT refused with HTTP {status}"));
+    }
+    Ok(())
+}
+
+fn socks5_handshake(
+    sock: &mut TcpStream,
+    proxy: &ProxyConfig,
+    host: &str,
+    port: u16,
+) -> Result<(), String> {
+    let has_auth = proxy.username.is_some();
+    let greeting: &[u8] = if has_auth { &[5, 2, 0, 2] } else { &[5, 1, 0] };
+    sock.write_all(greeting).map_err(|e| format!("SOCKS5 greeting: {e}"))?;
+    let mut reply = [0u8; 2];
+    sock.read_exact(&mut reply).map_err(|e| format!("SOCKS5 greeting reply: {e}"))?;
+    if reply[0] != 5 {
+        return Err("SOCKS5 proxy answered with a bad version".into());
+    }
+    match reply[1] {
+        0 => {}
+        2 => {
+            let user = proxy.username.as_deref().unwrap_or("");
+            let pass = proxy.password.as_deref().unwrap_or("");
+            if user.len() > 255 || pass.len() > 255 {
+                return Err("SOCKS5 credentials too long".into());
+            }
+            let mut auth = vec![1u8, user.len() as u8];
+            auth.extend_from_slice(user.as_bytes());
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass.as_bytes());
+            sock.write_all(&auth).map_err(|e| format!("SOCKS5 auth: {e}"))?;
+            let mut auth_reply = [0u8; 2];
+            sock.read_exact(&mut auth_reply)
+                .map_err(|e| format!("SOCKS5 auth reply: {e}"))?;
+            if auth_reply[1] != 0 {
+                return Err("SOCKS5 proxy rejected the credentials".into());
+            }
+        }
+        0xff => return Err("SOCKS5 proxy accepted no auth method".into()),
+        other => return Err(format!("SOCKS5 proxy chose unknown auth method {other}")),
+    }
+    // CONNECT with domain name (proxy resolves: socks5h semantics
+    // for both spellings, so no local DNS leak for proxied hosts),
+    // or an IP literal when the target already is one.
+    let mut req = vec![5u8, 1, 0];
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            req.push(1);
+            req.extend_from_slice(&v4.octets());
+        }
+        Ok(IpAddr::V6(v6)) => {
+            req.push(4);
+            req.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            if host.len() > 255 {
+                return Err("SOCKS5 target host too long".into());
+            }
+            req.push(3);
+            req.push(host.len() as u8);
+            req.extend_from_slice(host.as_bytes());
+        }
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+    sock.write_all(&req).map_err(|e| format!("SOCKS5 connect: {e}"))?;
+    let mut head = [0u8; 4];
+    sock.read_exact(&mut head).map_err(|e| format!("SOCKS5 connect reply: {e}"))?;
+    if head[0] != 5 {
+        return Err("SOCKS5 proxy answered with a bad version".into());
+    }
+    if head[1] != 0 {
+        return Err(format!("SOCKS5 connect refused with code {}", head[1]));
+    }
+    // Skip the bound address + port.
+    let skip = match head[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut len = [0u8; 1];
+            sock.read_exact(&mut len).map_err(|e| format!("SOCKS5 bound address: {e}"))?;
+            len[0] as usize
+        }
+        other => return Err(format!("SOCKS5 proxy sent unknown address type {other}")),
+    };
+    let mut rest = vec![0u8; skip + 2];
+    sock.read_exact(&mut rest).map_err(|e| format!("SOCKS5 bound address: {e}"))?;
+    Ok(())
+}
+
+
+/// Connect to an HTTP proxy itself (absolute-URI form follows on
+/// this socket; no tunnel handshake).
+pub fn proxy_connect_http_form(
+    proxy: &ProxyConfig,
+    timeout: Duration,
+    cancel: Option<&RequestCancel>,
+) -> Result<TcpStream, String> {
+    let sock = connect_std_cancellable(&proxy.host, proxy.port, timeout, cancel)
+        .map_err(|e| format!("proxy {} connect failed: {e}", proxy.redacted()))?;
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+    if let Some(cancel) = cancel {
+        cancel.register_socket(&sock);
+        cancel.check()?;
+    }
+    Ok(sock)
+}
+
+/// Connect to the origin, directly or through a proxy tunnel.
+fn connect_target(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<&RequestCancel>,
+    proxy: Option<&ProxyConfig>,
+) -> Result<TcpStream, String> {
+    match proxy {
+        Some(proxy) => proxy_connect(proxy, host, port, timeout, cancel),
+        None => connect_std_cancellable(host, port, timeout, cancel),
+    }
+}
+
 /// Connect + TLS handshake (verified). Returns the async TLS stream,
 /// the negotiated ALPN protocol, and a clone of the raw socket (for
 /// cancel-by-shutdown on the streaming path).
@@ -1178,6 +1463,7 @@ async fn tls_connect_cancellable(
     config: Arc<ClientConfig>,
     timeout: Duration,
     cancel: Option<&RequestCancel>,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<(
     tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
     Option<Vec<u8>>,
@@ -1185,7 +1471,7 @@ async fn tls_connect_cancellable(
 ), String> {
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|e| format!("TLS server name {host:?}: {e}"))?;
-    let sock = connect_std_cancellable(host, port, timeout, cancel)?;
+    let sock = connect_target(host, port, timeout, cancel, proxy)?;
     let shutdown = sock
         .try_clone()
         .map_err(|e| format!("connect {host}:{port}: {e}"))?;
@@ -1637,12 +1923,13 @@ async fn https_buffered_once(
     port: u16,
     path: &str,
     headers: &[(String, String)],
-    body: &str,
+    body: &[u8],
     timeout: Duration,
     extra_ca_pem: Option<&str>,
     client_cert: Option<(&str, &str)>,
     offer_h2: bool,
     cancel: Option<&RequestCancel>,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<(HttpResponse, NegotiatedProtocol), OutboundFailure> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let label = format!("{host}:{port}");
@@ -1655,7 +1942,7 @@ async fn https_buffered_once(
         cancel.check().map_err(OutboundFailure::Fatal)?;
     }
     let (mut tls, alpn, _shutdown) =
-        tls_connect_cancellable(host, port, config, timeout, cancel)
+        tls_connect_cancellable(host, port, config, timeout, cancel, proxy)
             .await
             .map_err(OutboundFailure::Fatal)?;
     if let Some(cancel) = cancel {
@@ -1665,7 +1952,7 @@ async fn https_buffered_once(
         let request = h2_request_head(method, host, port, path, headers, body.len())
             .map_err(OutboundFailure::Fatal)?;
         let (response, driver, send_task) =
-            h2_open(tls, request, body.as_bytes(), timeout, &label).await?;
+            h2_open(tls, request, body, timeout, &label).await?;
         if let Some(cancel) = cancel {
             cancel.mark_fully_sent();
         }
@@ -1705,14 +1992,15 @@ async fn https_buffered_once(
                 status,
                 headers: resp_headers,
                 body: String::from_utf8_lossy(&raw).into_owned(),
+                body_bytes: raw,
             },
             NegotiatedProtocol::Http2,
         ));
     }
     // HTTP/1.1 (negotiated, or no ALPN offered by the provider):
     // the exact pre-wave-10 wire form.
-    let req = build_request(method, path, host, port, 443, headers, body);
-    tokio::time::timeout(timeout, tls.write_all(req.as_bytes()))
+    let req = build_request_bytes(method, path, host, port, 443, headers, body);
+    tokio::time::timeout(timeout, tls.write_all(&req))
         .await
         .map_err(|_| {
             OutboundFailure::Fatal(format!(
@@ -1756,13 +2044,14 @@ async fn https_buffered_once(
             }
         }
     }
-    let resp = parse_http_response(&String::from_utf8_lossy(&raw))
+    let resp = parse_http_response_bytes(&raw)
         .map_err(|e| OutboundFailure::Fatal(format!("TLS {e}")))?;
     Ok((resp, NegotiatedProtocol::Http11))
 }
 
 /// Buffered HTTPS with ALPN negotiation and the one safe HTTP/1.1
 /// retry (see [`OutboundFailure`]).
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn https_request_negotiated_inner(
     method: &str,
@@ -1773,14 +2062,31 @@ fn https_request_negotiated_inner(
     extra_ca_pem: Option<&str>,
     client_cert: Option<(&str, &str)>,
     cancel: Option<&RequestCancel>,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(HttpResponse, NegotiatedProtocol), String> {
+    https_request_negotiated_inner_bytes(
+        method, url, headers, body.unwrap_or("").as_bytes(), timeout,
+        extra_ca_pem, client_cert, cancel, proxy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn https_request_negotiated_inner_bytes(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout: Duration,
+    extra_ca_pem: Option<&str>,
+    client_cert: Option<(&str, &str)>,
+    cancel: Option<&RequestCancel>,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<(HttpResponse, NegotiatedProtocol), String> {
     let (host, port, path) = parse_https_url(url)?;
-    let body = body.unwrap_or("");
     let runtime = transport_runtime()?;
     runtime.block_on(async {
         match https_buffered_once(
             method, &host, port, &path, headers, body, timeout,
-            extra_ca_pem, client_cert, true, cancel,
+            extra_ca_pem, client_cert, true, cancel, proxy,
         )
         .await
         {
@@ -1794,7 +2100,7 @@ fn https_request_negotiated_inner(
             }
             Err(OutboundFailure::PreRequest(first)) => https_buffered_once(
                 method, &host, port, &path, headers, body, timeout,
-                extra_ca_pem, client_cert, false, cancel,
+                extra_ca_pem, client_cert, false, cancel, proxy,
             )
             .await
             .map_err(|second| {
@@ -1847,14 +2153,80 @@ pub fn http_request_with_headers_cancellable(
     timeout: Duration,
     cancel: Option<&RequestCancel>,
 ) -> Result<HttpResponse, String> {
+    http_request_proxied(method, url, headers, body, timeout, cancel, None)
+}
+
+/// [`http_request_with_headers_cancellable`] through a proxy
+/// (wave 18): an HTTP proxy receives the absolute-URI request form
+/// plus `Proxy-Authorization`; a SOCKS5 proxy tunnels and the
+/// origin form is used. A proxy failure is a transport error, so
+/// provider failover treats it like any unreachable upstream.
+#[allow(clippy::too_many_arguments)]
+pub fn http_request_proxied(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&RequestCancel>,
+    proxy: Option<&ProxyConfig>,
+) -> Result<HttpResponse, String> {
+    http_request_proxied_bytes(
+        method, url, headers, body.unwrap_or("").as_bytes(), timeout, cancel, proxy)
+}
+
+/// [`http_request_proxied`] with a binary body (multipart media
+/// uploads, wave 18).
+#[allow(clippy::too_many_arguments)]
+pub fn http_request_proxied_bytes(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout: Duration,
+    cancel: Option<&RequestCancel>,
+    proxy: Option<&ProxyConfig>,
+) -> Result<HttpResponse, String> {
     let (host, port, path) = parse_http_url(url)?;
-    let mut sock = match cancel {
-        Some(cancel) => {
-            cancel.check()?;
-            connect_std_cancellable(&host, port, timeout, Some(cancel))?
-        }
-        None => TcpStream::connect((host.as_str(), port))
-            .map_err(|e| format!("connect {host}:{port}: {e}"))?,
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
+    // HTTP proxy + plain HTTP: absolute-URI form, no tunnel.
+    let absolute_form = proxy.filter(|p| !p.is_socks());
+    let mut sock = match (proxy, absolute_form) {
+        (Some(proxy), Some(_)) => connect_std_cancellable(
+            &proxy.host, proxy.port, timeout, cancel)
+            .map_err(|e| format!("proxy {} connect failed: {e}", proxy.redacted()))?,
+        (Some(proxy), None) => proxy_connect(proxy, &host, port, timeout, cancel)?,
+        (None, _) => match cancel {
+            Some(cancel) => connect_std_cancellable(&host, port, timeout, Some(cancel))?,
+            None => match pinned_addrs(&host, port) {
+                Some(addrs) => {
+                    let mut last_err = None;
+                    let mut connected = None;
+                    for addr in &addrs {
+                        match TcpStream::connect_timeout(addr, timeout) {
+                            Ok(sock) => {
+                                connected = Some(sock);
+                                break;
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    match connected {
+                        Some(sock) => Ok(sock),
+                        None => Err(last_err.unwrap_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "no pinned addresses",
+                            )
+                        })),
+                    }
+                }
+                None => TcpStream::connect((host.as_str(), port)),
+            }
+                .map_err(|e| format!("connect {host}:{port}: {e}"))?,
+        },
     };
     let _ = sock.set_read_timeout(Some(timeout));
     let _ = sock.set_write_timeout(Some(timeout));
@@ -1862,8 +2234,20 @@ pub fn http_request_with_headers_cancellable(
         cancel.register_socket(&sock);
         cancel.check()?;
     }
-    let req = build_request(method, &path, &host, port, 80, headers, body.unwrap_or(""));
-    sock.write_all(req.as_bytes())
+    let mut owned_headers: Vec<(String, String)>;
+    let (target, req_headers): (&str, &[(String, String)]) = match absolute_form {
+        Some(proxy) => {
+            owned_headers = headers.to_vec();
+            if let Some(auth) = proxy.basic_auth() {
+                owned_headers.push(("Proxy-Authorization".into(), auth));
+            }
+            owned_headers.push(("Proxy-Connection".into(), "close".into()));
+            (url, &owned_headers)
+        }
+        None => (&path, headers),
+    };
+    let req = build_request_bytes(method, target, &host, port, 80, req_headers, body);
+    sock.write_all(&req)
         .map_err(|e| format!("write to {host}:{port}: {e}"))?;
     if let Some(cancel) = cancel {
         cancel.mark_fully_sent();
@@ -1936,6 +2320,83 @@ pub fn http_or_https_request_negotiated_cancellable(
                 method, url, headers, body, timeout, cancel)?,
             NegotiatedProtocol::Http11,
         ))
+    } else {
+        Err(format!("unsupported URL scheme: {url}"))
+    }
+}
+
+
+/// [`http_or_https_request_with_headers`] through a proxy (wave 18).
+#[allow(clippy::too_many_arguments)]
+pub fn http_or_https_request_with_headers_proxied(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    timeout: Duration,
+    extra_ca_pem: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+) -> Result<HttpResponse, String> {
+    http_or_https_request_negotiated_cancellable_proxied(
+        method, url, headers, body, timeout, extra_ca_pem, None, proxy)
+    .map(|(resp, _protocol)| resp)
+}
+
+/// [`http_or_https_request_negotiated_cancellable`] through a
+/// proxy (wave 18): HTTPS tunnels (CONNECT/SOCKS5) then verifies
+/// TLS against the origin host; plain HTTP uses absolute-URI form
+/// for HTTP proxies and a tunnel for SOCKS5.
+#[allow(clippy::too_many_arguments)]
+pub fn http_or_https_request_negotiated_cancellable_proxied(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    timeout: Duration,
+    extra_ca_pem: Option<&str>,
+    cancel: Option<&RequestCancel>,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(HttpResponse, NegotiatedProtocol), String> {
+    if url.starts_with("https://") {
+        https_request_negotiated_inner(
+            method, url, headers, body, timeout, extra_ca_pem, None, cancel, proxy)
+        .map_err(|e| {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                REQUEST_CANCELLED.to_string()
+            } else {
+                e
+            }
+        })
+    } else if url.starts_with("http://") {
+        Ok((
+            http_request_proxied(method, url, headers, body, timeout, cancel, proxy)?,
+            NegotiatedProtocol::Http11,
+        ))
+    } else {
+        Err(format!("unsupported URL scheme: {url}"))
+    }
+}
+
+
+/// Binary-body form of
+/// [`http_or_https_request_negotiated_cancellable_proxied`]
+/// (multipart media uploads; response bytes in `body_bytes`).
+#[allow(clippy::too_many_arguments)]
+pub fn http_or_https_request_proxied_bytes(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout: Duration,
+    extra_ca_pem: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+) -> Result<HttpResponse, String> {
+    if url.starts_with("https://") {
+        https_request_negotiated_inner_bytes(
+            method, url, headers, body, timeout, extra_ca_pem, None, None, proxy)
+        .map(|(resp, _protocol)| resp)
+    } else if url.starts_with("http://") {
+        http_request_proxied_bytes(method, url, headers, body, timeout, None, proxy)
     } else {
         Err(format!("unsupported URL scheme: {url}"))
     }
@@ -2075,6 +2536,23 @@ pub fn open_https_stream_cancellable(
     extra_ca_pem: Option<&str>,
     cancel: Option<RequestCancel>,
 ) -> Result<HttpsStream, String> {
+    open_https_stream_proxied(method, url, headers, body, timeout, extra_ca_pem, cancel, None)
+}
+
+/// [`open_https_stream_cancellable`] through a proxy tunnel
+/// (wave 18): CONNECT/SOCKS5 first, then verified TLS to the
+/// origin host over the tunnel, streaming unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn open_https_stream_proxied(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    timeout: Duration,
+    extra_ca_pem: Option<&str>,
+    cancel: Option<RequestCancel>,
+    proxy: Option<ProxyConfig>,
+) -> Result<HttpsStream, String> {
     if let Some(cancel) = &cancel {
         cancel.check()?;
     }
@@ -2090,6 +2568,7 @@ pub fn open_https_stream_cancellable(
     let body = body.unwrap_or("").to_string();
     let extra_ca_pem = extra_ca_pem.map(str::to_string);
     let cancel_thread = cancel.clone();
+    let proxy_thread = proxy;
     let (tx, rx) = std::sync::mpsc::sync_channel::<StreamMsg>(32);
     std::thread::Builder::new()
         .name("gateway-upstream-stream".into())
@@ -2106,7 +2585,7 @@ pub fn open_https_stream_cancellable(
                 let first = https_stream_once(
                     &method, &host, port, &path, &headers, &body, timeout,
                     extra_ca_pem.as_deref(), true, &tx, &mut head_sent,
-                    cancel_thread.as_ref(),
+                    cancel_thread.as_ref(), proxy_thread.as_ref(),
                 )
                 .await;
                 match first {
@@ -2130,6 +2609,7 @@ pub fn open_https_stream_cancellable(
                             &method, &host, port, &path, &headers, &body,
                             timeout, extra_ca_pem.as_deref(), false, &tx,
                             &mut head_sent, cancel_thread.as_ref(),
+                            proxy_thread.as_ref(),
                         )
                         .await
                         {
@@ -2195,6 +2675,7 @@ async fn https_stream_once(
     tx: &std::sync::mpsc::SyncSender<StreamMsg>,
     head_sent: &mut bool,
     cancel: Option<&RequestCancel>,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<(), OutboundFailure> {
     let label = format!("{host}:{port}");
     let alpn_list = if offer_h2 { ALPN_PROTOCOLS_H2 } else { ALPN_PROTOCOLS };
@@ -2205,7 +2686,7 @@ async fn https_stream_once(
         cancel.check().map_err(OutboundFailure::Fatal)?;
     }
     let (tls, alpn, socket) =
-        tls_connect_cancellable(host, port, config, timeout, cancel)
+        tls_connect_cancellable(host, port, config, timeout, cancel, proxy)
             .await
             .map_err(OutboundFailure::Fatal)?;
     if let Some(cancel) = cancel {
@@ -2551,14 +3032,19 @@ async fn https_stream_http11(
     Ok(())
 }
 
-fn parse_http_response(raw: &str) -> Result<HttpResponse, String> {
+
+fn parse_http_response_bytes(raw: &[u8]) -> Result<HttpResponse, String> {
     // Skip interim 1xx heads (e.g. 100 Continue); the final response
-    // follows. 101 Switching Protocols is final.
+    // follows. 101 Switching Protocols is final. Byte-accurate so
+    // binary media bodies survive verbatim in `body_bytes`.
     let mut raw = raw;
     loop {
-        let mut parts = raw.splitn(2, "\r\n\r\n");
-        let head = parts.next().unwrap_or("");
-        let payload = parts.next().unwrap_or("");
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+        let (head_bytes, payload): (&[u8], &[u8]) = match split {
+            Some(pos) => (&raw[..pos], &raw[pos + 4..]),
+            None => (raw, &[]),
+        };
+        let head = String::from_utf8_lossy(head_bytes);
         let status: u16 = head
             .split_whitespace()
             .nth(1)
@@ -2579,45 +3065,45 @@ fn parse_http_response(raw: &str) -> Result<HttpResponse, String> {
                 }
             }
         }
-        let mut body = payload.to_string();
         let chunked = headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("transfer-encoding")
                 && v.to_ascii_lowercase().contains("chunked")
         });
-        if chunked {
-            body = dechunk(&body);
+        let body_bytes: Vec<u8> = if chunked {
+            dechunk_bytes(payload)
         } else if let Some(len) = headers.iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
             .and_then(|(_, v)| v.trim().parse::<usize>().ok())
         {
-            let mut cut = len.min(body.len());
-            while cut > 0 && !body.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            body.truncate(cut);
-        }
-        return Ok(HttpResponse { status, headers, body });
+            payload[..len.min(payload.len())].to_vec()
+        } else {
+            payload.to_vec()
+        };
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+        return Ok(HttpResponse { status, headers, body, body_bytes });
     }
 }
 
-fn dechunk(s: &str) -> String {
-    let mut out = String::new();
+fn dechunk_bytes(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
     let mut rest = s;
     loop {
-        let Some(nl) = rest.find("\r\n") else { break };
-        // Chunk extensions (`;name=value`) are ignored.
-        let size_str = rest[..nl].split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+        let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else { break };
+        let size_str = String::from_utf8_lossy(&rest[..nl]);
+        let size = usize::from_str_radix(
+            size_str.split(';').next().unwrap_or("").trim(), 16)
+            .unwrap_or(0);
         if size == 0 {
             break;
         }
         let start = nl + 2;
         let end = (start + size).min(rest.len());
-        out.push_str(&rest[start..end]);
+        out.extend_from_slice(&rest[start..end]);
         rest = &rest[(end + 2).min(rest.len())..];
     }
     out
 }
+
 
 // ---------------------------------------------------------------------------
 // HTTP/2 transport (wave 9)
@@ -4139,11 +4625,11 @@ mod tests {
             Some(0)
         );
         // retry-after-ms variant.
-        let resp = HttpResponse {
-            status: 429,
-            headers: vec![("retry-after-ms".into(), "2500".into())],
-            body: String::new(),
-        };
+        let resp = HttpResponse::new(
+            429,
+            vec![("retry-after-ms".into(), "2500".into())],
+            String::new(),
+        );
         assert_eq!(resp.retry_after_ms(), Some(2500));
         assert_eq!(resp.retry_after_secs(), Some(3));
     }

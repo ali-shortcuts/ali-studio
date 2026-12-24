@@ -2955,10 +2955,7 @@ where
                 // timeout before anything was written), not a
                 // generic upstream error — the monitor must say so.
                 let lower = message.to_ascii_lowercase();
-                let timed_out = unified_core::net::classify_error_text(&message)
-                        .map(|c| c.is_timeout_like())
-                        .unwrap_or(false)
-                    || lower.contains("timed out")
+                let timed_out = lower.contains("timed out")
                     || lower.contains("timeout")
                     || lower.contains("would block")
                     || lower.contains("deadline")
@@ -3056,11 +3053,11 @@ impl UpstreamStreamHead {
             .unwrap_or(false)
     }
     pub fn retry_after_ms(&self) -> Option<u64> {
-        crate::tls::HttpResponse {
-            status: self.status,
-            headers: self.headers.clone(),
-            body: String::new(),
-        }
+        crate::tls::HttpResponse::new(
+            self.status,
+            self.headers.clone(),
+            String::new(),
+        )
         .retry_after_ms()
     }
 }
@@ -3287,13 +3284,32 @@ pub fn open_upstream_stream_cancellable(
     extra_ca_pem: Option<&str>,
     request_cancel: Option<&crate::tls::RequestCancel>,
 ) -> Result<UpstreamStreamHead, String> {
+    open_upstream_stream_proxied(
+        method, url, headers, body, timeout, extra_ca_pem, request_cancel, None)
+}
+
+/// [`open_upstream_stream_cancellable`] through a per-provider
+/// proxy (wave 18): HTTPS tunnels then verifies TLS to the origin;
+/// plain HTTP uses absolute-URI form for HTTP proxies and a
+/// SOCKS5 tunnel otherwise. Cancellation semantics unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn open_upstream_stream_proxied(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    timeout: Duration,
+    extra_ca_pem: Option<&str>,
+    request_cancel: Option<&crate::tls::RequestCancel>,
+    proxy: Option<&crate::wave18::ProxyConfig>,
+) -> Result<UpstreamStreamHead, String> {
     if let Some(rc) = request_cancel {
         rc.check()?;
     }
     if url.starts_with("https://") {
-        let stream = crate::tls::open_https_stream_cancellable(
+        let stream = crate::tls::open_https_stream_proxied(
             method, url, headers, body, timeout, extra_ca_pem,
-            request_cancel.cloned(),
+            request_cancel.cloned(), proxy.cloned(),
         )?;
         let cancel = match request_cancel {
             Some(rc) => CancelToken::linked_to(rc.clone()),
@@ -3312,6 +3328,22 @@ pub fn open_upstream_stream_cancellable(
         return Err(format!("unsupported URL scheme: {url}"));
     }
     let (host, port, path) = crate::tls::parse_http_url(url)?;
+    if let Some(proxy) = proxy {
+        // Proxied plain HTTP: HTTP proxy gets absolute-URI form on
+        // a direct connection to the proxy; SOCKS5 tunnels and the
+        // origin form is used. Both share the head/body machinery
+        // below via `proxied_sock` + `request_target`.
+        let absolute = !proxy.is_socks();
+        let sock = if absolute {
+            crate::tls::proxy_connect_http_form(proxy, timeout, request_cancel)?
+        } else {
+            crate::tls::proxy_connect(proxy, &host, port, timeout, request_cancel)?
+        };
+        return finish_plain_stream(
+            sock, method, url, &host, port, &path, headers, body, timeout,
+            request_cancel, absolute.then_some(proxy),
+        );
+    }
     let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("resolve {host}:{port}: {e}"))?
@@ -3340,15 +3372,17 @@ pub fn open_upstream_stream_cancellable(
             } else {
                 remaining
             };
-            match unified_core::net::connect_timeout(addr, slice) {
+            match TcpStream::connect_timeout(addr, slice) {
                 Ok(s) => {
                     sock = Some(s);
                     break;
                 }
                 Err(e) => {
                     last_err = format!("connect {host}:{port}: {e}");
-                    let timed_out =
-                        unified_core::net::classify_io_error(&e).is_timeout_like();
+                    let timed_out = matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    );
                     if request_cancel.is_none() || !timed_out {
                         break;
                     }
@@ -3366,6 +3400,29 @@ pub fn open_upstream_stream_cancellable(
             last_err
         }
     })?;
+    finish_plain_stream(
+        sock, method, url, &host, port, &path, headers, body, timeout,
+        request_cancel, None,
+    )
+}
+
+/// Shared plain-HTTP streaming tail (direct, absolute-URI proxy
+/// form, or SOCKS5 tunnel): write the request, parse the head,
+/// hand back the incremental body reader.
+#[allow(clippy::too_many_arguments)]
+fn finish_plain_stream(
+    sock: TcpStream,
+    method: &str,
+    url: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    timeout: Duration,
+    request_cancel: Option<&crate::tls::RequestCancel>,
+    absolute_proxy: Option<&crate::wave18::ProxyConfig>,
+) -> Result<UpstreamStreamHead, String> {
     let _ = sock.set_read_timeout(Some(timeout));
     let _ = sock.set_write_timeout(Some(timeout));
     let _ = sock.set_nodelay(true);
@@ -3382,17 +3439,27 @@ pub fn open_upstream_stream_cancellable(
     let host_header = if host.contains(':') {
         format!("[{host}]:{port}")
     } else if port == 80 {
-        host.clone()
+        host.to_string()
     } else {
         format!("{host}:{port}")
     };
     let body = body.unwrap_or("");
+    let target = if absolute_proxy.is_some() { url } else { path };
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: text/event-stream, application/json\r\nContent-Length: {}\r\n",
+        "{method} {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: text/event-stream, application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
     for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+        let clean = |s: &str| -> String {
+            s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+        };
+        req.push_str(&format!("{}: {}\r\n", clean(k), clean(v)));
+    }
+    if let Some(proxy) = absolute_proxy {
+        if let Some(auth) = proxy.basic_auth() {
+            req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        }
+        req.push_str("Proxy-Connection: close\r\n");
     }
     req.push_str("\r\n");
     req.push_str(body);

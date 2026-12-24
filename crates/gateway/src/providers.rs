@@ -70,10 +70,23 @@ use crate::tools::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
     OpenAi,
+    /// Native OpenAI Responses wire upstream (`POST /v1/responses`),
+    /// wave 18: request/response translation in this module.
+    OpenAiResponses,
+    /// OpenCode Console (pay-as-you-go): prefixed
+    /// `/openai/v1/chat/completions` path, no derived session header.
+    OpenCodeConsole,
+    /// OpenCode Go (subscription): same prefixed paths plus a
+    /// derived `x-opencode-session` header (wave 18).
+    OpenCodeGo,
     Anthropic,
     Ollama,
     Gemini,
     AzureOpenAi,
+    /// AWS Bedrock Converse (SigV4), wave 19 native kind.
+    Bedrock,
+    /// Google Vertex AI generateContent (ADC OAuth2), wave 19.
+    Vertex,
     Echo,
     Website,
     Unknown,
@@ -83,6 +96,13 @@ impl ProviderKind {
     pub fn parse(kind: &str) -> Self {
         match kind.trim().to_ascii_lowercase().as_str() {
             "openai" | "openai-compatible" | "openai_compatible" => Self::OpenAi,
+            "openai-responses" | "openai_responses" | "responses" => {
+                Self::OpenAiResponses
+            }
+            "opencode-console" | "opencode_console" | "opencode" => {
+                Self::OpenCodeConsole
+            }
+            "opencode-go" | "opencode_go" => Self::OpenCodeGo,
             "anthropic" | "anthropic-compatible" | "anthropic_compatible" => {
                 Self::Anthropic
             }
@@ -91,6 +111,10 @@ impl ProviderKind {
             "azure" | "azure-openai" | "azure_openai" | "azureopenai" => {
                 Self::AzureOpenAi
             }
+            "bedrock" | "aws-bedrock" | "amazon-bedrock" | "bedrock-converse" => {
+                Self::Bedrock
+            }
+            "vertex" | "vertex-ai" | "google-vertex" | "vertexai" => Self::Vertex,
             "echo" => Self::Echo,
             "website" => Self::Website,
             _ => Self::Unknown,
@@ -100,10 +124,15 @@ impl ProviderKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
+            Self::OpenAiResponses => "openai-responses",
+            Self::OpenCodeConsole => "opencode-console",
+            Self::OpenCodeGo => "opencode-go",
             Self::Anthropic => "anthropic",
             Self::Ollama => "ollama",
             Self::Gemini => "gemini",
             Self::AzureOpenAi => "azure-openai",
+            Self::Bedrock => "bedrock",
+            Self::Vertex => "vertex",
             Self::Echo => "echo",
             Self::Website => "website",
             Self::Unknown => "unknown",
@@ -115,7 +144,16 @@ impl ProviderKind {
     pub fn is_http(&self) -> bool {
         matches!(
             self,
-            Self::OpenAi | Self::Anthropic | Self::Ollama | Self::Gemini | Self::AzureOpenAi
+            Self::OpenAi
+                | Self::OpenAiResponses
+                | Self::OpenCodeConsole
+                | Self::OpenCodeGo
+                | Self::Anthropic
+                | Self::Ollama
+                | Self::Gemini
+                | Self::AzureOpenAi
+                | Self::Bedrock
+                | Self::Vertex
         )
     }
 
@@ -171,13 +209,44 @@ pub fn chat_endpoint(
     stream: bool,
     azure_api_version: Option<&str>,
 ) -> Result<String, GatewayError> {
-    let base = trim_base(base_url);
-    if base.is_empty() {
-        return Err(GatewayError::upstream(format!(
-            "provider kind {} has no base_url configured",
-            kind.as_str()
-        )));
-    }
+    let owned_base;
+    let base = if trim_base(base_url).is_empty() {
+        // Wave 19 cloud kinds derive their endpoint from the
+        // environment (region / project / location) when the row
+        // carries no base_url.
+        owned_base = match kind {
+            ProviderKind::Bedrock => {
+                let region = std::env::var("UNIFIED_BEDROCK_REGION")
+                    .or_else(|_| std::env::var("AWS_REGION"))
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "us-east-1".into());
+                crate::cloud::bedrock_default_base(&region)
+            }
+            ProviderKind::Vertex => {
+                let (project, location) = crate::cloud::vertex_project_location();
+                let project = project.ok_or_else(|| {
+                    GatewayError::upstream(
+                        "vertex provider needs base_url or UNIFIED_VERTEX_PROJECT",
+                    )
+                })?;
+                format!(
+                    "https://{location}-aiplatform.googleapis.com/v1/projects/{}/locations/{location}",
+                    encode_segment(&project)
+                )
+            }
+            _ => {
+                return Err(GatewayError::upstream(format!(
+                    "provider kind {} has no base_url configured",
+                    kind.as_str()
+                )))
+            }
+        };
+        owned_base.as_str()
+    } else {
+        trim_base(base_url)
+    };
     // A query string on the base (Azure api-version, proxy tokens in
     // the path are the operator's choice) is split off so path
     // joining stays correct, then re-attached.
@@ -193,6 +262,29 @@ pub fn chat_endpoint(
                 format!("{base}/chat/completions")
             } else {
                 format!("{base}/v1/chat/completions")
+            }
+        }
+        ProviderKind::OpenAiResponses => {
+            if base.ends_with("/v1/responses") || base.ends_with("/responses") {
+                base.to_string()
+            } else if base.ends_with("/v1") {
+                format!("{base}/responses")
+            } else {
+                format!("{base}/v1/responses")
+            }
+        }
+        ProviderKind::OpenCodeConsole | ProviderKind::OpenCodeGo => {
+            // Prefixed OpenCode paths: the base already carries
+            // /inference or /inference/go; append the documented
+            // OpenAI-prefixed chat path exactly once.
+            if base.ends_with("/openai/v1/chat/completions") {
+                base.to_string()
+            } else if base.ends_with("/openai/v1") {
+                format!("{base}/chat/completions")
+            } else if base.ends_with("/openai") {
+                format!("{base}/v1/chat/completions")
+            } else {
+                format!("{base}/openai/v1/chat/completions")
             }
         }
         ProviderKind::Anthropic => {
@@ -239,6 +331,38 @@ pub fn chat_endpoint(
                 )
             }
         }
+        ProviderKind::Bedrock => {
+            // Converse: POST {base}/model/{modelId}/converse[-stream].
+            // Model ids carry `:` version suffixes; encode the
+            // segment so they cannot break out of the path.
+            let op = if stream { "converse-stream" } else { "converse" };
+            if base.ends_with("/converse") || base.ends_with("/converse-stream") {
+                base.to_string()
+            } else if base.contains("/model/") {
+                format!("{base}/{op}")
+            } else {
+                format!("{base}/model/{}/{op}", encode_segment(model))
+            }
+        }
+        ProviderKind::Vertex => {
+            // Vertex generateContent: {base}/publishers/google/
+            // models/{model}:generateContent, where base already
+            // carries /v1/projects/{p}/locations/{l} (or is a bare
+            // host/mock root). A full resource-name model
+            // (projects/…/models/…) is appended as-is.
+            let op = if stream {
+                "streamGenerateContent"
+            } else {
+                "generateContent"
+            };
+            if base.ends_with(":generateContent")
+                || base.ends_with(":streamGenerateContent")
+            {
+                base.to_string()
+            } else {
+                format!("{base}/{}:{op}", crate::cloud::vertex_model_path(model))
+            }
+        }
         _ => {
             return Err(GatewayError::upstream(format!(
                 "provider kind {} has no HTTP chat endpoint",
@@ -260,7 +384,7 @@ pub fn chat_endpoint(
             .iter()
             .any(|p| p.split('&').any(|kv| kv.split('=').next() == Some(name)))
     };
-    if kind == ProviderKind::Gemini && stream && !has_param(&params, "alt") {
+    if matches!(kind, ProviderKind::Gemini | ProviderKind::Vertex) && stream && !has_param(&params, "alt") {
         params.push("alt=sse".to_string());
     }
     if kind == ProviderKind::AzureOpenAi
@@ -365,6 +489,431 @@ pub fn embeddings_endpoint(
     }
 }
 
+
+/// Models-listing URL for discovery/probe (wave 18), same
+/// base-URL tolerance as chat. `None` for kinds with no listing
+/// surface the gateway can call generically (echo/website).
+pub fn models_endpoint(kind: ProviderKind, base_url: &str) -> Option<String> {
+    let owned;
+    let base = if trim_base(base_url).is_empty() {
+        owned = match kind {
+            ProviderKind::Bedrock => {
+                let region = std::env::var("UNIFIED_BEDROCK_REGION")
+                    .or_else(|_| std::env::var("AWS_REGION"))
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "us-east-1".into());
+                crate::cloud::bedrock_default_base(region.trim())
+            }
+            ProviderKind::Vertex => {
+                let (project, location) = crate::cloud::vertex_project_location();
+                format!(
+                    "https://{location}-aiplatform.googleapis.com/v1/projects/{}/locations/{location}",
+                    encode_segment(&project?)
+                )
+            }
+            _ => return None,
+        };
+        owned.as_str()
+    } else {
+        trim_base(base_url)
+    };
+    let base = base.split('?').next().unwrap_or(base).trim_end_matches('/');
+    let url = match kind {
+        ProviderKind::Ollama => {
+            let root = base
+                .strip_suffix("/api/chat")
+                .or_else(|| base.strip_suffix("/api"))
+                .or_else(|| base.strip_suffix("/v1"))
+                .unwrap_or(base);
+            format!("{root}/api/tags")
+        }
+        ProviderKind::Gemini => {
+            let root = base.strip_suffix("/v1beta").unwrap_or(base);
+            format!("{root}/v1beta/models")
+        }
+        ProviderKind::OpenCodeConsole | ProviderKind::OpenCodeGo => {
+            if base.ends_with("/openai/v1") {
+                format!("{base}/models")
+            } else if base.ends_with("/openai") {
+                format!("{base}/v1/models")
+            } else {
+                format!("{base}/openai/v1/models")
+            }
+        }
+        ProviderKind::AzureOpenAi => {
+            if base.ends_with("/openai/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/openai/models?api-version={AZURE_DEFAULT_API_VERSION}")
+            }
+        }
+        ProviderKind::Bedrock => {
+            // Control-plane listing lives on bedrock.{region}…
+            // (runtime host swaps bedrock-runtime -> bedrock).
+            let root = base.replacen("bedrock-runtime.", "bedrock.", 1);
+            let root = root
+                .split("/model/")
+                .next()
+                .unwrap_or(&root)
+                .trim_end_matches('/');
+            format!("{root}/foundation-models")
+        }
+        ProviderKind::Vertex => {
+            if base.contains("/publishers/") {
+                base.split("/publishers/")
+                    .next()
+                    .map(|root| format!("{root}/publishers/google/models"))
+                    .unwrap_or_else(|| format!("{base}/publishers/google/models"))
+            } else {
+                format!("{base}/publishers/google/models")
+            }
+        }
+        ProviderKind::OpenAi
+        | ProviderKind::OpenAiResponses
+        | ProviderKind::Anthropic => {
+            if base.ends_with("/v1/models") || base.ends_with("/models") {
+                base.to_string()
+            } else if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            }
+        }
+        _ => return None,
+    };
+    Some(url)
+}
+
+/// Render a normalized request as an OpenAI Responses upstream
+/// body (wave 18). Features with no Responses twin fail closed so
+/// failover can serve them elsewhere: stop sequences, penalties,
+/// logit_bias, top_k, seed.
+pub fn render_responses(req: &NormalizedRequest) -> Result<(Value, NameMap), GatewayError> {
+    for (present, name) in [
+        (!req.stop.is_empty(), "stop"),
+        (req.frequency_penalty.is_some_and(|v| v != 0.0), "frequency_penalty"),
+        (req.presence_penalty.is_some_and(|v| v != 0.0), "presence_penalty"),
+        (req.logit_bias.is_some(), "logit_bias"),
+        (req.top_k.is_some(), "top_k"),
+        (req.seed.is_some(), "seed"),
+    ] {
+        if present {
+            return Err(invalid(
+                name,
+                format!("{name} has no OpenAI Responses equivalent; remove it or route to a chat provider"),
+            ));
+        }
+    }
+    let mut tool_names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+    for message in &req.messages {
+        for call in &message.tool_calls {
+            tool_names.push(call.name.clone());
+        }
+    }
+    let name_map = NameMap::for_openai(&tool_names);
+    let mut input: Vec<Value> = Vec::new();
+    for message in &req.messages {
+        match message.role.as_str() {
+            "tool" => {
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "output": message.text,
+                }));
+            }
+            "assistant" => {
+                if !message.text.is_empty() || message.tool_calls.is_empty() {
+                    input.push(json!({
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": message.text}],
+                    }));
+                }
+                for call in &message.tool_calls {
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": name_map.forward(&call.name),
+                        "arguments": call.arguments_string(),
+                    }));
+                }
+            }
+            role => {
+                let mut content: Vec<Value> = Vec::new();
+                if !message.text.is_empty() || message.images.is_empty() {
+                    content.push(json!({"type": "input_text", "text": message.text}));
+                }
+                for image in &message.images {
+                    let url = match (&image.url, &image.data) {
+                        (Some(url), _) => url.clone(),
+                        (None, Some(data)) => format!(
+                            "data:{};base64,{}",
+                            image.media_type.as_deref().unwrap_or("image/png"),
+                            data
+                        ),
+                        _ => {
+                            return Err(invalid(
+                                "messages",
+                                "image without URL or data cannot reach a Responses upstream".into(),
+                            ))
+                        }
+                    };
+                    content.push(json!({"type": "input_image", "image_url": url}));
+                }
+                if !message.documents.is_empty() {
+                    return Err(invalid(
+                        "messages",
+                        "documents have no Responses input equivalent in this gateway".into(),
+                    ));
+                }
+                input.push(json!({"role": role, "content": content}));
+            }
+        }
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("model".into(), json!(req.model));
+    body.insert("input".into(), Value::Array(input));
+    if let Some(system) = &req.system {
+        body.insert("instructions".into(), json!(system));
+    }
+    if req.stream {
+        body.insert("stream".into(), json!(true));
+    }
+    if let Some(max) = req.max_tokens {
+        body.insert("max_output_tokens".into(), json!(max));
+    }
+    if let Some(t) = req.temperature {
+        body.insert("temperature".into(), json!(t));
+    }
+    if let Some(p) = req.top_p {
+        body.insert("top_p".into(), json!(p));
+    }
+    if let Some(effort) = &req.reasoning_effort {
+        body.insert("reasoning".into(), json!({"effort": effort}));
+    }
+    if let Some(format) = &req.response_format {
+        // Chat response_format -> Responses text.format (same inner
+        // json_schema shape; json_object passes through).
+        body.insert("text".into(), json!({"format": format}));
+    }
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "name": name_map.forward(&tool.name),
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                    "strict": tool.strict.unwrap_or(false),
+                })
+            })
+            .collect();
+        body.insert("tools".into(), Value::Array(tools));
+    }
+    match &req.tool_choice.choice {
+        None | Some(crate::tools::ToolChoice::Auto) => {}
+        Some(crate::tools::ToolChoice::None) => {
+            body.insert("tool_choice".into(), json!("none"));
+        }
+        Some(crate::tools::ToolChoice::Required) => {
+            body.insert("tool_choice".into(), json!("required"));
+        }
+        Some(crate::tools::ToolChoice::Specific(name)) => {
+            body.insert(
+                "tool_choice".into(),
+                json!({"type": "function", "name": name_map.forward(name)}),
+            );
+        }
+        Some(crate::tools::ToolChoice::AllowedTools { required, names }) => {
+            body.insert(
+                "tool_choice".into(),
+                json!({
+                    "type": "allowed_tools",
+                    "mode": if *required { "required" } else { "auto" },
+                    "tools": names.iter()
+                        .map(|n| json!({"type": "function", "name": name_map.forward(n)}))
+                        .collect::<Vec<_>>(),
+                }),
+            );
+        }
+    }
+    if let Some(parallel) = req.tool_choice.parallel_tool_calls {
+        body.insert("parallel_tool_calls".into(), json!(parallel));
+    }
+    if let Some(metadata) = &req.metadata {
+        body.insert("metadata".into(), metadata.clone());
+    }
+    if let Some(user) = &req.user {
+        body.insert("user".into(), json!(user));
+    }
+    if let Some(tier) = &req.service_tier {
+        body.insert("service_tier".into(), json!(tier));
+    }
+    Ok((Value::Object(body), name_map))
+}
+
+/// Parse an OpenAI Responses upstream reply object.
+pub fn parse_responses_response(v: &Value) -> Result<NormalizedResponse, GatewayError> {
+    if let Some(error) = v.get("error").filter(|e| !e.is_null()) {
+        let message = error["message"].as_str().unwrap_or("responses upstream error");
+        return Err(GatewayError::upstream(
+            crate::errors::sanitize_message(message),
+        ));
+    }
+    let mut text = String::new();
+    let mut refusal: Option<String> = None;
+    let mut reasoning: Option<String> = None;
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    if let Some(output) = v["output"].as_array() {
+        for item in output {
+            match item["type"].as_str().unwrap_or("") {
+                "message" => {
+                    if let Some(parts) = item["content"].as_array() {
+                        for part in parts {
+                            match part["type"].as_str().unwrap_or("") {
+                                "output_text" => {
+                                    text.push_str(part["text"].as_str().unwrap_or(""))
+                                }
+                                "refusal" => {
+                                    refusal = Some(
+                                        part["refusal"].as_str().unwrap_or("").to_string(),
+                                    )
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                "function_call" => {
+                    let arguments: Value = item["arguments"]
+                        .as_str()
+                        .and_then(|a| serde_json::from_str(a).ok())
+                        .unwrap_or_else(|| json!({}));
+                    tool_calls.push(ToolCall {
+                        id: item["call_id"]
+                            .as_str()
+                            .or_else(|| item["id"].as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        name: item["name"].as_str().unwrap_or("").to_string(),
+                        arguments,
+                    });
+                }
+                "reasoning" => {
+                    if let Some(parts) = item["summary"].as_array() {
+                        let joined: String = parts
+                            .iter()
+                            .filter_map(|p| p["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("");
+                        if !joined.is_empty() {
+                            reasoning = Some(joined);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if text.is_empty() {
+        if let Some(flat) = v["output_text"].as_str() {
+            text = flat.to_string();
+        }
+    }
+    let stop = if !tool_calls.is_empty() {
+        StopReason::ToolUse
+    } else if v["status"].as_str() == Some("incomplete")
+        && v["incomplete_details"]["reason"].as_str() == Some("max_output_tokens")
+    {
+        StopReason::MaxTokens
+    } else if refusal.is_some() {
+        StopReason::Refusal
+    } else {
+        StopReason::EndTurn
+    };
+    let usage = v.get("usage").filter(|u| !u.is_null()).map(|u| {
+        Usage::new(
+            u["input_tokens"].as_u64().unwrap_or(0) as usize,
+            u["output_tokens"].as_u64().unwrap_or(0) as usize,
+        )
+        .with_cache(
+            u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0) as usize,
+            0,
+        )
+    });
+    Ok(NormalizedResponse {
+        id: v["id"].as_str().unwrap_or("").to_string(),
+        model: v["model"].as_str().unwrap_or("").to_string(),
+        text,
+        refusal,
+        reasoning,
+        thinking: Vec::new(),
+        tool_calls,
+        stop,
+        usage,
+    })
+}
+
+/// Reassemble a Responses SSE stream (buffered path when a
+/// Responses upstream streams despite `stream: false`, and the
+/// streaming path's pre-commit JSON fallback). The terminal
+/// `response.completed` object wins; deltas are the fallback.
+pub fn reassemble_responses_stream(payload: &str) -> Result<NormalizedResponse, GatewayError> {
+    let mut text = String::new();
+    let mut completed: Option<Value> = None;
+    for line in payload.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(data) else { continue };
+        match event["type"].as_str().unwrap_or("") {
+            "response.output_text.delta" => {
+                text.push_str(event["delta"].as_str().unwrap_or(""));
+            }
+            "response.completed" | "response.incomplete" => {
+                completed = Some(event["response"].clone());
+            }
+            "response.failed" | "error" => {
+                let message = event["response"]["error"]["message"]
+                    .as_str()
+                    .or_else(|| event["message"].as_str())
+                    .unwrap_or("responses upstream stream failed");
+                return Err(GatewayError::upstream(
+                    crate::errors::sanitize_message(message),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Some(response) = completed {
+        let mut parsed = parse_responses_response(&response)?;
+        if parsed.text.is_empty() && !text.is_empty() {
+            parsed.text = text;
+        }
+        return Ok(parsed);
+    }
+    if text.is_empty() {
+        return Err(GatewayError::upstream(
+            "responses upstream stream carried no output",
+        ));
+    }
+    Ok(NormalizedResponse {
+        id: String::new(),
+        model: String::new(),
+        text,
+        refusal: None,
+        reasoning: None,
+        thinking: Vec::new(),
+        tool_calls: Vec::new(),
+        stop: StopReason::EndTurn,
+        usage: None,
+    })
+}
+
 /// Auth + content headers for an upstream call. An empty key sends no
 /// auth header at all (keyless local servers); the key itself only
 /// ever appears in the header value, never in errors or the monitor.
@@ -380,6 +929,11 @@ pub fn auth_headers(kind: ProviderKind, key: &str) -> Vec<(String, String)> {
             }
             ProviderKind::AzureOpenAi => {
                 headers.push(("api-key".into(), key.to_string()));
+            }
+            ProviderKind::Bedrock => {
+                // SigV4 Authorization is computed per-request over
+                // method/URL/body in lib.rs; the secret itself is
+                // never sent as a header.
             }
             _ => {
                 headers.push(("Authorization".into(), format!("Bearer {key}")));
@@ -431,7 +985,7 @@ fn check_common_unsupported(req: &NormalizedRequest, kind: ProviderKind) -> Resu
 
 /// Tool definitions/messages/choice renamed to upstream-safe names
 /// (64-char budget, same as OpenAI/Gemini function names).
-fn renamed(req: &NormalizedRequest) -> (Vec<crate::tools::ToolDef>, Vec<NormMessage>, Option<ToolChoice>, NameMap) {
+pub(crate) fn renamed(req: &NormalizedRequest) -> (Vec<crate::tools::ToolDef>, Vec<NormMessage>, Option<ToolChoice>, NameMap) {
     let names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
     let map = NameMap::for_openai(&names);
     let tools = req
@@ -1377,6 +1931,9 @@ pub struct TranslatedStreamReader<R: Read> {
     /// Gemini stop reason held until EOF so a trailing usage-only
     /// chunk is still accounted before the finish chunk.
     pending_stop_value: Option<StopReason>,
+    /// Bedrock ConverseStream tool blocks in flight:
+    /// contentBlockIndex -> (toolUseId, name, input fragments).
+    bedrock_tools: std::collections::HashMap<usize, (String, String, String)>,
 }
 
 impl<R: Read> TranslatedStreamReader<R> {
@@ -1398,6 +1955,7 @@ impl<R: Read> TranslatedStreamReader<R> {
             usage: None,
             sse_data: Vec::new(),
             pending_stop_value: None,
+            bedrock_tools: std::collections::HashMap::new(),
         }
     }
 
@@ -1603,8 +2161,197 @@ impl<R: Read> TranslatedStreamReader<R> {
         }
     }
 
+    /// Responses upstream SSE -> OpenAI chunks (wave 18): text
+    /// deltas stream incrementally, function calls emit once on
+    /// their done event with complete arguments, the terminal
+    /// completed/incomplete event supplies usage + stop exactly
+    /// once, failed/error is one terminal error event.
+    fn handle_responses_payload(&mut self, data: &str) {
+        if self.finished {
+            return;
+        }
+        if data.trim() == "[DONE]" {
+            if self.saw_finish {
+                let stop = self.pending_stop();
+                self.finish_clean(&stop);
+            } else {
+                self.fail("upstream Responses stream ended before completion");
+            }
+            return;
+        }
+        let v: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(e) => {
+                return self.fail(&format!("upstream stream chunk is not valid JSON: {e}"))
+            }
+        };
+        match v["type"].as_str().unwrap_or("") {
+            "response.output_text.delta" => {
+                let delta = v["delta"].as_str().unwrap_or("").to_string();
+                self.emit_delta(&delta, None, Vec::new());
+            }
+            "response.refusal.delta" => {
+                let delta = v["delta"].as_str().unwrap_or("").to_string();
+                if !delta.is_empty() {
+                    self.ensure_started();
+                    let frame = openai_chunk(
+                        &self.id.clone(),
+                        &self.model.clone(),
+                        self.created,
+                        json!({"refusal": delta}),
+                        None,
+                    );
+                    self.emit(frame);
+                }
+            }
+            "response.output_item.done" => {
+                let item = &v["item"];
+                if item["type"].as_str() == Some("function_call") {
+                    let arguments: Value = item["arguments"]
+                        .as_str()
+                        .and_then(|a| serde_json::from_str(a).ok())
+                        .unwrap_or_else(|| json!({}));
+                    self.emit_delta("", None, vec![ToolCall {
+                        id: item["call_id"]
+                            .as_str()
+                            .or_else(|| item["id"].as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        name: item["name"].as_str().unwrap_or("").to_string(),
+                        arguments,
+                    }]);
+                }
+            }
+            "response.completed" | "response.incomplete" => {
+                match parse_responses_response(&v["response"]) {
+                    Ok(parsed) => {
+                        if parsed.usage.is_some() {
+                            self.usage = parsed.usage;
+                        }
+                        self.saw_finish = true;
+                        let stop = if self.tool_index > 0
+                            && parsed.stop == StopReason::EndTurn
+                        {
+                            StopReason::ToolUse
+                        } else {
+                            parsed.stop
+                        };
+                        self.finish_clean(&stop);
+                    }
+                    Err(e) => self.fail(&e.message),
+                }
+            }
+            "response.failed" | "error" => {
+                let message = v["response"]["error"]["message"]
+                    .as_str()
+                    .or_else(|| v["message"].as_str())
+                    .unwrap_or("responses upstream stream failed")
+                    .to_string();
+                self.fail(&message);
+            }
+            _ => {}
+        }
+    }
+
+    /// Bedrock ConverseStream event -> OpenAI chunks (wave 19):
+    /// text/reasoning deltas stream incrementally, tool calls emit
+    /// once on contentBlockStop with complete input, messageStop
+    /// is the terminal marker, metadata carries usage.
+    fn handle_bedrock_frame(&mut self, frame: &crate::cloud::EventStreamFrame) {
+        if self.finished {
+            return;
+        }
+        if frame.message_type == "exception" || frame.event_type.contains("Exception") {
+            let message = frame.payload["message"]
+                .as_str()
+                .unwrap_or("bedrock stream exception")
+                .to_string();
+            return self.fail(&message);
+        }
+        match frame.event_type.as_str() {
+            "contentBlockStart" => {
+                let index =
+                    frame.payload["contentBlockIndex"].as_u64().unwrap_or(0) as usize;
+                if let Some(tool_use) = frame.payload["start"].get("toolUse") {
+                    self.bedrock_tools.insert(
+                        index,
+                        (
+                            tool_use["toolUseId"].as_str().unwrap_or("").to_string(),
+                            tool_use["name"].as_str().unwrap_or("").to_string(),
+                            String::new(),
+                        ),
+                    );
+                }
+            }
+            "contentBlockDelta" => {
+                let delta = &frame.payload["delta"];
+                let text = delta["text"].as_str().unwrap_or("").to_string();
+                let reasoning = delta["reasoningContent"]["text"]
+                    .as_str()
+                    .map(str::to_string);
+                if let Some(fragment) = delta["toolUse"]["input"].as_str() {
+                    let index =
+                        frame.payload["contentBlockIndex"].as_u64().unwrap_or(0) as usize;
+                    if let Some(entry) = self.bedrock_tools.get_mut(&index) {
+                        entry.2.push_str(fragment);
+                    }
+                }
+                self.emit_delta(&text, reasoning.as_deref(), Vec::new());
+            }
+            "contentBlockStop" => {
+                let index =
+                    frame.payload["contentBlockIndex"].as_u64().unwrap_or(0) as usize;
+                if let Some((id, name, input)) = self.bedrock_tools.remove(&index) {
+                    let arguments: Value = serde_json::from_str(&input)
+                        .ok()
+                        .filter(|v: &Value| v.is_object())
+                        .unwrap_or_else(|| json!({}));
+                    self.emit_delta("", None, vec![ToolCall {
+                        id: if id.is_empty() {
+                            format!("call_{}", self.tool_index)
+                        } else {
+                            id
+                        },
+                        name,
+                        arguments,
+                    }]);
+                }
+            }
+            "messageStop" => {
+                self.saw_finish = true;
+                let stop = match frame.payload["stopReason"].as_str().unwrap_or("end_turn") {
+                    "max_tokens" => StopReason::MaxTokens,
+                    "tool_use" => StopReason::ToolUse,
+                    "content_filtered" | "guardrail_intervened" => StopReason::Refusal,
+                    _ if self.tool_index > 0 => StopReason::ToolUse,
+                    _ => StopReason::EndTurn,
+                };
+                // Usage arrives in the trailing metadata event;
+                // hold the finish until EOF like Gemini.
+                self.pending_stop_value = Some(stop);
+            }
+            "metadata" => {
+                let u = &frame.payload["usage"];
+                if u.is_object() {
+                    self.usage = Some(Usage::new(
+                        u["inputTokens"].as_u64().unwrap_or(0) as usize,
+                        u["outputTokens"].as_u64().unwrap_or(0) as usize,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn pending_stop(&self) -> StopReason {
         self.pending_stop_value.clone().unwrap_or(StopReason::EndTurn)
+    }
+
+    fn handle_sse_payload(&mut self, data: &str) {
+        match self.kind {
+            ProviderKind::OpenAiResponses => self.handle_responses_payload(data),
+            _ => self.handle_gemini_payload(data),
+        }
     }
 
     fn handle_line(&mut self, line: &str) {
@@ -1622,13 +2369,13 @@ impl<R: Read> TranslatedStreamReader<R> {
                     if !self.sse_data.is_empty() {
                         let data = self.sse_data.join("\n");
                         self.sse_data.clear();
-                        self.handle_gemini_payload(&data);
+                        self.handle_sse_payload(&data);
                     }
                 } else if let Some(data) = line.strip_prefix("data:") {
                     self.sse_data
                         .push(data.strip_prefix(' ').unwrap_or(data).to_string());
                 } else if line.starts_with('{') {
-                    self.handle_gemini_payload(line);
+                    self.handle_sse_payload(line);
                 }
                 // event:/id:/retry:/comment lines carry no payload.
             }
@@ -1637,6 +2384,42 @@ impl<R: Read> TranslatedStreamReader<R> {
 
     fn handle_eof(&mut self) {
         if self.finished {
+            return;
+        }
+        if self.kind == ProviderKind::Bedrock {
+            // Drain any complete frames still buffered at EOF.
+            loop {
+                if self.pending.is_empty() || self.finished {
+                    break;
+                }
+                match crate::cloud::decode_event_stream_frame(&self.pending.clone()) {
+                    Ok(Some((frame, consumed))) => {
+                        self.pending.drain(..consumed);
+                        self.handle_bedrock_frame(&frame);
+                    }
+                    Ok(None) => {
+                        self.pending.clear();
+                        if !self.saw_finish {
+                            self.fail("truncated Bedrock event-stream frame");
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        self.pending.clear();
+                        self.fail(&e);
+                        break;
+                    }
+                }
+            }
+            if self.finished {
+                return;
+            }
+            if self.saw_finish {
+                let stop = self.pending_stop();
+                self.finish_clean(&stop);
+            } else {
+                self.fail("upstream Bedrock stream ended before messageStop");
+            }
             return;
         }
         // Flush a final unterminated line / SSE event.
@@ -1650,7 +2433,7 @@ impl<R: Read> TranslatedStreamReader<R> {
         if !self.sse_data.is_empty() && !self.finished {
             let data = self.sse_data.join("\n");
             self.sse_data.clear();
-            self.handle_gemini_payload(&data);
+            self.handle_sse_payload(&data);
         }
         if self.finished {
             return;
@@ -1662,6 +2445,12 @@ impl<R: Read> TranslatedStreamReader<R> {
             self.fail(match self.kind {
                 ProviderKind::Ollama => {
                     "upstream Ollama stream ended before its done marker"
+                }
+                ProviderKind::OpenAiResponses => {
+                    "upstream Responses stream ended before completion"
+                }
+                ProviderKind::Bedrock => {
+                    "upstream Bedrock stream ended before messageStop"
                 }
                 _ => "upstream Gemini stream ended before a finish reason",
             });
@@ -1689,13 +2478,37 @@ impl<R: Read> Read for TranslatedStreamReader<R> {
                 self.handle_eof();
                 continue;
             }
+            // Bedrock ConverseStream is binary-framed, not lines.
+            if self.kind == ProviderKind::Bedrock && !self.pending.is_empty() {
+                match crate::cloud::decode_event_stream_frame(&self.pending.clone()) {
+                    Ok(Some((frame, consumed))) => {
+                        self.pending.drain(..consumed);
+                        self.handle_bedrock_frame(&frame);
+                        continue;
+                    }
+                    Ok(None) => {
+                        if self.eof {
+                            self.pending.clear();
+                            self.fail("truncated Bedrock event-stream frame");
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        self.pending.clear();
+                        self.fail(&e);
+                        continue;
+                    }
+                }
+            }
             // Split any complete lines already buffered first, so a
             // slow upstream still streams chunk by chunk.
-            if let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = self.pending.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&line[..line.len() - 1]).into_owned();
-                self.handle_line(&line);
-                continue;
+            if self.kind != ProviderKind::Bedrock {
+                if let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = self.pending.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line[..line.len() - 1]).into_owned();
+                    self.handle_line(&line);
+                    continue;
+                }
             }
             if self.pending.len() > STREAM_LINE_CAP {
                 self.pending.clear();

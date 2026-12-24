@@ -1339,6 +1339,9 @@ mod tests {
             temperature: None,
             normalized: None,
             cache_control: crate::cache::CacheControl::Normal,
+            session_key: None,
+            session_scope: None,
+            traceparent: None,
         };
         let before = sync_count();
         for _ in 0..50 {
