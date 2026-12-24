@@ -597,12 +597,12 @@ pub fn run_library(req: &LibraryRequest) -> Result<LibraryResult> {
             let rel = format!("{}/{thumb_name}",
                 thumb_dir.file_name().and_then(|n| n.to_str()).unwrap_or("catalog.thumbs"));
             let img = if made {
-                format!("<img src=\"{}\" alt=\"\">", html_escape(&rel))
+                format!("<img src=\"{}\" alt=\"{}\" loading=\"lazy\">", html_escape(&rel), html_escape(&e.name))
             } else {
                 format!("<div class=\"noimg\">{}</div>", html_escape(&e.kind))
             };
             cards.push_str(&format!(
-                "<figure>{img}<figcaption><b>{}</b><br>{} · {}<br>{} · {} bytes{}</figcaption></figure>\n",
+                "<figure>{img}<figcaption><b>{}</b><br><span class=\"meta\">{} · {}<br>{} · {} bytes{}</span></figcaption></figure>\n",
                 html_escape(&e.name),
                 html_escape(&e.date),
                 html_escape(&e.camera),
@@ -611,8 +611,11 @@ pub fn run_library(req: &LibraryRequest) -> Result<LibraryResult> {
                 if e.duration_ms > 0 { format!(" · {:.1}s", e.duration_ms as f64 / 1000.0) } else { String::new() },
             ));
         }
+        if cards.is_empty() {
+            cards = "<p class=\"empty\">No media files in this catalog yet. Scan a folder with media files and rebuild the catalog.</p>\n".to_string();
+        }
         let html = format!(
-            "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Ali Studio media catalog</title><style>body{{font-family:sans-serif;background:#111;color:#eee}}main{{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}}figure{{margin:0;background:#1c1c22;padding:10px;border-radius:10px}}img{{width:100%;border-radius:6px}}.noimg{{height:140px;display:grid;place-items:center;background:#26262e;border-radius:6px;text-transform:uppercase}}</style></head><body><h1>Media catalog</h1><p>{} files · {} bytes · {} duplicate group(s)</p><main>\n{cards}</main></body></html>\n",
+            "<!DOCTYPE html>\n<html lang=\"en\" dir=\"ltr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"dark light\"><title>Ali Studio media catalog</title><style>:root{{--bg:#0b0e17;--surface:#141a2e;--surface-2:#1b233c;--border:#3d4a78;--text:#edf0fa;--muted:#9aa6c7}}@media (prefers-color-scheme:light){{:root{{--bg:#eef1f9;--surface:#fff;--surface-2:#f0f3fb;--border:#a8b4d4;--text:#18203a;--muted:#46537c}}}}*{{box-sizing:border-box}}body{{font-family:Inter,'Segoe UI',system-ui,-apple-system,Roboto,Arial,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:28px;line-height:1.6;font-variant-numeric:tabular-nums}}h1{{letter-spacing:-.02em;margin:0 0 6px}}.sub{{color:var(--muted);margin:0 0 22px}}main{{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr));gap:16px}}figure{{margin:0;background:var(--surface);border:1px solid var(--border);padding:12px;border-radius:16px;box-shadow:0 2px 10px rgba(0,0,0,.25)}}figcaption{{margin-top:10px;overflow-wrap:anywhere}}figcaption .meta{{color:var(--muted);font-size:13px}}img{{width:100%;border-radius:10px;display:block}}.noimg{{height:140px;display:grid;place-items:center;background:var(--surface-2);border:1px dashed var(--border);border-radius:10px;text-transform:uppercase;color:var(--muted);font-weight:700;letter-spacing:.06em}}.empty{{grid-column:1/-1;text-align:center;color:var(--muted);border:1.5px dashed var(--border);border-radius:16px;padding:40px 20px}}@media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}</style></head><body><h1>Media catalog</h1><p class=\"sub\">{} files · {} bytes · {} duplicate group(s)</p><main>\n{cards}</main></body></html>\n",
             entries.len(), r.total_bytes, r.duplicate_groups.len()
         );
         std::fs::write(&catalog_path, html)
