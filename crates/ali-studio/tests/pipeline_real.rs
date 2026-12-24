@@ -81,13 +81,22 @@ fn request(d: &PathBuf, input: &PathBuf, srt: Option<&PathBuf>) -> PipelineReque
     }
 }
 
-// Bare CI runners have no ffmpeg/ffprobe: these are real-render
-// integration tests, so skip gracefully there instead of failing
-// on a missing external engine. Set UNIFIED_REQUIRE_FFMPEG=1 to
-// force-run (and fail honestly) where the engines must exist.
+// Bare CI runners have no ffmpeg/ffprobe, and a clean checkout has
+// no ffmpeg-skill clone: these are real-render integration tests, so
+// skip gracefully there instead of failing on a missing external
+// engine/script. Set UNIFIED_REQUIRE_FFMPEG=1 to force-run (and fail
+// honestly) where the engines and scripts must exist. The pipeline
+// real-MP4 path stays unproven until that forced run passes.
 fn ffmpeg_tools_available() -> bool {
     if std::env::var("UNIFIED_REQUIRE_FFMPEG").is_ok_and(|v| v == "1") {
         return true;
+    }
+    let scripts = ali_studio::ffmpeg_skill_dir().join("scripts");
+    if !["caption.py", "loudness.py", "export.py"]
+        .iter()
+        .all(|name| scripts.join(name).is_file())
+    {
+        return false;
     }
     ["ffmpeg", "ffprobe"].iter().all(|tool| {
         std::process::Command::new(tool)

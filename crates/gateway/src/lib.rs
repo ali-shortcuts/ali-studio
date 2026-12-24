@@ -271,9 +271,11 @@
 //! `docs/gateway-wave16.md`.
 
 pub mod cache;
+pub mod cloud;
 pub mod embeddings;
 pub mod errors;
 pub mod guardrails;
+pub mod ingress_extras;
 pub mod ledger;
 pub mod providers;
 pub mod responses;
@@ -285,6 +287,9 @@ pub mod tls;
 pub mod tools;
 pub mod validate;
 pub mod virtual_keys;
+pub mod wave18;
+pub mod options;
+pub mod wave19;
 
 use errors::{ErrorKind, GatewayError};
 use ratelimit::{BucketConfig, Quota, RateLimiter};
@@ -443,6 +448,27 @@ impl AttemptBudget {
     }
 }
 
+/// Per-provider runtime override (wave 18): proxy, custom
+/// upstream headers, path prefix and OpenCode session salt.
+/// Gateway-local because core config schema is owned elsewhere;
+/// configured via builders or `UNIFIED_GATEWAY_*` env (see
+/// [`Gateway::new`]). Header values and proxy passwords are held
+/// only for the transport call and redacted in every snapshot,
+/// backup and metric.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderOverride {
+    pub proxy: Option<wave18::ProxyConfig>,
+    /// Explicitly no proxy for this provider (beats the global).
+    pub proxy_disabled: bool,
+    pub headers: Vec<(String, String)>,
+    /// (header name, env var holding the value at call time).
+    pub header_env: Vec<(String, String)>,
+    /// Extra path prefix inserted before the operation path
+    /// (e.g. `/tenant-a` for prefixed gateways).
+    pub path_prefix: Option<String>,
+    pub session_salt: Option<String>,
+}
+
 pub struct Gateway {
     pub config: Config,
     /// Health + quota + credential pools + circuit breakers, one
@@ -483,6 +509,66 @@ pub struct Gateway {
     prices: ledger::PriceMap,
     /// Per-request seed source for routing-strategy draws.
     routing_seed: AtomicU64,
+    // ---- Wave 18 runtime state (see wave18.rs) ----
+    provider_overrides: Mutex<HashMap<String, ProviderOverride>>,
+    global_proxy: Mutex<Option<wave18::ProxyConfig>>,
+    no_proxy: Mutex<String>,
+    egress: Mutex<wave18::EgressPolicy>,
+    affinity: Mutex<wave18::SessionAffinity>,
+    metrics: Mutex<wave18::MetricsRegistry>,
+    events: Mutex<wave18::EventRing>,
+    ha: Mutex<wave18::HaState>,
+    config_history: Mutex<std::collections::VecDeque<Value>>,
+    discovered_models: Mutex<HashMap<String, Vec<String>>>,
+    // ---- Wave 19 runtime state (see wave19.rs / cloud.rs) ----
+    /// Runtime provider-row overlay: created/updated rows shadow
+    /// core config rows; tombstones delete core rows. Core config
+    /// schema is untouched; rows persist via backup/restore.
+    provider_rows: Mutex<ProviderRowOverlay>,
+    oidc: Mutex<Option<wave19::OidcConfig>>,
+    oidc_endpoints: Mutex<Option<OidcEndpoints>>,
+    pending_logins: Mutex<wave19::PendingLogins>,
+    sessions: Mutex<wave19::SessionStore>,
+    audit: Mutex<wave19::AuditChain>,
+    inspector: Mutex<wave19::InspectorRing>,
+    spans: Mutex<wave19::SpanRing>,
+    otlp_push: Mutex<Option<wave19::OtlpPushConfig>>,
+    otlp_stats: Mutex<Value>,
+    otlp_stop: std::sync::atomic::AtomicBool,
+    vertex_tokens: cloud::VertexTokenCache,
+    dns_cache: Mutex<HashMap<(String, u16), (Vec<std::net::SocketAddr>, u64)>>,
+    dns_pin_enabled: bool,
+    // ---- Wave 20 runtime policy options (see options.rs) ----
+    runtime_options: Mutex<options::RuntimeOptions>,
+    global_quota_window: Mutex<(u64, u64)>,
+}
+
+/// Wave-19 provider-row overlay (see `Gateway::effective_providers`).
+#[derive(Debug, Default)]
+struct ProviderRowOverlay {
+    added: Vec<ProviderConfig>,
+    tombstones: std::collections::HashSet<String>,
+}
+
+/// Discovered OIDC endpoints + JWKS (cached; refreshed on login
+/// when older than an hour or when a kid is unknown).
+#[derive(Debug, Clone)]
+struct OidcEndpoints {
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
+    jwks: Option<Value>,
+    fetched_at_ms: u64,
+}
+
+/// Who passed the admin gate (wave 19): admin token, or an OIDC
+/// session with a role. Carried into the admin dispatch for
+/// CSRF/role checks and audit attribution.
+#[derive(Debug, Clone)]
+pub struct AdminIdentity {
+    pub actor: String,
+    pub role: wave19::AdminRole,
+    pub via: &'static str,
 }
 
 /// Plain-text request (compatibility shape; see [`ChatRequestFull`]).
@@ -516,6 +602,17 @@ pub struct ChatRequestFull {
     /// `x-unified-cache-control` / `Cache-Control` request headers;
     /// see [`cache::CacheControl::from_headers`]).
     pub cache_control: cache::CacheControl,
+    /// Client session key (wave 18 affinity + OpenCode Go header),
+    /// from session headers / body metadata. Never logged; only
+    /// its scoped hash is stored. `None` = no affinity pin.
+    pub session_key: Option<String>,
+    /// Non-secret caller scope hash for session derivation
+    /// (hash of the caller key, never the key itself).
+    pub session_scope: Option<String>,
+    /// W3C trace context for this request (wave 19): parsed from
+    /// the client's `traceparent` or minted at ingress; a child
+    /// span is propagated to the upstream provider.
+    pub traceparent: Option<String>,
 }
 
 impl ChatRequestFull {
@@ -531,6 +628,9 @@ impl ChatRequestFull {
             temperature: normalized.temperature,
             normalized: Some(normalized),
             cache_control: cache::CacheControl::Normal,
+            session_key: None,
+            session_scope: None,
+            traceparent: None,
         }
     }
 
@@ -617,6 +717,11 @@ pub struct GatewayResponse {
     pub content_type: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// Exact body bytes when they are not valid UTF-8 text
+    /// (wave 18 media passthrough audio/image replies). Servers
+    /// must write these bytes when present; `body` then holds a
+    /// lossy rendering for text-only callers.
+    pub body_bytes: Option<Vec<u8>>,
 }
 
 impl GatewayResponse {
@@ -626,7 +731,12 @@ impl GatewayResponse {
             content_type: "application/json".into(),
             headers: Vec::new(),
             body: value.to_string(),
+            body_bytes: None,
         }
+    }
+    /// Exact bytes to write to the client.
+    pub fn body_bytes(&self) -> &[u8] {
+        self.body_bytes.as_deref().unwrap_or_else(|| self.body.as_bytes())
     }
     fn error(protocol: &str, err: &GatewayError) -> Self {
         let (status, value) = err.render(protocol);
@@ -1163,7 +1273,9 @@ pub fn api_key_from_headers(headers: &[(String, String)]) -> Option<String> {
                     return Some(token.to_string());
                 }
             }
-        } else if name.eq_ignore_ascii_case("x-api-key") {
+        } else if name.eq_ignore_ascii_case("x-api-key")
+            || name.eq_ignore_ascii_case("x-goog-api-key")
+        {
             let v = value.trim();
             if !v.is_empty() {
                 x_api_key = Some(v.to_string());
@@ -1279,6 +1391,130 @@ impl Gateway {
         let prices = ledger::default_usage_path()
             .map(|usage| ledger::PriceMap::load(&ledger::default_prices_path(&usage)))
             .unwrap_or_default();
+        // Wave 18 env configuration (gateway-local; core schema
+        // untouched). Invalid values are recorded secret-free in
+        // the monitor and ignored, never silently half-applied.
+        let wave18_started = now_ms();
+        let mut provider_overrides: HashMap<String, ProviderOverride> = HashMap::new();
+        let mut global_proxy: Option<wave18::ProxyConfig> = None;
+        if let Some(raw) = get_env("UNIFIED_GATEWAY_PROXY").filter(|v| !v.trim().is_empty()) {
+            match wave18::ProxyConfig::parse(&raw) {
+                Ok(proxy) => global_proxy = Some(proxy),
+                Err(e) => bugs.record("gateway", "proxy_config_invalid", &e),
+            }
+        }
+        for provider in &config.providers {
+            let env_name = format!(
+                "UNIFIED_GATEWAY_PROXY_{}",
+                provider.id.to_ascii_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            );
+            if let Some(raw) = get_env(&env_name).filter(|v| !v.trim().is_empty()) {
+                if raw.trim().eq_ignore_ascii_case("none")
+                    || raw.trim().eq_ignore_ascii_case("direct")
+                {
+                    provider_overrides.entry(provider.id.clone()).or_default().proxy_disabled = true;
+                } else {
+                    match wave18::ProxyConfig::parse(&raw) {
+                        Ok(proxy) => {
+                            provider_overrides.entry(provider.id.clone()).or_default().proxy =
+                                Some(proxy);
+                        }
+                        Err(e) => bugs.record("gateway", "proxy_config_invalid", &e),
+                    }
+                }
+            }
+            let salt_env = format!(
+                "UNIFIED_GATEWAY_SESSION_SALT_{}",
+                provider.id.to_ascii_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            );
+            if let Some(salt) = get_env(&salt_env).filter(|v| !v.trim().is_empty()) {
+                provider_overrides.entry(provider.id.clone()).or_default().session_salt =
+                    Some(salt);
+            }
+        }
+        if let Some(raw) = get_env("UNIFIED_GATEWAY_PROVIDER_HEADERS_JSON") {
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(Value::Object(by_provider)) => {
+                    for (provider_id, headers) in by_provider {
+                        if let Value::Object(headers) = headers {
+                            for (name, value) in headers {
+                                if let Some(value) = value.as_str() {
+                                    match wave18::validate_custom_header(&name, value) {
+                                        Ok(()) => provider_overrides
+                                            .entry(provider_id.clone())
+                                            .or_default()
+                                            .headers
+                                            .push((name, value.to_string())),
+                                        Err(e) => bugs.record(
+                                            "gateway", "provider_header_invalid", &e),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => bugs.record(
+                    "gateway", "provider_headers_invalid",
+                    "UNIFIED_GATEWAY_PROVIDER_HEADERS_JSON is not a JSON object"),
+            }
+        }
+        if let Some(raw) = get_env("UNIFIED_GATEWAY_PROVIDER_HEADER_ENV_JSON") {
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(Value::Object(by_provider)) => {
+                    for (provider_id, headers) in by_provider {
+                        if let Value::Object(headers) = headers {
+                            for (name, env_var) in headers {
+                                if let Some(env_var) = env_var.as_str() {
+                                    match wave18::validate_custom_header(&name, "x") {
+                                        Ok(()) => provider_overrides
+                                            .entry(provider_id.clone())
+                                            .or_default()
+                                            .header_env
+                                            .push((name, env_var.to_string())),
+                                        Err(e) => bugs.record(
+                                            "gateway", "provider_header_invalid", &e),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => bugs.record(
+                    "gateway", "provider_headers_invalid",
+                    "UNIFIED_GATEWAY_PROVIDER_HEADER_ENV_JSON is not a JSON object"),
+            }
+        }
+        let no_proxy = get_env("UNIFIED_GATEWAY_NO_PROXY")
+            .or_else(|| get_env("NO_PROXY"))
+            .or_else(|| get_env("no_proxy"))
+            .unwrap_or_default();
+        let egress = wave18::EgressPolicy {
+            allow_host_suffixes: get_env("UNIFIED_GATEWAY_EGRESS_ALLOW_HOSTS")
+                .map(|v| {
+                    v.split(',').map(|h| h.trim().to_string())
+                        .filter(|h| !h.is_empty()).collect()
+                })
+                .unwrap_or_default(),
+            deny_private_ips: matches!(
+                get_env("UNIFIED_GATEWAY_EGRESS_DENY_PRIVATE").as_deref(),
+                Some("1") | Some("true")),
+            deny_loopback: matches!(
+                get_env("UNIFIED_GATEWAY_EGRESS_DENY_LOOPBACK").as_deref(),
+                Some("1") | Some("true")),
+        };
+        let affinity_ttl = get_env("UNIFIED_GATEWAY_SESSION_AFFINITY_TTL_MS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(3_600_000);
+        let instance_id = get_env("UNIFIED_GATEWAY_INSTANCE_ID")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                format!("gw-{:016x}", routing::session_hash(&format!(
+                    "{}-{}",
+                    std::process::id(),
+                    wave18_started
+                )))
+            });
         Self {
             config,
             routing: Mutex::new(registry),
@@ -1302,6 +1538,38 @@ impl Gateway {
             prices,
             routing_seed: AtomicU64::new(
                 unified_core::now_ms() as u64 ^ 0x9e37_79b9_7f4a_7c15),
+            provider_overrides: Mutex::new(provider_overrides),
+            global_proxy: Mutex::new(global_proxy),
+            no_proxy: Mutex::new(no_proxy),
+            egress: Mutex::new(egress),
+            affinity: Mutex::new(wave18::SessionAffinity::new(affinity_ttl, 4096)),
+            metrics: Mutex::new(wave18::MetricsRegistry::new(wave18_started)),
+            events: Mutex::new(wave18::EventRing::default()),
+            ha: Mutex::new(wave18::HaState::new(instance_id, wave18_started)),
+            config_history: Mutex::new(std::collections::VecDeque::new()),
+            discovered_models: Mutex::new(HashMap::new()),
+            provider_rows: Mutex::new(ProviderRowOverlay::default()),
+            oidc: Mutex::new(wave19::OidcConfig::from_env(|name| {
+                std::env::var(name).ok()
+            })),
+            oidc_endpoints: Mutex::new(None),
+            pending_logins: Mutex::new(wave19::PendingLogins::default()),
+            sessions: Mutex::new(wave19::SessionStore::default()),
+            audit: Mutex::new(wave19::AuditChain::default()),
+            inspector: Mutex::new(wave19::InspectorRing::default()),
+            spans: Mutex::new(wave19::SpanRing::default()),
+            otlp_push: Mutex::new(wave19::OtlpPushConfig::from_env(|name| {
+                std::env::var(name).ok()
+            })),
+            otlp_stats: Mutex::new(json!({"pushes": 0, "failures": 0})),
+            otlp_stop: std::sync::atomic::AtomicBool::new(false),
+            vertex_tokens: cloud::VertexTokenCache::new(),
+            dns_cache: Mutex::new(HashMap::new()),
+            dns_pin_enabled: matches!(
+                get_env("UNIFIED_GATEWAY_DNS_PIN").as_deref(),
+                Some("1") | Some("true")),
+            runtime_options: Mutex::new(options::RuntimeOptions::default()),
+            global_quota_window: Mutex::new((0, 0)),
         }
     }
 
@@ -1415,8 +1683,9 @@ impl Gateway {
     /// Capability registry snapshot: chat models from provider
     /// config, embedding models only from explicit registration.
     pub fn capability_registry(&self) -> embeddings::CapabilityRegistry {
+        let effective = self.effective_providers();
         let mut registry = embeddings::CapabilityRegistry::from_providers(
-            &self.config.providers);
+            &effective);
         for entry in self.embedding_models.lock().unwrap().iter() {
             registry.register_embedding(entry.clone());
         }
@@ -1552,6 +1821,838 @@ impl Gateway {
         self.hedge_policy
     }
 
+    // -----------------------------------------------------------------
+    // Wave 18: proxy / custom headers / egress / affinity / HA / metrics
+    // -----------------------------------------------------------------
+
+    fn record_event(&self, kind: &str, fields: Value) {
+        self.events.lock().unwrap().push(now_ms(), kind, fields);
+    }
+
+    fn record_history(&self, action: &str, summary: &str) {
+        let state = self.wave18_state_json();
+        let entry = wave18::history_entry(now_ms(), action, summary, &state);
+        let mut history = self.config_history.lock().unwrap();
+        history.push_back(entry);
+        while history.len() > 64 {
+            history.pop_front();
+        }
+    }
+
+    /// Set/replace one provider's proxy at runtime. `None` or
+    /// `"none"`/`"direct"` disables proxying for that provider
+    /// (beating the global proxy); a URL sets it. Recorded in
+    /// config history with the password redacted.
+    pub fn set_provider_proxy(
+        &self,
+        provider_id: &str,
+        proxy_url: Option<&str>,
+    ) -> Result<(), String> {
+        let mut overrides = self.provider_overrides.lock().unwrap();
+        let entry = overrides.entry(provider_id.to_string()).or_default();
+        match proxy_url.map(str::trim).filter(|v| !v.is_empty()) {
+            None => {
+                entry.proxy = None;
+                entry.proxy_disabled = true;
+            }
+            Some(raw) if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("direct") => {
+                entry.proxy = None;
+                entry.proxy_disabled = true;
+            }
+            Some(raw) => {
+                entry.proxy = Some(wave18::ProxyConfig::parse(raw)?);
+                entry.proxy_disabled = false;
+            }
+        }
+        drop(overrides);
+        self.record_history("provider_proxy", &format!("provider={provider_id}"));
+        self.record_event("config_change", json!({"action": "provider_proxy",
+            "provider": provider_id}));
+        Ok(())
+    }
+
+    /// Builder form of [`Gateway::set_provider_proxy`].
+    pub fn try_with_provider_proxy(
+        self,
+        provider_id: &str,
+        proxy_url: Option<&str>,
+    ) -> Result<Self, String> {
+        self.set_provider_proxy(provider_id, proxy_url)?;
+        Ok(self)
+    }
+
+    /// Global proxy for every provider without its own override
+    /// (subject to NO_PROXY). `None` clears it.
+    pub fn set_global_proxy(&self, proxy_url: Option<&str>) -> Result<(), String> {
+        let parsed = match proxy_url.map(str::trim).filter(|v| !v.is_empty()) {
+            None => None,
+            Some(raw) => Some(wave18::ProxyConfig::parse(raw)?),
+        };
+        *self.global_proxy.lock().unwrap() = parsed;
+        self.record_history("global_proxy", "global proxy updated");
+        Ok(())
+    }
+
+    pub fn try_with_global_proxy(self, proxy_url: Option<&str>) -> Result<Self, String> {
+        self.set_global_proxy(proxy_url)?;
+        Ok(self)
+    }
+
+    pub fn set_no_proxy(&self, list: &str) {
+        *self.no_proxy.lock().unwrap() = list.to_string();
+    }
+
+    /// Replace one provider's custom upstream headers (validated:
+    /// auth/framing headers are gateway-owned and refused).
+    pub fn set_provider_headers(
+        &self,
+        provider_id: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        for (name, value) in &headers {
+            wave18::validate_custom_header(name, value)?;
+        }
+        self.provider_overrides
+            .lock().unwrap()
+            .entry(provider_id.to_string())
+            .or_default()
+            .headers = headers;
+        self.record_history("provider_headers", &format!("provider={provider_id}"));
+        Ok(())
+    }
+
+    pub fn try_with_provider_headers(
+        self,
+        provider_id: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<Self, String> {
+        self.set_provider_headers(provider_id, headers)?;
+        Ok(self)
+    }
+
+    /// Custom header whose value is read from `env_var` at call
+    /// time (secret custody stays in the environment).
+    pub fn set_provider_header_env(
+        &self,
+        provider_id: &str,
+        name: &str,
+        env_var: &str,
+    ) -> Result<(), String> {
+        wave18::validate_custom_header(name, "x")?;
+        let mut overrides = self.provider_overrides.lock().unwrap();
+        let entry = overrides.entry(provider_id.to_string()).or_default();
+        entry.header_env.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        entry.header_env.push((name.to_string(), env_var.to_string()));
+        drop(overrides);
+        self.record_history("provider_header_env", &format!("provider={provider_id}"));
+        Ok(())
+    }
+
+    /// Extra path prefix for one provider (prefixed gateways).
+    pub fn set_provider_path_prefix(&self, provider_id: &str, prefix: Option<&str>) {
+        let cleaned = prefix
+            .map(|p| format!("/{}", p.trim().trim_matches('/')))
+            .filter(|p| p.len() > 1);
+        self.provider_overrides
+            .lock().unwrap()
+            .entry(provider_id.to_string())
+            .or_default()
+            .path_prefix = cleaned;
+        self.record_history("provider_path_prefix", &format!("provider={provider_id}"));
+    }
+
+    pub fn set_egress_policy(&self, policy: wave18::EgressPolicy) {
+        *self.egress.lock().unwrap() = policy;
+        self.record_history("egress_policy", "egress policy updated");
+    }
+
+    pub fn with_egress_policy(self, policy: wave18::EgressPolicy) -> Self {
+        self.set_egress_policy(policy);
+        self
+    }
+
+    pub fn egress_policy(&self) -> wave18::EgressPolicy {
+        self.egress.lock().unwrap().clone()
+    }
+
+    /// Session-affinity TTL/bound (`ttl_ms = 0` disables pinning).
+    pub fn set_session_affinity(&self, ttl_ms: u64, max_entries: usize) {
+        *self.affinity.lock().unwrap() =
+            wave18::SessionAffinity::new(ttl_ms, max_entries);
+        self.record_history("session_affinity", "affinity settings updated");
+    }
+
+    pub fn with_session_affinity(self, ttl_ms: u64, max_entries: usize) -> Self {
+        self.set_session_affinity(ttl_ms, max_entries);
+        self
+    }
+
+    pub fn set_instance_id(&self, instance_id: &str) {
+        self.ha.lock().unwrap().instance_id = instance_id.to_string();
+    }
+
+    /// Drain mode (HA): data-plane requests get 503 +
+    /// `Retry-After`, `/healthz` stays 200, `/readyz` goes 503,
+    /// in-flight requests finish. Undrain resumes serving.
+    pub fn set_draining(&self, draining: bool, reason: Option<&str>) {
+        {
+            let mut ha = self.ha.lock().unwrap();
+            ha.draining = draining;
+            ha.drain_reason = if draining {
+                reason.map(str::to_string)
+            } else {
+                None
+            };
+            ha.heartbeat_at_ms = now_ms();
+        }
+        self.record_event(
+            if draining { "drain_started" } else { "drain_ended" },
+            json!({"reason": reason}),
+        );
+        self.record_history(
+            if draining { "drain" } else { "undrain" },
+            reason.unwrap_or(""),
+        );
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.ha.lock().unwrap().draining
+    }
+
+    // -----------------------------------------------------------------
+    // Wave 19: provider rows, OIDC, inspector/traces, OTLP, deployment
+    // -----------------------------------------------------------------
+
+    /// Effective provider rows: core config rows minus tombstones,
+    /// shadowed by runtime rows with the same id, plus runtime-only
+    /// rows. Every routing/admin surface reads through here, so a
+    /// created row serves traffic immediately and a deleted row
+    /// stops serving immediately.
+    pub fn effective_providers(&self) -> Vec<ProviderConfig> {
+        let overlay = self.provider_rows.lock().unwrap();
+        let mut out: Vec<ProviderConfig> = Vec::new();
+        for provider in &self.config.providers {
+            if overlay.tombstones.contains(&provider.id) {
+                continue;
+            }
+            match overlay.added.iter().find(|p| p.id == provider.id) {
+                Some(shadow) => out.push(shadow.clone()),
+                None => out.push(provider.clone()),
+            }
+        }
+        for provider in &overlay.added {
+            if !self.config.providers.iter().any(|p| p.id == provider.id)
+                && !overlay.tombstones.contains(&provider.id)
+            {
+                out.push(provider.clone());
+            }
+        }
+        out
+    }
+
+    fn provider_row_source(&self, id: &str) -> &'static str {
+        let overlay = self.provider_rows.lock().unwrap();
+        if overlay.added.iter().any(|p| p.id == id) {
+            "runtime"
+        } else {
+            "config"
+        }
+    }
+
+    fn register_provider_runtime(&self, provider: &ProviderConfig) {
+        self.routing.lock().unwrap().register_breaker(
+            &provider.id,
+            CircuitBreaker::with_config(self.breaker_config.clone()),
+        );
+        if providers::ProviderKind::parse(&provider.kind).is_pooled() {
+            let (specs, refs) = discover_credentials(provider);
+            if !specs.is_empty() {
+                self.routing.lock().unwrap().register_pool(
+                    &provider.id,
+                    CredentialPool::with_config(
+                        specs.iter().map(spec_to_entry).collect(),
+                        self.pool_config.clone(),
+                    ),
+                );
+                self.credential_refs
+                    .lock()
+                    .unwrap()
+                    .insert(provider.id.clone(), refs);
+            }
+        }
+    }
+
+    /// Create one provider row at runtime (admin API). Fails when
+    /// the id already exists effectively; raw secrets are refused
+    /// by validation (only `api_key_env` names are accepted).
+    pub fn create_provider_row(&self, body: &Value) -> Result<Value, String> {
+        let row = wave19::provider_row_from_json(body)?;
+        if self.provider_by_id(&row.id).is_some() {
+            return Err(format!("provider id {} already exists", row.id));
+        }
+        {
+            let mut overlay = self.provider_rows.lock().unwrap();
+            overlay.tombstones.remove(&row.id);
+            overlay.added.retain(|p| p.id != row.id);
+            overlay.added.push(row.clone());
+        }
+        self.register_provider_runtime(&row);
+        self.record_history("provider_create", &format!("provider={}", row.id));
+        self.record_event("provider_created", json!({
+            "provider": row.id, "kind": row.kind, "models": row.models.len(),
+        }));
+        Ok(wave19::provider_row_json(&row, "runtime"))
+    }
+
+    /// Replace one provider row (runtime shadow for config rows).
+    pub fn update_provider_row(&self, id: &str, body: &Value) -> Result<Value, String> {
+        if self.provider_by_id(id).is_none() {
+            return Err(format!("unknown provider id {id}"));
+        }
+        let mut merged = body.clone();
+        if merged.get("id").is_none() {
+            merged["id"] = json!(id);
+        }
+        if merged["id"].as_str() != Some(id) {
+            return Err("provider id in body does not match the path".into());
+        }
+        let row = wave19::provider_row_from_json(&merged)?;
+        {
+            let mut overlay = self.provider_rows.lock().unwrap();
+            overlay.tombstones.remove(&row.id);
+            overlay.added.retain(|p| p.id != row.id);
+            overlay.added.push(row.clone());
+        }
+        self.register_provider_runtime(&row);
+        self.record_history("provider_update", &format!("provider={}", row.id));
+        self.record_event("provider_updated", json!({
+            "provider": row.id, "kind": row.kind, "models": row.models.len(),
+        }));
+        Ok(wave19::provider_row_json(&row, "runtime"))
+    }
+
+    /// Delete one provider row: runtime rows are removed, config
+    /// rows are tombstoned (the config file itself is untouched;
+    /// restore/backup carries the tombstone). Overrides, discovered
+    /// models and credential refs for the id are dropped.
+    pub fn delete_provider_row(&self, id: &str) -> Result<Value, String> {
+        if self.provider_by_id(id).is_none() {
+            return Err(format!("unknown provider id {id}"));
+        }
+        let is_config = self.config.providers.iter().any(|p| p.id == id);
+        {
+            let mut overlay = self.provider_rows.lock().unwrap();
+            overlay.added.retain(|p| p.id != id);
+            if is_config {
+                overlay.tombstones.insert(id.to_string());
+            }
+        }
+        self.provider_overrides.lock().unwrap().remove(id);
+        self.discovered_models.lock().unwrap().remove(id);
+        self.credential_refs.lock().unwrap().remove(id);
+        self.record_history("provider_delete", &format!("provider={id}"));
+        self.record_event("provider_deleted", json!({"provider": id}));
+        Ok(json!({"id": id, "deleted": true, "source": if is_config { "config" } else { "runtime" }}))
+    }
+
+    /// Builder: configure OIDC SSO (env config is read in `new`).
+    pub fn with_oidc_config(self, config: Option<wave19::OidcConfig>) -> Self {
+        *self.oidc.lock().unwrap() = config;
+        *self.oidc_endpoints.lock().unwrap() = None;
+        self
+    }
+
+    pub fn set_oidc_config(&self, config: Option<wave19::OidcConfig>) {
+        *self.oidc.lock().unwrap() = config;
+        *self.oidc_endpoints.lock().unwrap() = None;
+    }
+
+    pub fn oidc_config(&self) -> Option<wave19::OidcConfig> {
+        self.oidc.lock().unwrap().clone()
+    }
+
+    /// Builder: configure the OTLP push exporter.
+    pub fn with_otlp_push(self, config: Option<wave19::OtlpPushConfig>) -> Self {
+        *self.otlp_push.lock().unwrap() = config;
+        self
+    }
+
+    fn audit(&self, actor: &str, action: &str, detail: &str) {
+        self.audit
+            .lock()
+            .unwrap()
+            .append(now_ms(), actor, action, detail);
+    }
+
+    /// Redacted wave-19 runtime state for snapshots/settings.
+    pub fn wave19_state_json(&self) -> Value {
+        // Compute counts before building JSON: holding the overlay
+        // lock across effective_providers() would self-deadlock.
+        let (runtime_rows, tombstones) = {
+            let overlay = self.provider_rows.lock().unwrap();
+            (overlay.added.len(), overlay.tombstones.len())
+        };
+        let effective = self.effective_providers().len();
+        let (audit_entries, audit_chain_valid) = {
+            let audit = self.audit.lock().unwrap();
+            (audit.list(512).len(), audit.verify())
+        };
+        json!({
+            "provider_rows": {
+                "runtime": runtime_rows,
+                "tombstones": tombstones,
+                "effective": effective,
+            },
+            "oidc": self.oidc.lock().unwrap().as_ref()
+                .map(|c| c.snapshot())
+                .unwrap_or_else(|| json!({"configured": false})),
+            "sessions": self.sessions.lock().unwrap().len(),
+            "otlp_push": self.otlp_push.lock().unwrap().as_ref()
+                .map(|c| c.snapshot())
+                .unwrap_or_else(|| json!({"configured": false})),
+            "otlp_stats": *self.otlp_stats.lock().unwrap(),
+            "dns_pinning": {
+                "enabled": self.dns_pin_enabled
+                    || self.egress.lock().unwrap().is_active(),
+                "cached_hosts": self.dns_cache.lock().unwrap().len(),
+            },
+            "audit_entries": audit_entries,
+            "audit_chain_valid": audit_chain_valid,
+        })
+    }
+
+    /// Push metrics + traces to the configured OTLP/HTTP collector
+    /// (`POST {endpoint}/v1/metrics`, `POST {endpoint}/v1/traces`).
+    /// Header values come from the environment at push time and are
+    /// never rendered in the result or stats.
+    pub fn push_otlp(&self) -> Result<Value, String> {
+        let config = self
+            .otlp_push
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("OTLP push is not configured (set UNIFIED_GATEWAY_OTLP_ENDPOINT)")?;
+        let instance = self.ha.lock().unwrap().instance_id.clone();
+        let metrics = self.metrics.lock().unwrap().otlp_json(now_ms(), &instance);
+        let traces = self.spans.lock().unwrap().otlp_traces_json(&instance, 512);
+        let headers = config.headers();
+        let ca = self.outbound_ca_pem().map_err(|e| e.error.message)?;
+        let mut results = serde_json::Map::new();
+        let mut first_error: Option<String> = None;
+        for (name, path, payload) in [
+            ("metrics", "/v1/metrics", &metrics),
+            ("traces", "/v1/traces", &traces),
+        ] {
+            let url = format!("{}{path}", config.endpoint);
+            if let Err(e) = self.pin_url_for_egress(&url) {
+                results.insert(name.into(), json!({"ok": false, "error": e}));
+                first_error.get_or_insert_with(|| format!("{name}: egress denied"));
+                continue;
+            }
+            match tls::http_or_https_request_with_headers(
+                "POST",
+                &url,
+                &headers,
+                Some(&payload.to_string()),
+                config.timeout,
+                ca.as_deref(),
+            ) {
+                Ok(resp) if resp.status < 300 => {
+                    results.insert(name.into(), json!({"ok": true, "status": resp.status}));
+                }
+                Ok(resp) => {
+                    results.insert(
+                        name.into(),
+                        json!({"ok": false, "status": resp.status}),
+                    );
+                    first_error
+                        .get_or_insert_with(|| format!("{name}: collector HTTP {}", resp.status));
+                }
+                Err(e) => {
+                    let bounded = wave19::bounded_label(&e, 200);
+                    results.insert(name.into(), json!({"ok": false, "error": bounded}));
+                    first_error.get_or_insert_with(|| format!("{name}: transport failed"));
+                }
+            }
+        }
+        {
+            let mut stats = self.otlp_stats.lock().unwrap();
+            let pushes = stats["pushes"].as_u64().unwrap_or(0) + 1;
+            let failures = stats["failures"].as_u64().unwrap_or(0)
+                + u64::from(first_error.is_some());
+            *stats = json!({
+                "pushes": pushes,
+                "failures": failures,
+                "last_push_ms": now_ms(),
+                "last_ok": first_error.is_none(),
+                "last_error": first_error,
+            });
+        }
+        self.record_event("otlp_push", json!({
+            "ok": first_error.is_none(),
+            "endpoint": config.endpoint,
+        }));
+        match first_error {
+            None => Ok(json!({"ok": true, "results": results})),
+            Some(error) => Err(format!("OTLP push failed: {error}")),
+        }
+    }
+
+    /// Start the background OTLP pusher thread (interval from the
+    /// config). Returns false when push is not configured. The
+    /// thread stops via [`Gateway::stop_otlp_pusher`].
+    pub fn start_otlp_pusher(self: &Arc<Self>) -> bool {
+        let Some(config) = self.otlp_push.lock().unwrap().clone() else {
+            return false;
+        };
+        self.otlp_stop
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let gateway = Arc::clone(self);
+        std::thread::spawn(move || {
+            loop {
+                // Sleep in slices so stop is prompt.
+                let mut waited = 0u64;
+                while waited < config.interval_ms {
+                    if gateway
+                        .otlp_stop
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                    let slice = (config.interval_ms - waited).min(250);
+                    std::thread::sleep(Duration::from_millis(slice));
+                    waited += slice;
+                }
+                if gateway
+                    .otlp_stop
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
+                let _ = gateway.push_otlp();
+            }
+        });
+        true
+    }
+
+    pub fn stop_otlp_pusher(&self) {
+        self.otlp_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Resolve + validate + pin the host of one operator-configured
+    /// URL (IdP, OTLP collector) when the egress policy is active
+    /// or DNS pinning is enabled. No-op otherwise.
+    fn pin_url_for_egress(&self, url: &str) -> Result<(), String> {
+        let policy = self.egress.lock().unwrap().clone();
+        if !policy.is_active() && !self.dns_pin_enabled {
+            return Ok(());
+        }
+        let (host, port) = if url.starts_with("https://") {
+            tls::parse_https_url(url).map(|(h, p, _)| (h, p))?
+        } else {
+            tls::parse_http_url(url).map(|(h, p, _)| (h, p))?
+        };
+        let addrs = self.resolve_pinned(&host, port, &policy)?;
+        tls::register_dns_pins(&host, port, addrs, Duration::from_secs(60));
+        Ok(())
+    }
+
+    /// Cached DNS resolution with egress validation of every
+    /// answer (wave 19 pinning). Cache TTL 60 s.
+    fn resolve_pinned(
+        &self,
+        host: &str,
+        port: u16,
+        policy: &wave18::EgressPolicy,
+    ) -> Result<Vec<std::net::SocketAddr>, String> {
+        let key = (host.to_ascii_lowercase(), port);
+        if let Some((addrs, expires_at)) = self.dns_cache.lock().unwrap().get(&key) {
+            if *expires_at > now_ms() {
+                return Ok(addrs.clone());
+            }
+        }
+        let addrs = wave19::resolve_and_validate(host, port, policy)?;
+        let mut cache = self.dns_cache.lock().unwrap();
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache.insert(key, (addrs.clone(), now_ms() + 60_000));
+        Ok(addrs)
+    }
+
+    /// Per-request cloud auth (wave 19): Bedrock SigV4 signing over
+    /// method/URL/body, Vertex OAuth2 bearer replacement. Other
+    /// kinds pass through unchanged. `key` is the pooled/row secret
+    /// (Bedrock secret access key / Vertex pre-minted token).
+    fn apply_cloud_auth(
+        &self,
+        provider: &ProviderConfig,
+        kind: providers::ProviderKind,
+        key: &str,
+        method: &str,
+        url: &str,
+        body: &[u8],
+        headers: Vec<(String, String)>,
+    ) -> Result<Vec<(String, String)>, AttemptError> {
+        match kind {
+            providers::ProviderKind::Bedrock => {
+                let creds = cloud::bedrock_credentials(key, &provider.base_url)
+                    .map_err(|e| AttemptError::local(GatewayError::upstream(e)))?;
+                let content_type = headers
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| "application/json".into());
+                let signed = cloud::sigv4_sign(
+                    &creds,
+                    method,
+                    url,
+                    &content_type,
+                    body,
+                    now_ms() / 1000,
+                )
+                .map_err(|e| AttemptError::local(GatewayError::upstream(e)))?;
+                let mut out = headers;
+                for (name, value) in signed {
+                    out.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                    out.push((name, value));
+                }
+                Ok(out)
+            }
+            providers::ProviderKind::Vertex => {
+                let ca = self.outbound_ca_pem()?;
+                let token = self
+                    .vertex_tokens
+                    .access_token(key, self.upstream_timeout.min(Duration::from_secs(30)), ca.as_deref())
+                    .map_err(|e| AttemptError::local(GatewayError::upstream(e)))?;
+                let mut out = headers;
+                out.retain(|(n, _)| !n.eq_ignore_ascii_case("authorization"));
+                out.push(("Authorization".into(), format!("Bearer {token}")));
+                Ok(out)
+            }
+            _ => Ok(headers),
+        }
+    }
+
+    /// Redacted wave-18 runtime state (proxy passwords and header
+    /// values never rendered; header names + env names only).
+    pub fn wave18_state_json(&self) -> Value {
+        let overrides = self.provider_overrides.lock().unwrap();
+        let mut providers = serde_json::Map::new();
+        for (id, o) in overrides.iter() {
+            providers.insert(id.clone(), json!({
+                "proxy": o.proxy.as_ref().map(|p| p.redacted()),
+                "proxy_disabled": o.proxy_disabled,
+                "header_names": o.headers.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                "header_env": o.header_env.iter()
+                    .map(|(n, e)| json!({"name": n, "env": e})).collect::<Vec<_>>(),
+                "path_prefix": o.path_prefix,
+                "session_salt_set": o.session_salt.is_some(),
+            }));
+        }
+        json!({
+            "global_proxy": self.global_proxy.lock().unwrap()
+                .as_ref().map(|p| p.redacted()),
+            "no_proxy": *self.no_proxy.lock().unwrap(),
+            "egress": self.egress.lock().unwrap().snapshot(),
+            "affinity": self.affinity.lock().unwrap().snapshot(now_ms()),
+            "providers": providers,
+            "ha": ({
+                let in_flight = self.metrics.lock().unwrap().in_flight;
+                self.ha.lock().unwrap().snapshot(now_ms(), in_flight)
+            }),
+        })
+    }
+
+    /// Resolve the proxy for one upstream URL: provider override
+    /// beats global; disabled beats both; NO_PROXY bypasses.
+    fn resolve_proxy(
+        &self,
+        provider_id: &str,
+        url: &str,
+    ) -> Option<wave18::ProxyConfig> {
+        let (host, port) = if url.starts_with("https://") {
+            tls::parse_https_url(url).ok().map(|(h, p, _)| (h, p))
+        } else {
+            tls::parse_http_url(url).ok().map(|(h, p, _)| (h, p))
+        }?;
+        let no_proxy = self.no_proxy.lock().unwrap().clone();
+        if !no_proxy.is_empty() && wave18::no_proxy_match(&no_proxy, &host, port) {
+            return None;
+        }
+        let overrides = self.provider_overrides.lock().unwrap();
+        if let Some(o) = overrides.get(provider_id) {
+            if o.proxy_disabled {
+                return None;
+            }
+            if let Some(proxy) = &o.proxy {
+                return Some(proxy.clone());
+            }
+        }
+        drop(overrides);
+        self.global_proxy.lock().unwrap().clone()
+    }
+
+    /// Egress gate for one upstream call (URL + proxy host).
+    /// Wave 19: when the policy is active (or DNS pinning is
+    /// enabled) the upstream host is resolved once, **every**
+    /// answer is validated against the policy, and the validated
+    /// addresses are pinned for the transport dial — a second
+    /// resolution at connect time cannot rebind the name to a
+    /// denied address. Through a proxy the target is resolved
+    /// remotely, so a deny-private/deny-loopback policy fails
+    /// closed instead of trusting remote resolution; the proxy
+    /// host itself is still resolved, validated and pinned.
+    fn check_egress(
+        &self,
+        url: &str,
+        proxy: Option<&wave18::ProxyConfig>,
+    ) -> Result<(), AttemptError> {
+        let policy = self.egress.lock().unwrap().clone();
+        policy.check_url(url).map_err(|e| {
+            AttemptError::local(GatewayError::upstream(e).with_code("egress_denied"))
+        })?;
+        if let Some(proxy) = proxy {
+            policy.check_host(&proxy.host).map_err(|e| {
+                AttemptError::local(
+                    GatewayError::upstream(e).with_code("egress_denied"))
+            })?;
+        }
+        if !policy.is_active() && !self.dns_pin_enabled {
+            return Ok(());
+        }
+        if proxy.is_some() && (policy.deny_private_ips || policy.deny_loopback) {
+            return Err(AttemptError::local(
+                GatewayError::upstream(
+                    "egress policy denies private/loopback targets, but the                      target would be resolved by the proxy (remote DNS cannot                      be pinned or validated); disable the proxy for this                      provider or relax the egress policy",
+                )
+                .with_code("egress_denied"),
+            ));
+        }
+        let (host, port) = if url.starts_with("https://") {
+            tls::parse_https_url(url).map(|(h, p, _)| (h, p))
+        } else {
+            tls::parse_http_url(url).map(|(h, p, _)| (h, p))
+        }
+        .map_err(|e| AttemptError::local(GatewayError::upstream(e)))?;
+        if proxy.is_none() {
+            let addrs = self.resolve_pinned(&host, port, &policy).map_err(|e| {
+                AttemptError::local(
+                    GatewayError::upstream(e).with_code("egress_denied"))
+            })?;
+            tls::register_dns_pins(&host, port, addrs, Duration::from_secs(60));
+        }
+        if let Some(proxy) = proxy {
+            let addrs = self
+                .resolve_pinned(&proxy.host, proxy.port, &policy)
+                .map_err(|e| {
+                    AttemptError::local(
+                        GatewayError::upstream(e).with_code("egress_denied"))
+                })?;
+            tls::register_dns_pins(&proxy.host, proxy.port, addrs, Duration::from_secs(60));
+        }
+        Ok(())
+    }
+
+    /// Apply a provider path-prefix override to an operation URL.
+    fn apply_path_prefix(&self, provider_id: &str, url: String) -> String {
+        let prefix = self
+            .provider_overrides
+            .lock().unwrap()
+            .get(provider_id)
+            .and_then(|o| o.path_prefix.clone());
+        let Some(prefix) = prefix else { return url };
+        let Some(scheme_end) = url.find("://") else { return url };
+        let rest = &url[scheme_end + 3..];
+        match rest.find('/') {
+            Some(slash) => {
+                let (authority, path) = rest.split_at(slash);
+                if path == prefix || path.starts_with(&format!("{prefix}/")) {
+                    url
+                } else {
+                    format!("{}://{}{}{}", &url[..scheme_end], authority, prefix, path)
+                }
+            }
+            None => format!("{url}{prefix}"),
+        }
+    }
+
+    /// Auth + custom + OpenCode-Go session headers for one attempt.
+    fn upstream_headers(
+        &self,
+        provider: &ProviderConfig,
+        kind: providers::ProviderKind,
+        key: &str,
+        req: Option<&ChatRequestFull>,
+    ) -> Vec<(String, String)> {
+        let mut headers = providers::auth_headers(kind, key);
+        let overrides = self.provider_overrides.lock().unwrap();
+        let entry = overrides.get(&provider.id);
+        if let Some(entry) = entry {
+            for (name, value) in &entry.headers {
+                headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+                headers.push((name.clone(), value.clone()));
+            }
+            for (name, env_var) in &entry.header_env {
+                if let Ok(value) = std::env::var(env_var) {
+                    if !value.is_empty() {
+                        headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+                        headers.push((name.clone(), value));
+                    }
+                }
+            }
+        }
+        // Wave 19: propagate a child trace context upstream. A
+        // custom header of the same name (operator override) wins.
+        if !headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("traceparent"))
+        {
+            if let Some(parent) = req
+                .and_then(|r| r.traceparent.as_deref())
+                .and_then(wave19::TraceContext::parse)
+            {
+                headers.push(("traceparent".into(), parent.child().header()));
+            }
+        }
+        // OpenCode Go requires x-opencode-session; a client/custom
+        // supplied value wins, otherwise derive a stable hashed
+        // value (raw session key never leaves the gateway).
+        // Console never receives a derived header.
+        if kind == providers::ProviderKind::OpenCodeGo
+            && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-opencode-session"))
+        {
+            let salt = entry.and_then(|e| e.session_salt.as_deref());
+            let (scope, session_key, model) = match req {
+                Some(req) => (
+                    req.session_scope.as_deref().unwrap_or(""),
+                    req.session_key.as_deref(),
+                    req.model.as_str(),
+                ),
+                None => ("", None, ""),
+            };
+            headers.push((
+                "x-opencode-session".into(),
+                wave18::opencode_session_value(
+                    &provider.id, scope, session_key, model, salt),
+            ));
+        }
+        headers
+    }
+
+    /// Count one proxied attempt / proxy failure for metrics.
+    fn note_proxy_attempt(&self, proxy: Option<&wave18::ProxyConfig>, error: Option<&str>) {
+        if proxy.is_some() {
+            let mut metrics = self.metrics.lock().unwrap();
+            metrics.inc("proxy_attempts_total");
+            if error.is_some_and(|e| e.to_ascii_lowercase().contains("proxy")) {
+                metrics.inc("proxy_errors_total");
+            }
+        }
+    }
+
+
     /// Redacted routing snapshot for diagnostics/monitor/UI: health,
     /// breaker state, credential-pool state (labels only), quota
     /// pressure, and lifetime usage per provider. No secrets, no
@@ -1561,7 +2662,8 @@ impl Gateway {
         let now = now_ms();
         let registry = self.routing.lock().unwrap();
         let mut providers = Vec::new();
-        for provider in &self.config.providers {
+        let effective = self.effective_providers();
+        for provider in &effective {
             let health = registry.snapshot_at(&provider.id, now);
             let breaker = registry.breaker(&provider.id).map(|b| b.snapshot_at(now));
             let pool: Vec<Value> = registry
@@ -1611,7 +2713,11 @@ impl Gateway {
                 })),
             }));
         }
-        json!({"providers": providers})
+        json!({
+            "providers": providers,
+            "wave18": self.wave18_state_json(),
+            "metrics": self.metrics.lock().unwrap().snapshot(now_ms()),
+        })
     }
 
     pub fn models(&self) -> Value {
@@ -1621,10 +2727,25 @@ impl Gateway {
         self.capability_registry().models_json()
     }
 
+    #[allow(dead_code)]
     fn candidates(&self, model: &str) -> Vec<ProviderConfig> {
-        let v: Vec<_> = self.config.providers.iter()
+        self.candidates_for(model, None)
+    }
+
+    /// Candidate order for one request: routing strategy first,
+    /// then session affinity (wave 18) moves the session's bound
+    /// provider to the front when it still serves the model; the
+    /// rest keep strategy order as the failover chain. A bound
+    /// provider that is down still fails over and the session
+    /// rebinds to whoever serves (see `route_with_ledger`).
+    fn candidates_for(
+        &self,
+        model: &str,
+        req: Option<&ChatRequestFull>,
+    ) -> Vec<ProviderConfig> {
+        let v: Vec<_> = self.effective_providers().into_iter()
             .filter(|p| p.enabled && p.models.iter().any(|m| m == model))
-            .cloned().collect();
+            .collect();
         // Strategy ordering (routing.rs owns the logic): strict
         // priority (default) reproduces the historical order,
         // including same-priority rotation when enabled; weighted /
@@ -1635,11 +2756,84 @@ impl Gateway {
         let seed = self.routing_seed.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
         let inputs: Vec<CandidateInput> =
             v.into_iter().map(CandidateInput::new).collect();
-        self.routing.lock().unwrap()
+        let mut ordered: Vec<ProviderConfig> = self.routing.lock().unwrap()
             .order_strategy(&inputs, seed)
             .into_iter()
             .map(|scored| scored.provider)
-            .collect()
+            .collect();
+        if ordered.len() > 1 {
+            if let Some(req) = req {
+                if let Some(session_key) = req.session_key.as_deref() {
+                    let hash = wave18::session_hash(
+                        req.session_scope.as_deref().unwrap_or(""),
+                        session_key,
+                        model,
+                    );
+                    let bound = self.affinity.lock().unwrap().lookup(&hash, now_ms());
+                    match bound {
+                        Some(provider_id) => {
+                            self.metrics.lock().unwrap().inc("affinity_hits_total");
+                            if let Some(pos) =
+                                ordered.iter().position(|p| p.id == provider_id)
+                            {
+                                if pos > 0 {
+                                    let bound_provider = ordered.remove(pos);
+                                    ordered.insert(0, bound_provider);
+                                    self.record_event("affinity_hit", json!({
+                                        "provider": provider_id,
+                                        "model": Self::monitor_model(model),
+                                    }));
+                                }
+                            }
+                        }
+                        None => {
+                            self.metrics.lock().unwrap().inc("affinity_misses_total");
+                        }
+                    }
+                }
+            }
+        }
+        ordered
+    }
+
+    /// Bind/rebind a session to the provider that served it.
+    fn bind_session(&self, req: &ChatRequestFull, provider_id: &str) {
+        if let Some(session_key) = req.session_key.as_deref() {
+            let hash = wave18::session_hash(
+                req.session_scope.as_deref().unwrap_or(""),
+                session_key,
+                &req.model,
+            );
+            self.affinity.lock().unwrap().bind(&hash, provider_id, now_ms());
+        }
+    }
+
+    /// Attach session affinity context from ingress headers/body.
+    fn attach_session(
+        req: &mut ChatRequestFull,
+        headers: &[(String, String)],
+        body: &Value,
+        api_key: Option<&str>,
+    ) {
+        req.session_key = wave18::session_key_from(headers, Some(body));
+        req.session_scope = api_key
+            .filter(|k| !k.is_empty())
+            .map(|k| {
+                let hash = unified_core::bug_monitor::sha256_hex(k.as_bytes());
+                hash[..16].to_string()
+            });
+        // Wave 19 tracing: continue the client's trace when a valid
+        // traceparent arrived, otherwise mint a root context. A
+        // child span is propagated upstream (upstream_headers).
+        let incoming = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("traceparent"))
+            .and_then(|(_, v)| wave19::TraceContext::parse(v));
+        req.traceparent = Some(
+            incoming
+                .unwrap_or_else(wave19::TraceContext::new_root)
+                .header(),
+        );
     }
 
     /// Route with failover; returns assistant text or an honest error.
@@ -1701,7 +2895,7 @@ impl Gateway {
             // list is handed to routing on a miss, so the
             // same-priority rotation cursor still advances exactly
             // once per request.
-            let cands = self.candidates(&req.model);
+            let cands = self.candidates_for(&req.model, Some(&req));
             if let Some(pin) = cands.first().cloned() {
                 let scope = Self::cache_auth_scope(api_key);
                 let body = Self::cache_key_body(&req);
@@ -1774,6 +2968,7 @@ impl Gateway {
                                         &Ok(ledger_outcome),
                                         std::slice::from_ref(&pin.id),
                                         started.elapsed());
+                                    self.bind_session(&req, &outcome.provider);
                                 }
                                 return Ok(outcome);
                             }
@@ -1856,7 +3051,7 @@ impl Gateway {
                 }
                 None => {
                     let cands =
-                        cands.unwrap_or_else(|| self.candidates(&req.model));
+                        cands.unwrap_or_else(|| self.candidates_for(&req.model, Some(req)));
                     if cands.len() >= 2 {
                         return self.route_hedged(req, api_key, cands);
                     }
@@ -2230,6 +3425,32 @@ impl Gateway {
         let mut fallback_chain: Vec<String> = Vec::new();
         let result = inner(&budget, &mut fallback_chain);
         self.limiter.release_quota_reservation(&reservation);
+        // Wave 18: session (re)bind + failover accounting + route
+        // event. The chain names providers only.
+        match &result {
+            Ok(outcome) => {
+                self.bind_session(req, &outcome.provider);
+                if fallback_chain.len() > 1 {
+                    self.metrics.lock().unwrap().inc("failovers_total");
+                }
+                self.record_event("route_decision", json!({
+                    "model": Self::monitor_model(&req.model),
+                    "provider": outcome.provider,
+                    "chain": fallback_chain,
+                    "attempts": budget.used(),
+                    "outcome": "served",
+                }));
+            }
+            Err(e) => {
+                self.record_event("route_decision", json!({
+                    "model": Self::monitor_model(&req.model),
+                    "chain": fallback_chain,
+                    "attempts": budget.used(),
+                    "outcome": "failed",
+                    "code": e.effective_code(),
+                }));
+            }
+        }
         if budget.exhausted() && result.is_err() {
             self.bugs.record(
                 "gateway",
@@ -2349,7 +3570,7 @@ impl Gateway {
         budget: &AttemptBudget,
         fallback_chain: &mut Vec<String>,
     ) -> Result<ChatOutcome, GatewayError> {
-        let cands = cands.unwrap_or_else(|| self.candidates(&req.model));
+        let cands = cands.unwrap_or_else(|| self.candidates_for(&req.model, Some(req)));
         if cands.is_empty() {
             return Err(GatewayError::model_not_found(&req.model));
         }
@@ -4263,6 +5484,15 @@ impl Gateway {
             providers::ProviderKind::Gemini => {
                 providers::render_gemini(&normalized).map_err(AttemptError::local)?
             }
+            providers::ProviderKind::OpenAiResponses => {
+                providers::render_responses(&normalized).map_err(AttemptError::local)?
+            }
+            providers::ProviderKind::Bedrock => {
+                cloud::render_bedrock(&normalized).map_err(AttemptError::local)?
+            }
+            providers::ProviderKind::Vertex => {
+                providers::render_gemini(&normalized).map_err(AttemptError::local)?
+            }
             _ => normalized.render_openai(),
         };
         let azure_version = std::env::var("UNIFIED_AZURE_API_VERSION").ok();
@@ -4270,15 +5500,23 @@ impl Gateway {
             kind, &p.base_url, &normalized.model, false, azure_version.as_deref(),
         )
         .map_err(AttemptError::local)?;
-        let headers = providers::auth_headers(kind, &key);
+        let url = self.apply_path_prefix(&p.id, url);
+        let headers = self.upstream_headers(p, kind, &key, Some(req));
+        let headers = self.apply_cloud_auth(
+            p, kind, &key, "POST", &url, body.to_string().as_bytes(), headers)?;
+        let proxy = self.resolve_proxy(&p.id, &url);
+        self.check_egress(&url, proxy.as_ref())?;
         let ca = self.outbound_ca_pem()?;
+        let transport = tls::http_or_https_request_negotiated_cancellable_proxied(
+            "POST", &url, &headers,
+            Some(&body.to_string()), self.upstream_timeout, ca.as_deref(),
+            cancel, proxy.as_ref(),
+        );
+        self.note_proxy_attempt(
+            proxy.as_ref(),
+            transport.as_ref().err().map(String::as_str));
         let (resp, upstream_protocol) =
-            tls::http_or_https_request_negotiated_cancellable(
-                "POST", &url, &headers,
-                Some(&body.to_string()), self.upstream_timeout, ca.as_deref(),
-                cancel,
-            )
-        .map_err(|e| self.transport_error(e))?;
+            transport.map_err(|e| self.transport_error(e))?;
         if resp.status >= 400 {
             return Err(self.status_error(resp.status, &resp.body, resp.retry_after_ms()));
         }
@@ -4560,6 +5798,15 @@ impl Gateway {
             providers::ProviderKind::Gemini => {
                 providers::render_gemini(&normalized).map_err(AttemptError::local)?
             }
+            providers::ProviderKind::OpenAiResponses => {
+                providers::render_responses(&normalized).map_err(AttemptError::local)?
+            }
+            providers::ProviderKind::Bedrock => {
+                cloud::render_bedrock(&normalized).map_err(AttemptError::local)?
+            }
+            providers::ProviderKind::Vertex => {
+                providers::render_gemini(&normalized).map_err(AttemptError::local)?
+            }
             _ => normalized.render_openai(),
         };
         let azure_version = std::env::var("UNIFIED_AZURE_API_VERSION").ok();
@@ -4567,19 +5814,25 @@ impl Gateway {
             kind, &p.base_url, &normalized.model, true, azure_version.as_deref(),
         )
         .map_err(AttemptError::local)?;
-        let headers = providers::auth_headers(kind, &key);
+        let url = self.apply_path_prefix(&p.id, url);
+        let headers = self.upstream_headers(p, kind, &key, Some(req));
+        let headers = self.apply_cloud_auth(
+            p, kind, &key, "POST", &url, body.to_string().as_bytes(), headers)?;
+        let proxy = self.resolve_proxy(&p.id, &url);
+        self.check_egress(&url, proxy.as_ref())?;
         let ca = self.outbound_ca_pem()?;
         // `upstream_timeout` bounds connect/head/idle reads here, not
         // the total generation time (see `open_upstream_stream`).
         // Hedged attempts pass their cancel token in (wave 15), so a
         // loser blocked in connect/handshake/head-read aborts by
         // socket shutdown instead of running to the timeout.
-        let mut head = streaming::open_upstream_stream_cancellable(
+        let mut head = streaming::open_upstream_stream_proxied(
             "POST", &url, &headers,
             Some(&body.to_string()), self.upstream_timeout, ca.as_deref(),
-            hedge.map(|(cancel, _)| cancel),
+            hedge.map(|(cancel, _)| cancel), proxy.as_ref(),
         )
         .map_err(|e| {
+            self.note_proxy_attempt(proxy.as_ref(), Some(&e));
             if hedge.is_some_and(|(cancel, _)| cancel.is_cancelled()) {
                 AttemptError::local(GatewayError::upstream(
                     tls::REQUEST_CANCELLED,
@@ -4588,6 +5841,7 @@ impl Gateway {
                 self.transport_error(e)
             }
         })?;
+        self.note_proxy_attempt(proxy.as_ref(), None);
         if head.status >= 400 {
             let mut payload = Vec::new();
             let _ = head.body.by_ref().take(256 * 1024).read_to_end(&mut payload);
@@ -4630,7 +5884,11 @@ impl Gateway {
         let first = peek.iter().find(|b| !b.is_ascii_whitespace()).copied();
         let translated = matches!(
             kind,
-            providers::ProviderKind::Ollama | providers::ProviderKind::Gemini
+            providers::ProviderKind::Ollama
+                | providers::ProviderKind::Gemini
+                | providers::ProviderKind::OpenAiResponses
+                | providers::ProviderKind::Bedrock
+                | providers::ProviderKind::Vertex
         );
         if translated {
             // A translated upstream that answers 200 with an error
@@ -4673,6 +5931,7 @@ impl Gateway {
                 status: head.status,
                 headers: head.headers.clone(),
                 body: String::from_utf8_lossy(&payload).into_owned(),
+                body_bytes: payload,
             };
             let mut normalized_resp = self.parse_upstream_reply(kind, &resp)?;
             normalized_resp.tool_calls = name_map.restore_calls(&normalized_resp.tool_calls);
@@ -4859,6 +6118,26 @@ impl Gateway {
         kind: providers::ProviderKind,
         resp: &tls::HttpResponse,
     ) -> Result<NormalizedResponse, AttemptError> {
+        if kind == providers::ProviderKind::Bedrock {
+            // ConverseStream answers are binary event-stream frames;
+            // Converse answers are JSON. The content type decides,
+            // with a frame-shape fallback.
+            let event_stream = resp
+                .content_type()
+                .is_some_and(|ct| ct.contains("event-stream"))
+                || cloud::decode_event_stream_frame(&resp.body_bytes)
+                    .is_ok_and(|f| f.is_some());
+            if event_stream {
+                return cloud::reassemble_bedrock_stream(&resp.body_bytes)
+                    .map_err(AttemptError::local);
+            }
+            let v: Value = serde_json::from_str(&resp.body).map_err(|e| {
+                AttemptError::local(GatewayError::upstream(format!(
+                    "upstream bad JSON: {e}"
+                )))
+            })?;
+            return cloud::parse_bedrock_response(&v).map_err(AttemptError::local);
+        }
         let trimmed = resp.body.trim_start();
         let looks_sse = trimmed.starts_with("data:")
             || trimmed.starts_with("event:")
@@ -4886,8 +6165,11 @@ impl Gateway {
             providers::ProviderKind::Ollama => {
                 providers::parse_ollama_response(&v).map_err(AttemptError::local)
             }
-            providers::ProviderKind::Gemini => {
+            providers::ProviderKind::Gemini | providers::ProviderKind::Vertex => {
                 providers::parse_gemini_response(&v).map_err(AttemptError::local)
+            }
+            providers::ProviderKind::OpenAiResponses => {
+                providers::parse_responses_response(&v).map_err(AttemptError::local)
             }
             _ => Ok(NormalizedResponse::parse_openai(&v)),
         }
@@ -4910,8 +6192,12 @@ impl Gateway {
                 return providers::reassemble_ollama_stream(payload)
                     .map_err(AttemptError::local);
             }
-            providers::ProviderKind::Gemini => {
+            providers::ProviderKind::Gemini | providers::ProviderKind::Vertex => {
                 return providers::reassemble_gemini_stream(payload)
+                    .map_err(AttemptError::local);
+            }
+            providers::ProviderKind::OpenAiResponses => {
+                return providers::reassemble_responses_stream(payload)
                     .map_err(AttemptError::local);
             }
             _ => {}
@@ -4953,15 +6239,11 @@ impl Gateway {
     /// generic upstream error. The message is sanitized by
     /// `GatewayError::timeout` / kept short for upstream.
     fn transport_error(&self, message: String) -> AttemptError {
-        let lower = message.to_ascii_lowercase();
-        let timed_out = unified_core::net::classify_error_text(&message)
-                .map(|c| c.is_timeout_like())
-                .unwrap_or(false)
-            || lower.contains("timed out")
-            || lower.contains("timeout")
-            || lower.contains("would block")
-            || lower.contains("deadline")
-            || lower.contains("temporarily unavailable");
+        // Core classifier, not phrase matching: the Windows
+        // WSAETIMEDOUT (os error 10060) sentence contains neither
+        // "timed out" nor "timeout".
+        let timed_out = unified_core::net::is_timeout_error_text(&message)
+            || message.to_ascii_lowercase().contains("deadline");
         let error = if timed_out {
             GatewayError::timeout(format!("upstream timeout: {message}"))
         } else {
@@ -5074,11 +6356,12 @@ impl Gateway {
         // No key-quota pre-flight here: chat_full_keyed runs it only
         // when the request actually executes upstream, so a cache
         // hit is neither quota-rejected nor quota-charged.
-        let (validated, req, authorized) =
+        let (validated, mut req, authorized) =
             match self.prepare_ingress(protocol, body, api_key, control, false) {
                 Ok(pair) => pair,
                 Err(e) => return GatewayResponse::error(protocol, &e),
             };
+        Self::attach_session(&mut req, headers, body, api_key);
         match self.chat_full_keyed(&req, api_key) {
             Ok(outcome) => {
                 let charge = !matches!(outcome.cache_source,
@@ -5150,19 +6433,33 @@ impl Gateway {
             usage: None,
             stream_terminal: None,
         };
-        let control = cache::CacheControl::from_headers(headers);
         // Key-quota pre-flight at ingress only for a true stream
         // (it always executes upstream); the buffered branch defers
         // to chat_full_keyed so cache hits stay quota-free. The
         // stream flag is read from the body the same way validation
         // reads it; a malformed body fails validation either way.
+        // Wave 20 runtime policy on the streaming path too.
+        let runtime_path = if protocol == "anthropic" {
+            "/v1/messages"
+        } else {
+            "/v1/chat/completions"
+        };
+        let (headers_owned, body_owned) =
+            match self.prepare_runtime("POST", runtime_path, headers, body) {
+                Ok(pair) => pair,
+                Err(resp) => return buffered(resp),
+            };
+        let headers = &headers_owned;
+        let body = &body_owned;
+        let control = cache::CacheControl::from_headers(headers);
         let wants_stream = body.get("stream").and_then(Value::as_bool) == Some(true);
-        let (validated, req, authorized) = match self.prepare_ingress(
+        let (validated, mut req, authorized) = match self.prepare_ingress(
             protocol, body, api_key, control, wants_stream)
         {
             Ok(pair) => pair,
             Err(e) => return buffered(GatewayResponse::error(protocol, &e)),
         };
+        Self::attach_session(&mut req, headers, body, api_key);
         if !validated.stream {
             return buffered(match self.chat_full_keyed(&req, api_key) {
                 Ok(outcome) => {
@@ -5218,7 +6515,7 @@ impl Gateway {
                     );
                 }
                 None => {
-                    let cands = self.candidates(&req.model);
+                    let cands = self.candidates_for(&req.model, Some(&req));
                     if cands.len() >= 2 {
                         let result = self.route_streaming_hedged(
                             &req, api_key, cands, protocol, &model,
@@ -5464,6 +6761,12 @@ impl Gateway {
         quota_preflight: bool,
     ) -> Result<(validate::Validated, ChatRequestFull,
                  Option<virtual_keys::Authorized>), GatewayError> {
+        if self.is_draining() {
+            self.metrics.lock().unwrap().inc("drain_rejections_total");
+            return Err(GatewayError::overloaded(
+                "gateway is draining for maintenance; retry shortly", 5)
+                .with_code("draining"));
+        }
         let anthropic = protocol == "anthropic";
         let validated = if anthropic {
             validate::validate_anthropic(body, &self.limits)
@@ -5557,6 +6860,7 @@ impl Gateway {
                     openai_outcome_stream(
                         &normalized, created, validated.include_usage)
                 },
+                body_bytes: None,
             }
         } else {
             let mut value = if protocol == "anthropic" {
@@ -5638,6 +6942,12 @@ impl Gateway {
     /// failure. Chat-only and unknown models fail closed before any
     /// upstream call (see [`embeddings::dispatch`]).
     pub fn embeddings(&self, body: &Value, api_key: Option<&str>) -> GatewayResponse {
+        if self.is_draining() {
+            self.metrics.lock().unwrap().inc("drain_rejections_total");
+            return GatewayResponse::error("openai", &GatewayError::overloaded(
+                "gateway is draining for maintenance; retry shortly", 5)
+                .with_code("draining"));
+        }
         let parsed = match embeddings::EmbeddingRequest::parse(body) {
             Ok(parsed) => parsed,
             Err(e) => return GatewayResponse::error("openai", &e),
@@ -5720,9 +7030,8 @@ impl Gateway {
         &self,
         call: &embeddings::UpstreamCall,
     ) -> Result<embeddings::UpstreamReply, GatewayError> {
-        let provider = self.config.providers.iter()
+        let provider = self.effective_providers().into_iter()
             .find(|p| p.id == call.provider_id && p.enabled)
-            .cloned()
             .or_else(|| self.embedding_providers.lock().unwrap().iter()
                 .find(|p| p.id == call.provider_id && p.enabled)
                 .cloned())
@@ -5753,16 +7062,35 @@ impl Gateway {
                 providers::ProviderKind::parse(&provider.kind)
             }
         };
-        let headers = providers::auth_headers(effective, &secret);
+        if matches!(
+            effective,
+            providers::ProviderKind::Bedrock | providers::ProviderKind::Vertex
+        ) {
+            // Native cloud kinds are chat-only in this wave; their
+            // embedding shapes (Titan / Vertex text-embedding) are
+            // not silently approximated with an OpenAI shape.
+            return Err(GatewayError::upstream(format!(
+                "embeddings are not supported for native {} providers;                  register an OpenAI-compatible embedding provider",
+                effective.as_str()
+            )));
+        }
+        let headers = self.upstream_headers(&provider, effective, &secret, None);
         let azure_version = std::env::var("UNIFIED_AZURE_API_VERSION").ok();
         let url = providers::embeddings_endpoint(
             effective, &provider.base_url, &call.model, azure_version.as_deref(),
         )?;
+        let url = self.apply_path_prefix(&provider.id, url);
+        let proxy = self.resolve_proxy(&provider.id, &url);
+        self.check_egress(&url, proxy.as_ref()).map_err(|e| e.error)?;
         let ca = self.outbound_ca_pem().map_err(|e| e.error)?;
-        let resp = tls::http_or_https_request_with_headers(
+        let transport = tls::http_or_https_request_with_headers_proxied(
             "POST", &url, &headers,
             Some(&call.body.to_string()), self.upstream_timeout, ca.as_deref(),
-        ).map_err(|e| self.transport_error(e).error)?;
+            proxy.as_ref(),
+        );
+        self.note_proxy_attempt(
+            proxy.as_ref(), transport.as_ref().err().map(String::as_str));
+        let resp = transport.map_err(|e| self.transport_error(e).error)?;
         Ok(embeddings::UpstreamReply {
             status: resp.status,
             body: serde_json::from_str::<Value>(&resp.body)
@@ -5774,33 +7102,443 @@ impl Gateway {
     // Admin virtual-key endpoints + HTTP dispatch (wave 9)
     // -----------------------------------------------------------------------
 
-    /// Admin gate: a configured admin token is required
-    /// (`x-unified-token`, `x-admin-token`, or Bearer — the existing
-    /// admin-token header names). No token configured = fail
-    /// closed 503; wrong/absent token = 401. Key CRUD is never
-    /// unauthenticated.
-    fn check_admin(&self, headers: &[(String, String)]) -> Result<(), GatewayResponse> {
-        let Some(expected) = &self.admin_token else {
-            let mut e = GatewayError::new(ErrorKind::Overloaded,
-                "admin endpoints are disabled: no admin token configured \
-                 (set UNIFIED_GATEWAY_ADMIN_TOKEN)");
-            e.code = Some("admin_token_not_configured".into());
-            return Err(GatewayResponse::error("openai", &e));
-        };
-        let presented = headers.iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("x-unified-token")
-                || name.eq_ignore_ascii_case("x-admin-token"))
-            .map(|(_, v)| v.trim().to_string())
-            .or_else(|| api_key_from_headers(headers));
-        match presented {
-            Some(token) if token_eq(&token, expected) => Ok(()),
-            _ => {
-                let mut e = GatewayError::authentication(
-                    "a valid admin token is required (x-unified-token header)");
-                e.code = Some("admin_token_required".into());
-                Err(GatewayResponse::error("openai", &e))
+    /// Admin gate (wave 19): a configured admin token
+    /// (`x-unified-token`, `x-admin-token`, or Bearer) **or** an
+    /// OIDC session cookie. Cookie-authenticated mutations require
+    /// the double-submit CSRF header (`x-csrf-token`); viewer-role
+    /// sessions are read-only. Neither configured = fail closed
+    /// 503; wrong/absent credential = 401. Never unauthenticated.
+    fn check_admin(
+        &self,
+        method: &str,
+        headers: &[(String, String)],
+    ) -> Result<AdminIdentity, GatewayResponse> {
+        let mutating = !matches!(method, "GET" | "HEAD" | "OPTIONS");
+        if let Some(expected) = &self.admin_token {
+            let presented = headers
+                .iter()
+                .find(|(name, _)| {
+                    name.eq_ignore_ascii_case("x-unified-token")
+                        || name.eq_ignore_ascii_case("x-admin-token")
+                })
+                .map(|(_, v)| v.trim().to_string())
+                .or_else(|| api_key_from_headers(headers));
+            if let Some(token) = presented {
+                if token_eq(&token, expected) {
+                    return Ok(AdminIdentity {
+                        actor: "admin-token".into(),
+                        role: wave19::AdminRole::Admin,
+                        via: "token",
+                    });
+                }
             }
         }
+        if let Some(token) = wave19::cookie_value(headers, wave19::SESSION_COOKIE) {
+            let session = { self.sessions.lock().unwrap().lookup(&token, now_ms()) };
+            if let Some(session) = session {
+                if mutating {
+                    if session.role == wave19::AdminRole::Viewer {
+                        let mut e = GatewayError::new(
+                            ErrorKind::Permission,
+                            "viewer role is read-only",
+                        );
+                        e.code = Some("viewer_read_only".into());
+                        return Err(GatewayResponse::error("openai", &e));
+                    }
+                    let csrf = headers
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case("x-csrf-token"))
+                        .map(|(_, v)| v.trim().to_string())
+                        .unwrap_or_default();
+                    if !wave19::constant_time_eq(
+                        csrf.as_bytes(),
+                        session.csrf_token.as_bytes(),
+                    ) {
+                        let mut e = GatewayError::new(
+                            ErrorKind::Permission,
+                            "cookie-authenticated mutations require the \
+                             x-csrf-token header (double-submit)",
+                        );
+                        e.code = Some("csrf_required".into());
+                        return Err(GatewayResponse::error("openai", &e));
+                    }
+                }
+                return Ok(AdminIdentity {
+                    actor: session.identity,
+                    role: session.role,
+                    via: "oidc-session",
+                });
+            }
+        }
+        if self.admin_token.is_none() && self.oidc.lock().unwrap().is_none() {
+            let mut e = GatewayError::new(
+                ErrorKind::Overloaded,
+                "admin endpoints are disabled: no admin token or OIDC SSO \
+                 configured (set UNIFIED_GATEWAY_ADMIN_TOKEN or \
+                 UNIFIED_GATEWAY_OIDC_ISSUER + UNIFIED_GATEWAY_OIDC_CLIENT_ID)",
+            );
+            e.code = Some("admin_token_not_configured".into());
+            return Err(GatewayResponse::error("openai", &e));
+        }
+        let mut e = GatewayError::authentication(
+            "a valid admin token or OIDC session is required \
+             (x-unified-token header, or sign in at /auth/oidc/login)",
+        );
+        e.code = Some("admin_auth_required".into());
+        Err(GatewayResponse::error("openai", &e))
+    }
+
+    /// Fetch (and cache) OIDC discovery endpoints + JWKS. Explicit
+    /// endpoint overrides in the config skip discovery. Endpoint
+    /// URLs must be https, except loopback http (local IdPs/tests).
+    fn oidc_endpoints(
+        &self,
+        config: &wave19::OidcConfig,
+        force_refresh: bool,
+    ) -> Result<OidcEndpoints, String> {
+        if let Some(cached) = self.oidc_endpoints.lock().unwrap().clone() {
+            if !force_refresh && now_ms().saturating_sub(cached.fetched_at_ms) < 3_600_000 {
+                return Ok(cached);
+            }
+        }
+        let ca = self.outbound_ca_pem().map_err(|e| e.error.message)?;
+        let fetch_json = |url: &str| -> Result<Value, String> {
+            Self::require_secure_endpoint(url)?;
+            self.pin_url_for_egress(url)?;
+            let resp = tls::http_or_https_request_with_headers(
+                "GET",
+                url,
+                &[("Accept".into(), "application/json".into())],
+                None,
+                Duration::from_secs(15),
+                ca.as_deref(),
+            )
+            .map_err(|e| format!("OIDC fetch failed: {e}"))?;
+            if resp.status >= 400 {
+                return Err(format!("OIDC endpoint answered HTTP {}", resp.status));
+            }
+            serde_json::from_str(&resp.body)
+                .map_err(|_| "OIDC endpoint reply is not JSON".to_string())
+        };
+        let (authorization_endpoint, token_endpoint, jwks_uri) =
+            match (
+                &config.authorization_endpoint,
+                &config.token_endpoint,
+                &config.jwks_uri,
+            ) {
+                (Some(a), Some(t), Some(j)) => (a.clone(), t.clone(), j.clone()),
+                _ => {
+                    let discovery_url = format!(
+                        "{}/.well-known/openid-configuration",
+                        config.issuer.trim_end_matches('/')
+                    );
+                    let doc = fetch_json(&discovery_url)?;
+                    let issuer = doc["issuer"].as_str().unwrap_or("");
+                    if issuer.trim_end_matches('/') != config.issuer.trim_end_matches('/') {
+                        return Err("OIDC discovery issuer mismatch".into());
+                    }
+                    let pick = |name: &str, override_value: &Option<String>| {
+                        override_value
+                            .clone()
+                            .or_else(|| doc[name].as_str().map(str::to_string))
+                            .ok_or_else(|| format!("OIDC discovery has no {name}"))
+                    };
+                    (
+                        pick("authorization_endpoint", &config.authorization_endpoint)?,
+                        pick("token_endpoint", &config.token_endpoint)?,
+                        pick("jwks_uri", &config.jwks_uri)?,
+                    )
+                }
+            };
+        for url in [&authorization_endpoint, &token_endpoint, &jwks_uri] {
+            Self::require_secure_endpoint(url)?;
+        }
+        let jwks = fetch_json(&jwks_uri).ok();
+        let endpoints = OidcEndpoints {
+            authorization_endpoint,
+            token_endpoint,
+            jwks_uri,
+            jwks,
+            fetched_at_ms: now_ms(),
+        };
+        *self.oidc_endpoints.lock().unwrap() = Some(endpoints.clone());
+        Ok(endpoints)
+    }
+
+    fn require_secure_endpoint(url: &str) -> Result<(), String> {
+        if url.starts_with("https://") {
+            return Ok(());
+        }
+        if let Some(rest) = url.strip_prefix("http://") {
+            let host = rest
+                .split(['/', ':', '?'])
+                .next()
+                .unwrap_or("")
+                .trim_matches(['[', ']']);
+            if host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            {
+                return Ok(());
+            }
+        }
+        Err("OIDC endpoints must be https (loopback http allowed for local IdPs)".into())
+    }
+
+    /// `GET /auth/oidc/login`: mint state/nonce/PKCE, remember the
+    /// pending login (single-use, 10 min), 302 to the IdP.
+    fn oidc_login(&self) -> GatewayResponse {
+        let Some(config) = self.oidc_config() else {
+            return Self::admin_error("OIDC SSO is not configured".into());
+        };
+        let endpoints = match self.oidc_endpoints(&config, false) {
+            Ok(endpoints) => endpoints,
+            Err(e) => {
+                self.audit("anonymous", "oidc_login_failed", &e);
+                return GatewayResponse::error(
+                    "openai",
+                    &GatewayError::upstream(e),
+                );
+            }
+        };
+        let state = wave19::random_token(24);
+        let nonce = wave19::random_token(24);
+        let verifier = wave19::random_token(32);
+        self.pending_logins.lock().unwrap().insert(
+            &state,
+            wave19::PendingLogin {
+                code_verifier: verifier.clone(),
+                nonce: nonce.clone(),
+                expires_at_ms: now_ms() + 600_000,
+            },
+            now_ms(),
+        );
+        let query = cloud::form_encode(&[
+            ("response_type", "code"),
+            ("client_id", &config.client_id),
+            ("redirect_uri", &config.redirect_uri),
+            ("scope", &config.scopes),
+            ("state", &state),
+            ("nonce", &nonce),
+            ("code_challenge", &cloud::pkce_challenge(&verifier)),
+            ("code_challenge_method", "S256"),
+        ]);
+        let separator = if endpoints.authorization_endpoint.contains('?') {
+            "&"
+        } else {
+            "?"
+        };
+        let mut resp = GatewayResponse::json(
+            302,
+            &json!({"redirect": "oidc authorization endpoint"}),
+        );
+        resp.headers.push((
+            "Location".into(),
+            format!("{}{separator}{query}", endpoints.authorization_endpoint),
+        ));
+        resp
+    }
+
+    /// `GET /auth/oidc/callback?code&state`: redeem the code,
+    /// verify the ID token (signature, issuer, audience, expiry,
+    /// nonce, allow-list), create a server-side session and set
+    /// the session + CSRF cookies. Codes/tokens are never logged.
+    fn oidc_callback(&self, query: &str) -> GatewayResponse {
+        let param = |name: &str| -> Option<String> {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| percent_decode(&v.replace('+', " ")))
+        };
+        let fail = |gateway: &Self, status: u16, message: &str| -> GatewayResponse {
+            gateway.audit("anonymous", "oidc_login_failed", message);
+            let mut e = GatewayError::authentication(message.to_string());
+            e.code = Some("oidc_login_failed".into());
+            let mut resp = GatewayResponse::error("openai", &e);
+            resp.status = status;
+            resp
+        };
+        let Some(config) = self.oidc_config() else {
+            return fail(self, 503, "OIDC SSO is not configured");
+        };
+        if let Some(error) = param("error") {
+            return fail(
+                self,
+                401,
+                &format!("identity provider returned error: {}", wave19::bounded_label(&error, 64)),
+            );
+        }
+        let (Some(code), Some(state)) = (param("code"), param("state")) else {
+            return fail(self, 400, "callback needs code and state");
+        };
+        let Some(pending) = self
+            .pending_logins
+            .lock()
+            .unwrap()
+            .take(&state, now_ms())
+        else {
+            return fail(self, 400, "unknown or expired login state");
+        };
+        let endpoints = match self.oidc_endpoints(&config, false) {
+            Ok(endpoints) => endpoints,
+            Err(e) => return fail(self, 502, &e),
+        };
+        // Token exchange (authorization_code + PKCE).
+        let secret = config.client_secret();
+        let mut form_pairs: Vec<(&str, &str)> = vec![
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", &config.redirect_uri),
+            ("code_verifier", &pending.code_verifier),
+        ];
+        let mut headers = vec![(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )];
+        match &secret {
+            Some(secret) => {
+                let basic = crate::wave18::base64_encode(
+                    format!("{}:{}", config.client_id, secret).as_bytes(),
+                );
+                headers.push(("Authorization".into(), format!("Basic {basic}")));
+            }
+            None => form_pairs.push(("client_id", &config.client_id)),
+        }
+        let ca = match self.outbound_ca_pem() {
+            Ok(ca) => ca,
+            Err(e) => return fail(self, 502, &e.error.message),
+        };
+        if let Err(e) = self.pin_url_for_egress(&endpoints.token_endpoint) {
+            return fail(self, 502, &e);
+        }
+        let token_resp = tls::http_or_https_request_with_headers(
+            "POST",
+            &endpoints.token_endpoint,
+            &headers,
+            Some(&cloud::form_encode(&form_pairs)),
+            Duration::from_secs(15),
+            ca.as_deref(),
+        );
+        let token_resp = match token_resp {
+            Ok(resp) if resp.status < 400 => resp,
+            Ok(resp) => {
+                return fail(
+                    self,
+                    401,
+                    &format!("token exchange refused with HTTP {}", resp.status),
+                )
+            }
+            Err(e) => return fail(self, 502, &format!("token exchange failed: {e}")),
+        };
+        let token_json: Value = match serde_json::from_str(&token_resp.body) {
+            Ok(v) => v,
+            Err(_) => return fail(self, 502, "token reply is not JSON"),
+        };
+        let Some(id_token) = token_json["id_token"].as_str() else {
+            return fail(self, 401, "token reply has no id_token");
+        };
+        // Verify; on unknown kid, refresh JWKS once (key rotation).
+        let mut claims = wave19::jwt_verify(
+            id_token,
+            endpoints.jwks.as_ref(),
+            secret.as_deref(),
+        );
+        if claims.is_err() {
+            if let Ok(refreshed) = self.oidc_endpoints(&config, true) {
+                claims = wave19::jwt_verify(
+                    id_token,
+                    refreshed.jwks.as_ref(),
+                    secret.as_deref(),
+                );
+            }
+        }
+        let claims = match claims {
+            Ok(claims) => claims,
+            Err(e) => return fail(self, 401, &e),
+        };
+        if let Err(e) = wave19::validate_id_token_claims(
+            &claims,
+            &config.issuer,
+            &config.client_id,
+            Some(&pending.nonce),
+            now_ms() / 1000,
+        ) {
+            return fail(self, 401, &e);
+        }
+        let (identity, role) = match config.admit(&claims) {
+            Ok(admitted) => admitted,
+            Err(e) => return fail(self, 403, &e),
+        };
+        let (token, csrf) = self.sessions.lock().unwrap().create(
+            identity.clone(),
+            role,
+            config.session_ttl_ms,
+            now_ms(),
+        );
+        self.audit(&identity, "oidc_login", role.as_str());
+        self.record_event("oidc_login", json!({
+            "identity": identity, "role": role.as_str(),
+        }));
+        let mut resp = GatewayResponse::json(302, &json!({
+            "authenticated": true,
+            "identity": identity,
+            "role": role.as_str(),
+            "csrf_token": csrf,
+        }));
+        resp.headers.push(("Location".into(), "/admin".into()));
+        resp.headers.push((
+            "Set-Cookie".into(),
+            wave19::session_cookie_header(&token, config.session_ttl_ms, config.cookie_secure),
+        ));
+        resp.headers.push((
+            "Set-Cookie".into(),
+            wave19::csrf_cookie_header(&csrf, config.session_ttl_ms, config.cookie_secure),
+        ));
+        resp
+    }
+
+    /// `POST /auth/logout`: revoke the session (CSRF required for
+    /// cookie sessions, same rule as admin mutations).
+    fn oidc_logout(&self, headers: &[(String, String)]) -> GatewayResponse {
+        let secure = self
+            .oidc_config()
+            .map(|c| c.cookie_secure)
+            .unwrap_or(false);
+        if let Some(token) = wave19::cookie_value(headers, wave19::SESSION_COOKIE) {
+            let session = { self.sessions.lock().unwrap().lookup(&token, now_ms()) };
+            if let Some(session) = session {
+                let csrf = headers
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case("x-csrf-token"))
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default();
+                if !wave19::constant_time_eq(
+                    csrf.as_bytes(),
+                    session.csrf_token.as_bytes(),
+                ) {
+                    let mut e = GatewayError::new(
+                        ErrorKind::Permission,
+                        "logout requires the x-csrf-token header",
+                    );
+                    e.code = Some("csrf_required".into());
+                    return GatewayResponse::error("openai", &e);
+                }
+                self.sessions.lock().unwrap().revoke(&token);
+                self.audit(&session.identity, "oidc_logout", "");
+            }
+        }
+        let mut resp = GatewayResponse::json(200, &json!({"logged_out": true}));
+        resp.headers.push((
+            "Set-Cookie".into(),
+            wave19::clear_cookie_header(wave19::SESSION_COOKIE, secure),
+        ));
+        resp.headers.push((
+            "Set-Cookie".into(),
+            wave19::clear_cookie_header(wave19::CSRF_COOKIE, secure),
+        ));
+        resp
     }
 
     fn admin_store(&self) -> Result<Arc<virtual_keys::VirtualKeyStore>, GatewayResponse> {
@@ -6084,6 +7822,7 @@ impl Gateway {
                 content_type: "text/event-stream".into(),
                 headers: Vec::new(),
                 body: responses::render_stream(&response),
+                body_bytes: None,
             }
         } else {
             GatewayResponse::json(200, &response)
@@ -6149,6 +7888,1267 @@ impl Gateway {
         GatewayResponse::json(200, &json!({"input_tokens": total}))
     }
 
+    /// `POST /v1beta/models/{model}:generateContent` /
+    /// `:streamGenerateContent` (Gemini ingress, wave 17): translated
+    /// onto the chat ingress so routing/failover/virtual keys/
+    /// guardrails/accounting apply unchanged; the reply renders in
+    /// Gemini shape (streaming is buffered SSE events, same honest
+    /// cap as Responses). Errors render in Gemini error shape.
+    pub fn gemini_generate(
+        &self,
+        model: &str,
+        stream: bool,
+        body: &Value,
+        headers: &[(String, String)],
+    ) -> GatewayResponse {
+        let chat_body = match ingress_extras::gemini_to_chat(model, body) {
+            Ok(chat_body) => chat_body,
+            Err(e) => {
+                let (status, v) = e.render("openai");
+                let message = v["error"]["message"].as_str().unwrap_or("invalid request");
+                return GatewayResponse::json(
+                    status, &ingress_extras::gemini_error(status, message));
+            }
+        };
+        let api_key = api_key_from_headers(headers);
+        let resp = self.handle_with_headers("openai", &chat_body, api_key.as_deref(), headers);
+        if resp.status != 200 {
+            let message = serde_json::from_str::<Value>(&resp.body)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "gateway error".to_string());
+            let mut out = GatewayResponse::json(
+                resp.status, &ingress_extras::gemini_error(resp.status, &message));
+            out.headers = resp.headers;
+            return out;
+        }
+        let chat: Value = match serde_json::from_str(&resp.body) {
+            Ok(chat) => chat,
+            Err(_) => {
+                return GatewayResponse::json(502, &ingress_extras::gemini_error(
+                    502, "gateway produced an unreadable chat reply"));
+            }
+        };
+        let gemini = ingress_extras::chat_to_gemini(&chat, model);
+        let mut out = if stream {
+            GatewayResponse {
+                status: 200,
+                content_type: "text/event-stream".into(),
+                headers: Vec::new(),
+                body: format!("data: {gemini}\n\n"),
+                body_bytes: None,
+            }
+        } else {
+            GatewayResponse::json(200, &gemini)
+        };
+        out.headers = resp.headers;
+        out
+    }
+
+    /// Media passthrough (wave 17 JSON, wave 18 raw/multipart):
+    /// `/v1/rerank`, `/v1/images/generations|edits|variations`,
+    /// `/v1/audio/speech|transcriptions|translations`,
+    /// `/v1/moderations`, `/v1/completions`. The body is forwarded
+    /// verbatim (JSON or multipart bytes) to a provider serving
+    /// `model` (session-affinity ordered when a session header is
+    /// present), with the provider's pooled credential, custom
+    /// headers, proxy and egress policy applied exactly like chat,
+    /// failover on transport/429/5xx, and the upstream reply
+    /// returned byte-verbatim (`body_bytes` for audio/images).
+    /// Virtual-key auth and rate admission match embeddings.
+    /// Honest cap: no token-usage settlement (media replies carry
+    /// no token usage); the virtual-key reservation is released.
+    pub fn media_passthrough(
+        &self,
+        path: &str,
+        body: &Value,
+        api_key: Option<&str>,
+    ) -> GatewayResponse {
+        self.media_passthrough_raw(
+            path,
+            Some("application/json"),
+            body.to_string().as_bytes(),
+            &[],
+            api_key,
+        )
+    }
+
+    /// Raw-body media passthrough (multipart transcription/image
+    /// uploads). `headers` carries the client headers for session
+    /// affinity and an optional `x-unified-model` hint when the
+    /// multipart body has no `model` field.
+    pub fn media_passthrough_raw(
+        &self,
+        path: &str,
+        content_type: Option<&str>,
+        raw: &[u8],
+        headers: &[(String, String)],
+        api_key: Option<&str>,
+    ) -> GatewayResponse {
+        const MAX_MEDIA_BODY: usize = 32 * 1024 * 1024;
+        self.metrics.lock().unwrap().inc("media_requests_total");
+        if self.is_draining() {
+            self.metrics.lock().unwrap().inc("drain_rejections_total");
+            return GatewayResponse::error("openai", &GatewayError::overloaded(
+                "gateway is draining for maintenance; retry shortly", 5)
+                .with_code("draining"));
+        }
+        if raw.len() > MAX_MEDIA_BODY {
+            return GatewayResponse::error("openai", &GatewayError::too_large(
+                "body",
+                format!("media body too large: {} bytes > {MAX_MEDIA_BODY}", raw.len())));
+        }
+        let content_type = content_type.unwrap_or("application/json");
+        if content_type.to_ascii_lowercase().starts_with("multipart/form-data")
+            && !content_type.to_ascii_lowercase().contains("boundary=")
+        {
+            return GatewayResponse::error("openai", &GatewayError::invalid(
+                "content-type",
+                "multipart media upload needs a boundary parameter"));
+        }
+        let model = Self::media_model(content_type, raw, headers);
+        let authorized = match self.authorize_virtual_key(api_key, &model, 0, 0) {
+            Ok(authorized) => authorized,
+            Err(e) => return GatewayResponse::error("openai", &e),
+        };
+        if let Err(e) = self.limiter.admit_without_quota(api_key, 1) {
+            self.release_virtual_key(authorized);
+            return GatewayResponse::error("openai", &e);
+        }
+        // Session-affinity ordering, same as chat.
+        let mut affinity_req = ChatRequestFull {
+            model: model.clone(),
+            ..Default::default()
+        };
+        Self::attach_session(&mut affinity_req, headers, &json!({}), api_key);
+        let mut candidates = if model.is_empty() {
+            Vec::new()
+        } else {
+            self.candidates_for(&model, Some(&affinity_req))
+        };
+        if candidates.is_empty() {
+            candidates = self.effective_providers().into_iter()
+                .filter(|p| p.enabled
+                    && providers::ProviderKind::parse(&p.kind).is_http()
+                    && !matches!(
+                        providers::ProviderKind::parse(&p.kind),
+                        providers::ProviderKind::Bedrock
+                            | providers::ProviderKind::Vertex)
+                    && !p.base_url.trim().is_empty())
+                .collect();
+        }
+        if candidates.is_empty() {
+            self.release_virtual_key(authorized);
+            return GatewayResponse::error("openai", &GatewayError::upstream(
+                "no HTTP provider configured for media passthrough"));
+        }
+        let ca = match self.outbound_ca_pem() {
+            Ok(ca) => ca,
+            Err(e) => {
+                self.release_virtual_key(authorized);
+                return GatewayResponse::error("openai", &e.error);
+            }
+        };
+        let mut last: Option<GatewayResponse> = None;
+        let mut attempts = 0usize;
+        for provider in &candidates {
+            let kind = providers::ProviderKind::parse(&provider.kind);
+            if !kind.is_http()
+                || matches!(
+                    kind,
+                    providers::ProviderKind::Bedrock | providers::ProviderKind::Vertex
+                )
+                || provider.base_url.trim().is_empty()
+            {
+                continue;
+            }
+            attempts += 1;
+            // Pooled credential first (rotation pool's resolvable
+            // ref), then the single env key — wave 17 used only
+            // the single key and ignored pools here.
+            let secret = self.credential_refs.lock().unwrap()
+                .get(&provider.id)
+                .and_then(|refs| refs.iter().map(|r| r.resolve())
+                    .find(|v| !v.is_empty()))
+                .or_else(|| provider.api_key_env.as_ref()
+                    .and_then(|env| std::env::var(env).ok())
+                    .filter(|v| !v.is_empty()))
+                .unwrap_or_default();
+            let mut req_headers =
+                self.upstream_headers(provider, kind, &secret, Some(&affinity_req));
+            req_headers.retain(|(n, _)| !n.eq_ignore_ascii_case("content-type"));
+            req_headers.push(("content-type".into(), content_type.to_string()));
+            let base = provider.base_url.trim().trim_end_matches('/');
+            let url = if base.ends_with("/v1") {
+                format!("{base}{}", path.strip_prefix("/v1").unwrap_or(path))
+            } else if base.ends_with("/openai/v1")
+                && matches!(kind, providers::ProviderKind::OpenCodeConsole
+                    | providers::ProviderKind::OpenCodeGo)
+            {
+                format!("{base}{}", path.strip_prefix("/v1").unwrap_or(path))
+            } else {
+                format!("{base}{path}")
+            };
+            let url = self.apply_path_prefix(&provider.id, url);
+            let proxy = self.resolve_proxy(&provider.id, &url);
+            if let Err(e) = self.check_egress(&url, proxy.as_ref()) {
+                last = Some(GatewayResponse::error("openai", &e.error));
+                continue;
+            }
+            let transport = tls::http_or_https_request_proxied_bytes(
+                "POST", &url, &req_headers, raw,
+                self.upstream_timeout, ca.as_deref(), proxy.as_ref(),
+            );
+            self.note_proxy_attempt(
+                proxy.as_ref(), transport.as_ref().err().map(String::as_str));
+            match transport {
+                Ok(resp) => {
+                    let retryable = resp.status == 429 || resp.status >= 500;
+                    let mut out_headers =
+                        vec![("x-provider".into(), provider.id.clone())];
+                    if let Some(retry) = resp.header("retry-after") {
+                        out_headers.push(("retry-after".into(), retry.to_string()));
+                    }
+                    let is_text = resp.content_type()
+                        .map(|ct| ct.starts_with("application/json")
+                            || ct.starts_with("text/"))
+                        .unwrap_or(true);
+                    let out = GatewayResponse {
+                        status: resp.status,
+                        content_type: resp.content_type()
+                            .unwrap_or("application/json").to_string(),
+                        headers: out_headers,
+                        body: resp.body.clone(),
+                        body_bytes: if is_text { None } else { Some(resp.body_bytes.clone()) },
+                    };
+                    if !retryable {
+                        if attempts > 1 {
+                            self.metrics.lock().unwrap().inc("failovers_total");
+                        }
+                        self.bind_session(&affinity_req, &provider.id);
+                        self.record_event("media_served", json!({
+                            "path": path, "provider": provider.id,
+                            "status": resp.status, "attempts": attempts,
+                            "model": Self::monitor_model(&model),
+                        }));
+                        self.release_virtual_key(authorized);
+                        return out;
+                    }
+                    last = Some(out);
+                }
+                Err(e) => {
+                    last = Some(GatewayResponse::error(
+                        "openai", &self.transport_error(e).error));
+                }
+            }
+        }
+        self.release_virtual_key(authorized);
+        last.unwrap_or_else(|| GatewayResponse::error("openai",
+            &GatewayError::upstream("media passthrough failed on every provider")))
+    }
+
+    /// Model name for a media body: JSON `model`, multipart
+    /// `model` field, or the `x-unified-model` header hint.
+    fn media_model(
+        content_type: &str,
+        raw: &[u8],
+        headers: &[(String, String)],
+    ) -> String {
+        let lower = content_type.to_ascii_lowercase();
+        if lower.contains("json") {
+            if let Ok(v) = serde_json::from_slice::<Value>(raw) {
+                if let Some(model) = v["model"].as_str() {
+                    return model.to_string();
+                }
+            }
+        }
+        if lower.starts_with("multipart/") {
+            // Scan form fields without copying the upload: find
+            // name="model" then the blank line, value to CRLF.
+            let text = String::from_utf8_lossy(raw);
+            if let Some(pos) = text.find("name=\"model\"") {
+                let rest = &text[pos..];
+                if let Some(blank) = rest.find("\r\n\r\n") {
+                    let value = &rest[blank + 4..];
+                    let value = value.split("\r\n").next().unwrap_or("").trim();
+                    if !value.is_empty() && value.len() <= 256 {
+                        return value.to_string();
+                    }
+                }
+            }
+        }
+        headers.iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("x-unified-model"))
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    // -----------------------------------------------------------------
+    // Wave 18 admin/control plane: discovery, probe, route preview,
+    // events, settings/provider runtime CRUD, HA sync, backup.
+    // All behind the same admin-token gate as virtual keys.
+    // -----------------------------------------------------------------
+
+    fn provider_by_id(&self, id: &str) -> Option<ProviderConfig> {
+        self.effective_providers().into_iter().find(|p| p.id == id)
+            .or_else(|| self.embedding_providers.lock().unwrap().iter()
+                .find(|p| p.id == id).cloned())
+    }
+
+    /// Base URL with userinfo/query stripped for admin display.
+    fn redacted_base_url(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let Some((scheme, rest)) = trimmed.split_once("://") else {
+            return String::new();
+        };
+        let rest = rest.split(['?', '#']).next().unwrap_or("");
+        let rest = rest.rsplit('@').next().unwrap_or(rest);
+        format!("{scheme}://{rest}")
+    }
+
+    /// One models-listing call for discovery/probe. Returns
+    /// (status, discovered model ids, latency ms).
+    fn provider_models_call(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<(u16, Vec<String>, f64), String> {
+        let kind = providers::ProviderKind::parse(&provider.kind);
+        if kind == providers::ProviderKind::Echo {
+            return Ok((200, provider.models.clone(), 0.0));
+        }
+        let url = providers::models_endpoint(kind, &provider.base_url)
+            .ok_or_else(|| format!(
+                "provider {} kind {} has no models-listing endpoint",
+                provider.id, provider.kind))?;
+        let url = self.apply_path_prefix(&provider.id, url);
+        let secret = self.credential_refs.lock().unwrap()
+            .get(&provider.id)
+            .and_then(|refs| refs.iter().map(|r| r.resolve()).find(|v| !v.is_empty()))
+            .or_else(|| provider.api_key_env.as_ref()
+                .and_then(|env| std::env::var(env).ok())
+                .filter(|v| !v.is_empty()))
+            .unwrap_or_default();
+        let headers = self.upstream_headers(provider, kind, &secret, None);
+        let headers = self
+            .apply_cloud_auth(provider, kind, &secret, "GET", &url, b"", headers)
+            .map_err(|e| e.error.message)?;
+        let proxy = self.resolve_proxy(&provider.id, &url);
+        self.check_egress(&url, proxy.as_ref()).map_err(|e| e.error.message)?;
+        let ca = self.outbound_ca_pem().map_err(|e| e.error.message)?;
+        let started = Instant::now();
+        let transport = tls::http_or_https_request_with_headers_proxied(
+            "GET", &url, &headers, None,
+            self.upstream_timeout.min(Duration::from_secs(15)),
+            ca.as_deref(), proxy.as_ref(),
+        );
+        self.note_proxy_attempt(
+            proxy.as_ref(), transport.as_ref().err().map(String::as_str));
+        let resp = transport?;
+        let latency = started.elapsed().as_secs_f64() * 1000.0;
+        let models = if resp.status < 400 {
+            serde_json::from_str::<Value>(&resp.body)
+                .map(|v| wave18::parse_discovered_models(&v))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Ok((resp.status, models, latency))
+    }
+
+    /// Admin provider discovery: list upstream models, diff
+    /// against configured models, remember the discovered set.
+    pub fn discover_provider_models(&self, provider_id: &str) -> GatewayResponse {
+        self.metrics.lock().unwrap().inc("discovery_requests_total");
+        let Some(provider) = self.provider_by_id(provider_id) else {
+            return Self::admin_error(format!("unknown provider id {provider_id}"));
+        };
+        match self.provider_models_call(&provider) {
+            Ok((status, models, latency)) => {
+                let configured = provider.models.clone();
+                let new_models: Vec<String> = models.iter()
+                    .filter(|m| !configured.contains(m)).cloned().collect();
+                let missing: Vec<String> = configured.iter()
+                    .filter(|m| !models.contains(m)).cloned().collect();
+                self.discovered_models.lock().unwrap()
+                    .insert(provider_id.to_string(), models.clone());
+                self.record_event("provider_discovery", json!({
+                    "provider": provider_id, "status": status,
+                    "models": models.len(),
+                }));
+                GatewayResponse::json(200, &json!({
+                    "provider": provider_id,
+                    "status": status,
+                    "ok": status < 400,
+                    "latency_ms": latency,
+                    "models": models,
+                    "configured_models": configured,
+                    "new_models": new_models,
+                    "missing_models": missing,
+                }))
+            }
+            Err(e) => GatewayResponse::json(200, &json!({
+                "provider": provider_id, "ok": false,
+                "error": errors::sanitize_message(&e),
+            })),
+        }
+    }
+
+    /// Admin provider probe/connection test: models-listing call
+    /// with timing; never sends a billable generation request.
+    pub fn probe_provider(&self, provider_id: &str) -> GatewayResponse {
+        self.metrics.lock().unwrap().inc("probe_requests_total");
+        let Some(provider) = self.provider_by_id(provider_id) else {
+            return Self::admin_error(format!("unknown provider id {provider_id}"));
+        };
+        let kind = providers::ProviderKind::parse(&provider.kind);
+        let proxy = providers::models_endpoint(kind, &provider.base_url)
+            .and_then(|url| self.resolve_proxy(provider_id, &url));
+        match self.provider_models_call(&provider) {
+            Ok((status, models, latency)) => {
+                self.record_event("provider_probe", json!({
+                    "provider": provider_id, "status": status,
+                    "ok": status < 400,
+                }));
+                GatewayResponse::json(200, &json!({
+                    "provider": provider_id,
+                    "kind": provider.kind,
+                    "ok": status < 400,
+                    "status": status,
+                    "latency_ms": latency,
+                    "models_count": models.len(),
+                    "proxy": proxy.as_ref().map(|p| p.redacted()),
+                }))
+            }
+            Err(e) => GatewayResponse::json(200, &json!({
+                "provider": provider_id,
+                "kind": provider.kind,
+                "ok": false,
+                "error": errors::sanitize_message(&e),
+                "proxy": proxy.as_ref().map(|p| p.redacted()),
+            })),
+        }
+    }
+
+    /// Explainable routing preview: candidate order and why,
+    /// without an upstream call, without advancing rotation, and
+    /// without counting an affinity hit.
+    pub fn route_preview(&self, model: &str, session_key: Option<&str>) -> Value {
+        let mut candidates: Vec<ProviderConfig> = self.effective_providers().into_iter()
+            .filter(|p| p.enabled && p.models.iter().any(|m| m == model))
+            .collect();
+        candidates.sort_by_key(|p| p.priority);
+        let bound = session_key.and_then(|key| {
+            let hash = wave18::session_hash("", key, model);
+            self.affinity.lock().unwrap().peek(&hash, now_ms())
+        });
+        if let Some(bound_id) = &bound {
+            if let Some(pos) = candidates.iter().position(|p| &p.id == bound_id) {
+                if pos > 0 {
+                    let provider = candidates.remove(pos);
+                    candidates.insert(0, provider);
+                }
+            }
+        }
+        let snapshot = self.routing_snapshot();
+        let rows: Vec<Value> = candidates.iter().enumerate().map(|(i, p)| {
+            let snap = snapshot["providers"].as_array()
+                .and_then(|rows| rows.iter().find(|r| r["provider"] == p.id));
+            let url = providers::chat_endpoint(
+                providers::ProviderKind::parse(&p.kind), &p.base_url, model,
+                false, None).unwrap_or_default();
+            json!({
+                "rank": i + 1,
+                "provider": p.id,
+                "kind": p.kind,
+                "priority": p.priority,
+                "affinity_bound": bound.as_deref() == Some(p.id.as_str()),
+                "breaker_state": snap.map(|r| r["breaker"]["state"].clone())
+                    .unwrap_or(Value::Null),
+                "health_score": snap.map(|r| r["health"]["health_score"].clone())
+                    .unwrap_or(Value::Null),
+                "proxy": self.resolve_proxy(&p.id, &url)
+                    .map(|proxy| proxy.redacted()),
+                "reason": if i == 0 && bound.as_deref() == Some(p.id.as_str()) {
+                    "session affinity binding"
+                } else if i == 0 {
+                    "first by routing strategy/priority"
+                } else {
+                    "failover candidate"
+                },
+            })
+        }).collect();
+        json!({
+            "model": model,
+            "strategy": format!("{:?}", self.routing_strategy()),
+            "affinity_bound_provider": bound,
+            "candidates": rows,
+        })
+    }
+
+    fn admin_providers_json(&self) -> Value {
+        let snapshot = self.routing_snapshot();
+        let state = self.wave18_state_json();
+        let discovered = self.discovered_models.lock().unwrap().clone();
+        let effective = self.effective_providers();
+        let rows: Vec<Value> = effective.iter().map(|p| {
+            let snap = snapshot["providers"].as_array()
+                .and_then(|rows| rows.iter().find(|r| r["provider"] == p.id));
+            json!({
+                "id": p.id,
+                "kind": p.kind,
+                "base_url": Self::redacted_base_url(&p.base_url),
+                "models": p.models,
+                "discovered_models": discovered.get(&p.id),
+                "priority": p.priority,
+                "enabled": p.enabled,
+                "api_key_env": p.api_key_env,
+                "source": self.provider_row_source(&p.id),
+                "override": state["providers"].get(&p.id).cloned()
+                    .unwrap_or_else(|| json!({})),
+                "health": snap.map(|r| r["health"].clone()).unwrap_or(Value::Null),
+                "breaker": snap.map(|r| r["breaker"].clone()).unwrap_or(Value::Null),
+                "usage": snap.map(|r| r["usage"].clone()).unwrap_or(Value::Null),
+            })
+        }).collect();
+        json!({"data": rows})
+    }
+
+    fn admin_settings_json(&self) -> Value {
+        json!({
+            "wave18": self.wave18_state_json(),
+            "wave19": self.wave19_state_json(),
+            "runtime_options": self.runtime_options.lock().unwrap().snapshot(),
+            "routing_strategy": format!("{:?}", self.routing_strategy()),
+            "hedge": {
+                "enabled": self.hedge_policy.enabled,
+                "delay_ms": self.hedge_policy.delay_ms,
+                "max_attempts": self.hedge_policy.max_attempts,
+            },
+            "cache_enabled": self.cache.config().enabled,
+            "guardrails_enabled": self.guardrails.is_some(),
+            "virtual_keys_required": self.virtual_keys_required,
+            "upstream_timeout_ms": self.upstream_timeout.as_millis(),
+            "max_failover_attempts": self.max_failover_attempts,
+        })
+    }
+
+    /// Validate a settings patch without applying (dry-run) and
+    /// list which fields would change.
+    fn validate_settings_patch(&self, body: &Value) -> Result<Vec<String>, String> {
+        let mut changed: Vec<String> = Vec::new();
+        if let Some(proxy) = body.get("global_proxy") {
+            match proxy.as_str() {
+                Some(raw) if !raw.trim().is_empty() => {
+                    wave18::ProxyConfig::parse(raw)?;
+                }
+                _ => {}
+            }
+            changed.push("global_proxy".into());
+        }
+        if body.get("no_proxy").is_some() {
+            changed.push("no_proxy".into());
+        }
+        if let Some(egress) = body.get("egress") {
+            if let Some(hosts) = egress["allow_host_suffixes"].as_array() {
+                for host in hosts {
+                    let host = host.as_str().unwrap_or("");
+                    if host.is_empty() || host.chars().any(|c| c.is_control() || c == '/') {
+                        return Err(format!("invalid egress allow host {host:?}"));
+                    }
+                }
+            }
+            changed.push("egress".into());
+        }
+        if body.get("session_affinity_ttl_ms").is_some() {
+            changed.push("session_affinity_ttl_ms".into());
+        }
+        if body.get("draining").is_some() {
+            changed.push("draining".into());
+        }
+        if body.get("instance_id").is_some() {
+            changed.push("instance_id".into());
+        }
+        if let Some(providers) = body["providers"].as_object() {
+            for (id, patch) in providers {
+                if self.provider_by_id(id).is_none() {
+                    return Err(format!("unknown provider id {id}"));
+                }
+                if let Some(raw) = patch["proxy_url"].as_str() {
+                    if !raw.trim().is_empty()
+                        && !raw.eq_ignore_ascii_case("none")
+                        && !raw.eq_ignore_ascii_case("direct")
+                    {
+                        wave18::ProxyConfig::parse(raw)?;
+                    }
+                }
+                if let Some(headers) = patch["headers"].as_object() {
+                    for (name, value) in headers {
+                        wave18::validate_custom_header(
+                            name, value.as_str().unwrap_or(""))?;
+                    }
+                }
+                changed.push(format!("providers.{id}"));
+            }
+        }
+        Ok(changed)
+    }
+
+    fn apply_settings_patch(&self, body: &Value) -> Result<Vec<String>, String> {
+        let changed = self.validate_settings_patch(body)?;
+        if let Some(proxy) = body.get("global_proxy") {
+            self.set_global_proxy(proxy.as_str())?;
+        }
+        if let Some(no_proxy) = body["no_proxy"].as_str() {
+            self.set_no_proxy(no_proxy);
+        }
+        if let Some(egress) = body.get("egress") {
+            self.set_egress_policy(wave18::EgressPolicy {
+                allow_host_suffixes: egress["allow_host_suffixes"].as_array()
+                    .map(|rows| rows.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
+                deny_private_ips: egress["deny_private_ips"].as_bool().unwrap_or(false),
+                deny_loopback: egress["deny_loopback"].as_bool().unwrap_or(false),
+            });
+        }
+        if let Some(ttl) = body["session_affinity_ttl_ms"].as_u64() {
+            self.set_session_affinity(ttl, 4096);
+        }
+        if let Some(instance_id) = body["instance_id"].as_str() {
+            if !instance_id.trim().is_empty() {
+                self.set_instance_id(instance_id.trim());
+            }
+        }
+        if let Some(providers) = body["providers"].as_object() {
+            for (id, patch) in providers {
+                if patch.get("proxy_url").is_some() {
+                    self.set_provider_proxy(id, patch["proxy_url"].as_str())?;
+                }
+                if let Some(headers) = patch["headers"].as_object() {
+                    let headers: Vec<(String, String)> = headers.iter()
+                        .filter_map(|(n, v)| v.as_str().map(|v| (n.clone(), v.to_string())))
+                        .collect();
+                    self.set_provider_headers(id, headers)?;
+                }
+                if patch.get("path_prefix").is_some() {
+                    self.set_provider_path_prefix(id, patch["path_prefix"].as_str());
+                }
+            }
+        }
+        if let Some(draining) = body["draining"].as_bool() {
+            self.set_draining(draining, body["drain_reason"].as_str());
+        }
+        self.record_history("settings_patch", &changed.join(","));
+        Ok(changed)
+    }
+
+    /// HA state export for peer merge (affinity hashes, counters,
+    /// breaker view, heartbeat). No secrets, no raw session keys.
+    pub fn ha_export(&self) -> Value {
+        let snapshot = self.routing_snapshot();
+        let breakers: Vec<Value> = snapshot["providers"].as_array()
+            .map(|rows| rows.iter().map(|r| json!({
+                "provider": r["provider"],
+                "state": r["breaker"]["state"],
+                "opens": r["breaker"]["opens"],
+            })).collect())
+            .unwrap_or_default();
+        let ha = self.ha.lock().unwrap();
+        json!({
+            "version": 1,
+            "instance_id": ha.instance_id,
+            "exported_at_ms": now_ms(),
+            "draining": ha.draining,
+            "affinity": self.affinity.lock().unwrap().export(now_ms()),
+            "counters": self.metrics.lock().unwrap().snapshot(now_ms())["counters"],
+            "breakers": breakers,
+        })
+    }
+
+    /// Merge a peer HA export: affinity bindings (later expiry
+    /// wins), counters (max), peer heartbeat. Peer breaker state
+    /// is reported back as advisory; the local breaker stays
+    /// authoritative so a peer cannot force local providers open.
+    pub fn ha_import(&self, state: &Value) -> Result<Value, String> {
+        if state["version"].as_u64() != Some(1) {
+            return Err("unsupported HA state version".into());
+        }
+        let peer = state["instance_id"].as_str().unwrap_or("unknown").to_string();
+        let affinity_merged = self.affinity.lock().unwrap()
+            .import(&state["affinity"], now_ms());
+        let counters_merged = self.metrics.lock().unwrap()
+            .merge_counters(&state["counters"]);
+        {
+            let mut ha = self.ha.lock().unwrap();
+            ha.peers.insert(peer.clone(), now_ms());
+            ha.heartbeat_at_ms = now_ms();
+        }
+        self.record_event("ha_import", json!({
+            "peer": peer, "affinity_merged": affinity_merged,
+            "counters_merged": counters_merged,
+        }));
+        Ok(json!({
+            "peer": peer,
+            "affinity_merged": affinity_merged,
+            "counters_merged": counters_merged,
+            "peer_breakers_advisory": state["breakers"],
+            "peer_draining": state["draining"],
+        }))
+    }
+
+    /// Checksummed backup of gateway runtime settings. Proxy
+    /// passwords and custom-header values are never exported;
+    /// restore reports what it skipped for that reason.
+    pub fn backup_json(&self) -> Value {
+        let mut backup = json!({
+            "version": 1,
+            "exported_at_ms": now_ms(),
+            "instance_id": self.ha.lock().unwrap().instance_id,
+            "state": self.wave18_state_json(),
+            "provider_rows": ({
+                let overlay = self.provider_rows.lock().unwrap();
+                json!({
+                    "added": overlay.added.iter()
+                        .map(|p| wave19::provider_row_json(p, "runtime"))
+                        .collect::<Vec<_>>(),
+                    "tombstones": overlay.tombstones.iter()
+                        .cloned().collect::<Vec<_>>(),
+                })
+            }),
+            "affinity": self.affinity.lock().unwrap().export(now_ms()),
+            "runtime_options": self.runtime_options.lock().unwrap().export(),
+        });
+        let checksum = wave18::checksum_json(&backup);
+        backup["checksum"] = json!(checksum);
+        backup
+    }
+
+    pub fn restore_json(&self, backup: &Value) -> Result<Value, String> {
+        if backup["version"].as_u64() != Some(1) {
+            return Err("unsupported backup version".into());
+        }
+        let mut unsigned = backup.clone();
+        let expected = unsigned.as_object_mut()
+            .and_then(|o| o.remove("checksum"))
+            .and_then(|v| v.as_str().map(str::to_string))
+            .ok_or_else(|| "backup has no checksum".to_string())?;
+        if wave18::checksum_json(&unsigned) != expected {
+            return Err("backup checksum mismatch; refusing to restore".into());
+        }
+        let state = &backup["state"];
+        let mut applied: Vec<String> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        if let Some(no_proxy) = state["no_proxy"].as_str() {
+            self.set_no_proxy(no_proxy);
+            applied.push("no_proxy".into());
+        }
+        if state.get("egress").is_some() {
+            let egress = &state["egress"];
+            self.set_egress_policy(wave18::EgressPolicy {
+                allow_host_suffixes: egress["allow_host_suffixes"].as_array()
+                    .map(|rows| rows.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
+                deny_private_ips: egress["deny_private_ips"].as_bool().unwrap_or(false),
+                deny_loopback: egress["deny_loopback"].as_bool().unwrap_or(false),
+            });
+            applied.push("egress".into());
+        }
+        if let Some(ttl) = state["affinity"]["ttl_ms"].as_u64() {
+            let max = state["affinity"]["max_entries"].as_u64().unwrap_or(4096) as usize;
+            self.set_session_affinity(ttl, max);
+            applied.push("session_affinity".into());
+        }
+        match state["global_proxy"].as_str() {
+            Some(raw) if !raw.contains('@') => {
+                self.set_global_proxy(Some(raw))?;
+                applied.push("global_proxy".into());
+            }
+            Some(_) => skipped.push(
+                "global_proxy (password not exported; set it again)".into()),
+            None => {}
+        }
+        if let Some(providers) = state["providers"].as_object() {
+            for (id, o) in providers {
+                if self.provider_by_id(id).is_none() {
+                    skipped.push(format!("providers.{id} (unknown provider)"));
+                    continue;
+                }
+                if o["proxy_disabled"].as_bool() == Some(true) {
+                    self.set_provider_proxy(id, None)?;
+                    applied.push(format!("providers.{id}.proxy_disabled"));
+                } else if let Some(raw) = o["proxy"].as_str() {
+                    if raw.contains('@') {
+                        skipped.push(format!(
+                            "providers.{id}.proxy (password not exported)"));
+                    } else {
+                        self.set_provider_proxy(id, Some(raw))?;
+                        applied.push(format!("providers.{id}.proxy"));
+                    }
+                }
+                if let Some(rows) = o["header_env"].as_array() {
+                    for row in rows {
+                        if let (Some(name), Some(env)) =
+                            (row["name"].as_str(), row["env"].as_str())
+                        {
+                            self.set_provider_header_env(id, name, env)?;
+                        }
+                    }
+                    if !rows.is_empty() {
+                        applied.push(format!("providers.{id}.header_env"));
+                    }
+                }
+                if o["header_names"].as_array().is_some_and(|r| !r.is_empty()) {
+                    skipped.push(format!(
+                        "providers.{id}.headers (values not exported)"));
+                }
+                if o.get("path_prefix").is_some() {
+                    self.set_provider_path_prefix(id, o["path_prefix"].as_str());
+                    applied.push(format!("providers.{id}.path_prefix"));
+                }
+            }
+        }
+        if let Some(rows) = backup["provider_rows"]["added"].as_array() {
+            let mut restored = 0usize;
+            for row in rows {
+                match wave19::provider_row_from_json(row) {
+                    Ok(provider) => {
+                        {
+                            let mut overlay = self.provider_rows.lock().unwrap();
+                            overlay.tombstones.remove(&provider.id);
+                            overlay.added.retain(|p| p.id != provider.id);
+                            overlay.added.push(provider.clone());
+                        }
+                        self.register_provider_runtime(&provider);
+                        restored += 1;
+                    }
+                    Err(e) => skipped.push(format!("provider_rows.added ({e})")),
+                }
+            }
+            if restored > 0 {
+                applied.push(format!("provider_rows.added({restored})"));
+            }
+        }
+        if let Some(rows) = backup["provider_rows"]["tombstones"].as_array() {
+            let mut overlay = self.provider_rows.lock().unwrap();
+            for row in rows.iter().filter_map(Value::as_str) {
+                overlay.added.retain(|p| p.id != row);
+                overlay.tombstones.insert(row.to_string());
+            }
+            if !rows.is_empty() {
+                applied.push("provider_rows.tombstones".into());
+            }
+        }
+        if backup.get("runtime_options").is_some() {
+            let mut opts = options::RuntimeOptions::default();
+            match opts.apply_patch(&backup["runtime_options"]) {
+                Ok(_) => {
+                    *self.runtime_options.lock().unwrap() = opts;
+                    applied.push("runtime_options".into());
+                }
+                Err(e) => skipped.push(format!("runtime_options ({e})")),
+            }
+        }
+        let affinity_merged = self.affinity.lock().unwrap()
+            .import(&backup["affinity"], now_ms());
+        self.record_history("restore", &applied.join(","));
+        self.record_event("backup_restored", json!({
+            "applied": applied.len(), "skipped": skipped.len(),
+        }));
+        Ok(json!({
+            "applied": applied,
+            "skipped": skipped,
+            "affinity_merged": affinity_merged,
+        }))
+    }
+
+    /// Admin API dispatch (already admin-gated by handle_http).
+    fn handle_admin_api(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: &Value,
+        identity: &AdminIdentity,
+    ) -> GatewayResponse {
+        let _ = identity;
+        let query_param = |name: &str| -> Option<String> {
+            query.split('&').filter_map(|pair| pair.split_once('='))
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| percent_decode(v))
+        };
+        if let Some(id) = path.strip_prefix("/admin/api/inspector/") {
+            if method != "GET" {
+                return Self::admin_error(format!("no route {method} {path}"));
+            }
+            return match self.inspector.lock().unwrap().get(&percent_decode(id)) {
+                Some(row) => GatewayResponse::json(200, &row),
+                None => Self::admin_error(format!("unknown inspector id {id}")),
+            };
+        }
+        // /admin/api/providers/{id}/{action}
+        if let Some(rest) = path.strip_prefix("/admin/api/providers/") {
+            let mut parts = rest.splitn(2, '/');
+            let provider_id = percent_decode(parts.next().unwrap_or(""));
+            let action = parts.next().unwrap_or("");
+            return match (method, action) {
+                ("PUT" | "PATCH", "") => match self.update_provider_row(&provider_id, body) {
+                    Ok(row) => GatewayResponse::json(200, &row),
+                    Err(e) => Self::admin_error(e),
+                },
+                ("DELETE", "") => match self.delete_provider_row(&provider_id) {
+                    Ok(row) => GatewayResponse::json(200, &row),
+                    Err(e) => Self::admin_error(e),
+                },
+                ("GET", "") => match self.provider_by_id(&provider_id) {
+                    Some(p) => GatewayResponse::json(
+                        200,
+                        &wave19::provider_row_json(&p, self.provider_row_source(&provider_id)),
+                    ),
+                    None => Self::admin_error(format!("unknown provider id {provider_id}")),
+                },
+                ("POST", "discover") => self.discover_provider_models(&provider_id),
+                ("POST", "probe") => self.probe_provider(&provider_id),
+                ("POST", "proxy") => {
+                    match self.set_provider_proxy(
+                        &provider_id, body["proxy_url"].as_str()) {
+                        Ok(()) => GatewayResponse::json(200, &json!({
+                            "provider": provider_id, "ok": true})),
+                        Err(e) => Self::admin_error(e),
+                    }
+                }
+                ("POST", "headers") => {
+                    let headers: Vec<(String, String)> = body["headers"].as_object()
+                        .map(|rows| rows.iter()
+                            .filter_map(|(n, v)| v.as_str()
+                                .map(|v| (n.clone(), v.to_string())))
+                            .collect())
+                        .unwrap_or_default();
+                    match self.set_provider_headers(&provider_id, headers) {
+                        Ok(()) => GatewayResponse::json(200, &json!({
+                            "provider": provider_id, "ok": true})),
+                        Err(e) => Self::admin_error(e),
+                    }
+                }
+                ("POST", "header-env") => {
+                    match self.set_provider_header_env(
+                        &provider_id,
+                        body["name"].as_str().unwrap_or(""),
+                        body["env"].as_str().unwrap_or(""),
+                    ) {
+                        Ok(()) => GatewayResponse::json(200, &json!({
+                            "provider": provider_id, "ok": true})),
+                        Err(e) => Self::admin_error(e),
+                    }
+                }
+                ("POST", "path-prefix") => {
+                    self.set_provider_path_prefix(
+                        &provider_id, body["prefix"].as_str());
+                    GatewayResponse::json(200, &json!({
+                        "provider": provider_id, "ok": true}))
+                }
+                _ => Self::admin_error(format!("no route {method} {path}")),
+            };
+        }
+        match (method, path) {
+            ("GET", "/admin/api/providers") => {
+                GatewayResponse::json(200, &self.admin_providers_json())
+            }
+            ("POST", "/admin/api/providers") => {
+                match self.create_provider_row(body) {
+                    Ok(row) => GatewayResponse::json(201, &row),
+                    Err(e) => Self::admin_error(e),
+                }
+            }
+            ("GET", "/admin/api/events/stream") => {
+                // Buffered SSE snapshot: every retained event after
+                // `since` as an SSE frame (id/event/data), then a
+                // heartbeat comment. Clients reconnect with
+                // Last-Event-ID / ?since= for the next batch; the
+                // gateway-serve socket layer writes this body as-is.
+                let since = query_param("since")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let limit = query_param("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(512)
+                    .min(512);
+                let mut body_text = String::new();
+                for event in self.events.lock().unwrap().list(since, limit) {
+                    body_text.push_str(&wave19::event_sse_frame(&event));
+                }
+                body_text.push_str(": heartbeat\n\n");
+                GatewayResponse {
+                    status: 200,
+                    content_type: "text/event-stream; charset=utf-8".into(),
+                    headers: vec![
+                        ("Cache-Control".into(), "no-cache".into()),
+                        ("X-Accel-Buffering".into(), "no".into()),
+                    ],
+                    body: body_text,
+                    body_bytes: None,
+                }
+            }
+            ("GET", "/admin/api/inspector") => {
+                let limit = query_param("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(100)
+                    .min(512);
+                let status_min = query_param("status_min")
+                    .and_then(|v| v.parse::<u16>().ok());
+                GatewayResponse::json(200, &json!({
+                    "data": self.inspector.lock().unwrap().list(limit, status_min),
+                }))
+            }
+            ("GET", "/admin/api/traces") => {
+                let limit = query_param("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(100)
+                    .min(512);
+                GatewayResponse::json(200, &json!({
+                    "data": self.spans.lock().unwrap().list(limit),
+                }))
+            }
+            ("GET", "/admin/api/audit") => {
+                let limit = query_param("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(100)
+                    .min(512);
+                let audit = self.audit.lock().unwrap();
+                GatewayResponse::json(200, &json!({
+                    "data": audit.list(limit),
+                    "chain_valid": audit.verify(),
+                }))
+            }
+            ("GET", "/admin/api/deployment") => {
+                let spec = wave19::DeploymentSpec {
+                    image: query_param("image")
+                        .filter(|v| !v.is_empty() && v.len() <= 256
+                            && !v.chars().any(|c| c.is_control() || c.is_whitespace()))
+                        .unwrap_or_else(|| "unified-gateway:latest".into()),
+                    replicas: query_param("replicas")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(2)
+                        .clamp(1, 64),
+                    port: query_param("port")
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .unwrap_or(18787),
+                    instance_id: self.ha.lock().unwrap().instance_id.clone(),
+                };
+                let bundle = wave19::deployment_bundle(&spec);
+                match wave19::validate_deployment_bundle(&bundle) {
+                    Ok(checks) => GatewayResponse::json(200, &json!({
+                        "bundle": bundle, "checks": checks,
+                    })),
+                    Err(e) => Self::admin_error(e),
+                }
+            }
+            ("POST", "/admin/api/deployment/validate") => {
+                match wave19::validate_deployment_bundle(
+                    body.get("bundle").unwrap_or(body),
+                ) {
+                    Ok(checks) => GatewayResponse::json(200, &json!({
+                        "valid": true, "checks": checks,
+                    })),
+                    Err(e) => GatewayResponse::json(200, &json!({
+                        "valid": false, "error": e,
+                    })),
+                }
+            }
+            ("GET", "/admin/api/otlp/traces") => {
+                let instance = self.ha.lock().unwrap().instance_id.clone();
+                GatewayResponse::json(200, &self.spans.lock().unwrap()
+                    .otlp_traces_json(&instance, 512))
+            }
+            ("POST", "/admin/api/otlp/push") => {
+                match self.push_otlp() {
+                    Ok(result) => GatewayResponse::json(200, &result),
+                    Err(e) => Self::admin_error(e),
+                }
+            }
+            ("GET", "/admin/api/wave19") => {
+                GatewayResponse::json(200, &self.wave19_state_json())
+            }
+            ("GET", "/admin/api/options") => {
+                let preset_count = ingress_extras::provider_presets()["data"]
+                    .as_array().map(|r| r.len()).unwrap_or(0);
+                let mut inv = options::inventory(preset_count);
+                if let Some(category) = query_param("category") {
+                    if let Some(rows) = inv["options"].as_array() {
+                        let filtered: Vec<Value> = rows.iter()
+                            .filter(|r| r["category"] == category)
+                            .cloned().collect();
+                        inv["count"] = json!(filtered.len());
+                        inv["options"] = json!(filtered);
+                    }
+                }
+                inv["runtime_options"] =
+                    self.runtime_options.lock().unwrap().snapshot();
+                GatewayResponse::json(200, &inv)
+            }
+            ("GET", "/admin/api/options/runtime") => {
+                GatewayResponse::json(200,
+                    &self.runtime_options.lock().unwrap().snapshot())
+            }
+            ("POST", "/admin/api/options/runtime")
+            | ("PUT", "/admin/api/options/runtime")
+            | ("PATCH", "/admin/api/options/runtime") => {
+                let result = self.runtime_options.lock().unwrap().apply_patch(body);
+                match result {
+                    Ok(changed) => {
+                        self.record_event("options_updated",
+                            json!({"changed": changed}));
+                        GatewayResponse::json(200, &json!({
+                            "changed": changed,
+                            "runtime_options":
+                                self.runtime_options.lock().unwrap().snapshot(),
+                        }))
+                    }
+                    Err(e) => Self::admin_error(e),
+                }
+            }
+            ("POST", "/admin/api/options/reset") => {
+                *self.runtime_options.lock().unwrap() =
+                    options::RuntimeOptions::default();
+                self.record_event("options_reset", json!({}));
+                GatewayResponse::json(200, &json!({"reset": true}))
+            }
+            ("POST", "/admin/api/transform/preview") => {
+                let protocol = body["protocol"].as_str().unwrap_or("openai");
+                let sample = body.get("body").cloned().unwrap_or_else(|| json!({}));
+                match self.runtime_options.lock().unwrap()
+                    .apply_body(protocol, &sample)
+                {
+                    Ok((transformed, applied)) => GatewayResponse::json(200, &json!({
+                        "transformed": transformed, "applied": applied,
+                    })),
+                    Err(e) => Self::admin_error(e),
+                }
+            }
+            ("GET", "/admin/api/settings") => {
+                GatewayResponse::json(200, &self.admin_settings_json())
+            }
+            ("POST", "/admin/api/settings") => {
+                match self.apply_settings_patch(body) {
+                    Ok(changed) => GatewayResponse::json(200, &json!({
+                        "ok": true, "changed": changed,
+                        "settings": self.admin_settings_json()})),
+                    Err(e) => Self::admin_error(e),
+                }
+            }
+            ("POST", "/admin/api/config/validate")
+            | ("POST", "/admin/api/config/dry-run") => {
+                match self.validate_settings_patch(body) {
+                    Ok(changed) => GatewayResponse::json(200, &json!({
+                        "valid": true, "would_change": changed})),
+                    Err(e) => GatewayResponse::json(200, &json!({
+                        "valid": false, "error": e})),
+                }
+            }
+            ("POST", "/admin/api/config/diff") => {
+                match self.validate_settings_patch(body) {
+                    Ok(changed) => GatewayResponse::json(200, &json!({
+                        "changed_fields": changed,
+                        "current": self.admin_settings_json(),
+                        "proposed": body,
+                    })),
+                    Err(e) => Self::admin_error(e),
+                }
+            }
+            ("GET", "/admin/api/config-history") => {
+                let rows: Vec<Value> = self.config_history.lock().unwrap()
+                    .iter().cloned().collect();
+                GatewayResponse::json(200, &json!({"data": rows}))
+            }
+            ("GET", "/admin/api/events") | ("GET", "/admin/api/activity") => {
+                let since = query_param("since")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .or_else(|| body["since"].as_u64())
+                    .unwrap_or(0);
+                let limit = query_param("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(100)
+                    .min(512);
+                let events = self.events.lock().unwrap().list(since, limit);
+                GatewayResponse::json(200, &json!({
+                    "data": events,
+                    "in_flight": self.metrics.lock().unwrap().in_flight,
+                    "draining": self.is_draining(),
+                }))
+            }
+            ("POST", "/admin/api/route-preview") => {
+                let model = body["model"].as_str().unwrap_or("");
+                if model.is_empty() {
+                    return Self::admin_error(
+                        "route-preview requires {\"model\": …}".into());
+                }
+                GatewayResponse::json(200, &self.route_preview(
+                    model, body["session_id"].as_str()))
+            }
+            ("GET", "/admin/api/metrics.json") => {
+                GatewayResponse::json(200, &json!({
+                    "metrics": self.metrics.lock().unwrap().snapshot(now_ms()),
+                    "routing": self.routing_snapshot(),
+                    "wave18": self.wave18_state_json(),
+                    "wave19": self.wave19_state_json(),
+                }))
+            }
+            ("GET", "/admin/api/otlp/metrics") => {
+                let instance = self.ha.lock().unwrap().instance_id.clone();
+                GatewayResponse::json(200, &self.metrics.lock().unwrap()
+                    .otlp_json(now_ms(), &instance))
+            }
+            ("GET", "/admin/api/grafana-dashboard") => {
+                GatewayResponse::json(200, &wave18::grafana_dashboard())
+            }
+            ("GET", "/admin/api/prometheus-alerts") => GatewayResponse {
+                status: 200,
+                content_type: "text/yaml; charset=utf-8".into(),
+                headers: Vec::new(),
+                body: wave18::prometheus_alerts(),
+                body_bytes: None,
+            },
+            ("GET", "/admin/api/ha") => {
+                let in_flight = self.metrics.lock().unwrap().in_flight;
+                GatewayResponse::json(200, &self.ha.lock().unwrap()
+                    .snapshot(now_ms(), in_flight))
+            }
+            ("POST", "/admin/api/drain") => {
+                let draining = body["draining"].as_bool().unwrap_or(true);
+                self.set_draining(draining, body["reason"].as_str());
+                let in_flight = self.metrics.lock().unwrap().in_flight;
+                GatewayResponse::json(200, &self.ha.lock().unwrap()
+                    .snapshot(now_ms(), in_flight))
+            }
+            ("GET", "/admin/api/ha/export") => {
+                GatewayResponse::json(200, &self.ha_export())
+            }
+            ("POST", "/admin/api/ha/import") => {
+                match self.ha_import(body.get("state").unwrap_or(body)) {
+                    Ok(result) => GatewayResponse::json(200, &result),
+                    Err(e) => Self::admin_error(e),
+                }
+            }
+            ("GET", "/admin/api/backup") => {
+                GatewayResponse::json(200, &self.backup_json())
+            }
+            ("POST", "/admin/api/restore") => {
+                match self.restore_json(body.get("backup").unwrap_or(body)) {
+                    Ok(result) => GatewayResponse::json(200, &result),
+                    Err(e) => Self::admin_error(e),
+                }
+            }
+            ("GET", "/admin/api/usage-identities") => {
+                let snapshot = self.routing_snapshot();
+                GatewayResponse::json(200, &json!({
+                    "providers": snapshot["providers"],
+                    "virtual_keys_configured": self.virtual_keys.is_some(),
+                }))
+            }
+            _ => Self::admin_error(format!("no route {method} {path}")),
+        }
+    }
+
     /// Method/path HTTP dispatch for the servers (`unified`,
     /// `gateway-serve`): one entry point so every route gets the
     /// same auth/admission. Buffered form — a `stream: true` chat
@@ -6170,6 +9170,250 @@ impl Gateway {
         headers: &[(String, String)],
         body: &Value,
     ) -> GatewayResponse {
+        // Wave 18 metrics wrapper: in-flight gauge, per-route
+        // counters and latency histogram around the one dispatcher.
+        let started = Instant::now();
+        let started_ms = now_ms();
+        self.metrics.lock().unwrap().in_flight += 1;
+        self.ha.lock().unwrap().heartbeat_at_ms = started_ms;
+        // Wave 20 runtime policy: maintenance / global RPM /
+        // transforms / default cache control on data-plane routes.
+        let mut resp = match self.prepare_runtime(method, path, headers, body) {
+            Ok((headers2, body2)) => {
+                self.handle_http_inner(method, path, &headers2, &body2)
+            }
+            Err(resp) => resp,
+        };
+        for (name, value) in self.runtime_options.lock().unwrap()
+            .response_headers.clone()
+        {
+            if !resp.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                resp.headers.push((name, value));
+            }
+        }
+        let provider = resp.headers.iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("x-provider"))
+            .map(|(_, v)| v.clone());
+        let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+        {
+            let mut metrics = self.metrics.lock().unwrap();
+            metrics.in_flight -= 1;
+            metrics.record_request(
+                Self::route_label(path),
+                resp.status,
+                provider.as_deref(),
+                latency_ms,
+            );
+        }
+        // Wave 19 request inspector + trace span (bounded labels
+        // only: route template, model name, provider id, status;
+        // never bodies, prompts or keys) and traceparent echo.
+        let trace = headers.iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("traceparent"))
+            .and_then(|(_, v)| wave19::TraceContext::parse(v))
+            .unwrap_or_else(wave19::TraceContext::new_root);
+        let request_id = {
+            let mut inspector = self.inspector.lock().unwrap();
+            let id = inspector.next_id();
+            inspector.push(wave19::InspectorEntry {
+                id: id.clone(),
+                at_ms: started_ms,
+                method: method.to_string(),
+                route: Self::route_label(path).to_string(),
+                path_template: Self::path_template(path),
+                status: resp.status,
+                latency_ms,
+                provider: provider.clone(),
+                model: body["model"].as_str()
+                    .map(|m| wave19::bounded_label(m, 128)),
+                trace_id: Some(trace.trace_id.clone()),
+                request_id: id.clone(),
+            });
+            id
+        };
+        self.spans.lock().unwrap().push(wave19::SpanRecord {
+            trace_id: trace.trace_id.clone(),
+            span_id: trace.child().span_id,
+            parent_span_id: Some(trace.span_id.clone()),
+            name: format!("{} {}", method, Self::route_label(path)),
+            start_ms: started_ms,
+            end_ms: now_ms(),
+            status: resp.status,
+            attributes: json!({
+                "http.route": Self::path_template(path),
+                "http.status_code": resp.status as i64,
+                "provider": provider,
+                "request_id": request_id,
+            }),
+        });
+        if !resp.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("traceparent")) {
+            resp.headers.push(("traceparent".into(), trace.header()));
+        }
+        if !resp.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-request-id")) {
+            resp.headers.push(("x-request-id".into(), request_id));
+        }
+        resp
+    }
+
+    /// Bounded path template for inspector/spans (ids collapsed).
+    fn path_template(path: &str) -> String {
+        let path = path.split('?').next().unwrap_or(path);
+        for (prefix, template) in [
+            ("/v1/models/", "/v1/models/{id}"),
+            ("/models/", "/models/{id}"),
+            ("/v1beta/models/", "/v1beta/models/{model}"),
+            ("/admin/api/providers/", "/admin/api/providers/{id}"),
+            ("/admin/api/inspector/", "/admin/api/inspector/{id}"),
+            ("/admin/virtual-keys/", "/admin/virtual-keys/{id}"),
+        ] {
+            if path.starts_with(prefix) {
+                return template.to_string();
+            }
+        }
+        wave19::bounded_label(path, 128)
+    }
+
+    /// Wave 20 runtime policy gate/transform for data-plane
+    /// routes. Non-data-plane routes pass through unchanged.
+    fn prepare_runtime(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> Result<(Vec<(String, String)>, Value), GatewayResponse> {
+        let clean = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+        let protocol = match (method, clean) {
+            ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => "openai",
+            ("POST", "/v1/messages") | ("POST", "/messages") => "anthropic",
+            ("POST", "/v1/responses") | ("POST", "/responses") => "responses",
+            ("POST", "/v1/embeddings") | ("POST", "/embeddings") => "embeddings",
+            _ => return Ok((headers.to_vec(), body.clone())),
+        };
+        let opts = self.runtime_options.lock().unwrap().clone();
+        if opts.maintenance {
+            let mut e = GatewayError::new(
+                ErrorKind::Overloaded,
+                opts.maintenance_message.clone()
+                    .unwrap_or_else(|| "gateway is in maintenance mode".into()),
+            );
+            e.code = Some("maintenance".into());
+            let dialect = if protocol == "anthropic" { "anthropic" } else { "openai" };
+            return Err(GatewayResponse::error(dialect, &e));
+        }
+        if let Some(rpm) = opts.global_rpm {
+            let minute = now_ms() / 60_000;
+            let mut window = self.global_quota_window.lock().unwrap();
+            if window.0 != minute {
+                *window = (minute, 0);
+            }
+            window.1 += 1;
+            if window.1 > rpm {
+                let mut e = GatewayError::new(
+                    ErrorKind::RateLimited,
+                    "global gateway requests-per-minute cap reached",
+                );
+                e.code = Some("global_rpm_exceeded".into());
+                e.retry_after_secs = Some(60 - (now_ms() / 1000) % 60);
+                let dialect = if protocol == "anthropic" { "anthropic" } else { "openai" };
+                return Err(GatewayResponse::error(dialect, &e));
+            }
+        }
+        let (transformed, _applied) = opts.apply_body(protocol, body).map_err(|msg| {
+            let mut e = GatewayError::new(ErrorKind::Permission, msg);
+            e.code = Some("gateway_policy".into());
+            let dialect = if protocol == "anthropic" { "anthropic" } else { "openai" };
+            GatewayResponse::error(dialect, &e)
+        })?;
+        let mut headers2 = headers.to_vec();
+        if let Some(control) = &opts.default_cache_control {
+            if !headers2.iter().any(|(n, _)| {
+                n.eq_ignore_ascii_case("x-unified-cache-control")
+                    || n.eq_ignore_ascii_case("cache-control")
+            }) {
+                headers2.push(("x-unified-cache-control".into(), control.clone()));
+            }
+        }
+        Ok((headers2, transformed))
+    }
+
+    /// Bounded route label for metrics (fixed set, never raw path).
+    fn route_label(path: &str) -> &'static str {
+        let path = path.split('?').next().unwrap_or(path);
+        match path {
+            "/v1/chat/completions" | "/chat/completions" => "chat",
+            "/v1/messages" | "/messages" => "messages",
+            "/v1/responses" | "/responses" => "responses",
+            "/v1/embeddings" | "/embeddings" => "embeddings",
+            "/v1/models" | "/models" => "models",
+            "/healthz" | "/readyz" | "/health" | "/v1/health" => "health",
+            "/metrics" => "metrics",
+            _ if path.starts_with("/v1beta/") => "gemini",
+            _ if path.starts_with("/admin/") => "admin",
+            _ if path.starts_with("/auth/") => "auth",
+            _ if path.starts_with("/v1/images/")
+                || path.starts_with("/v1/audio/")
+                || path == "/v1/rerank"
+                || path == "/v1/moderations"
+                || path == "/v1/completions" => "media",
+            _ if path.starts_with("/v1/models/") => "models",
+            _ => "other",
+        }
+    }
+
+    /// Raw-body HTTP dispatch for servers: media paths accept
+    /// multipart/binary bodies verbatim; every other route parses
+    /// JSON and delegates to [`Gateway::handle_http`]. Malformed
+    /// JSON on a JSON route is a 400, never an empty body.
+    pub fn handle_http_raw(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        content_type: Option<&str>,
+        raw: &[u8],
+    ) -> GatewayResponse {
+        let clean = path.split('?').next().unwrap_or(path)
+            .trim_end_matches('/');
+        let is_media = method == "POST" && matches!(clean,
+            "/v1/rerank" | "/v1/images/generations" | "/v1/images/edits"
+            | "/v1/images/variations" | "/v1/audio/speech"
+            | "/v1/audio/transcriptions" | "/v1/audio/translations"
+            | "/v1/moderations" | "/v1/completions");
+        if is_media {
+            let started = Instant::now();
+            self.metrics.lock().unwrap().in_flight += 1;
+            let api_key = api_key_from_headers(headers);
+            let resp = self.media_passthrough_raw(
+                clean, content_type, raw, headers, api_key.as_deref());
+            let provider = resp.headers.iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("x-provider"))
+                .map(|(_, v)| v.clone());
+            let mut metrics = self.metrics.lock().unwrap();
+            metrics.in_flight -= 1;
+            metrics.record_request(
+                "media", resp.status, provider.as_deref(),
+                started.elapsed().as_secs_f64() * 1000.0);
+            return resp;
+        }
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            return self.handle_http(method, path, headers, &json!({}));
+        }
+        match serde_json::from_slice::<Value>(raw) {
+            Ok(body) => self.handle_http(method, path, headers, &body),
+            Err(e) => GatewayResponse::error("openai", &GatewayError::invalid(
+                "body", format!("request body is not valid JSON: {e}"))),
+        }
+    }
+
+    fn handle_http_inner(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &Value,
+    ) -> GatewayResponse {
+        let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
         let raw_path = path.split('?').next().unwrap_or(path);
         let path = if raw_path.len() > 1 {
             raw_path.trim_end_matches('/')
@@ -6202,6 +9446,15 @@ impl Gateway {
             ("POST", "/v1/embeddings") | ("POST", "/embeddings") => {
                 self.embeddings(body, api_key.as_deref())
             }
+            ("POST", "/v1/rerank") | ("POST", "/v1/images/generations")
+            | ("POST", "/v1/images/edits") | ("POST", "/v1/images/variations")
+            | ("POST", "/v1/audio/speech") | ("POST", "/v1/audio/transcriptions")
+            | ("POST", "/v1/audio/translations")
+            | ("POST", "/v1/moderations") | ("POST", "/v1/completions") => {
+                self.media_passthrough_raw(
+                    path, Some("application/json"),
+                    body.to_string().as_bytes(), headers, api_key.as_deref())
+            }
             ("GET", _) if path.starts_with("/v1/models/") => {
                 let model = percent_decode(&path["/v1/models/".len()..]);
                 self.model_retrieve(&model, api_key.as_deref())
@@ -6210,11 +9463,127 @@ impl Gateway {
                 let model = percent_decode(&path["/models/".len()..]);
                 self.model_retrieve(&model, api_key.as_deref())
             }
-            _ if path.starts_with("/admin/virtual-keys") => {
-                if let Err(resp) = self.check_admin(headers) {
+            // Wave 17 traceability fills (original NexaRoute surfaces):
+            ("GET", "/healthz") => GatewayResponse::json(
+                200, &json!({"ok": true, "tool": "unified-gateway"})),
+            ("GET", "/readyz") => {
+                let enabled = self.effective_providers().iter().filter(|p| p.enabled).count();
+                let draining = self.is_draining();
+                let ready = enabled > 0 && !draining;
+                GatewayResponse::json(
+                    if ready { 200 } else { 503 },
+                    &json!({"ready": ready, "providers_enabled": enabled,
+                            "draining": draining,
+                            "instance_id": self.ha.lock().unwrap().instance_id}),
+                )
+            }
+            ("GET", "/metrics") => GatewayResponse {
+                status: 200,
+                content_type: "text/plain; version=0.0.4; charset=utf-8".into(),
+                headers: Vec::new(),
+                body: ingress_extras::prometheus_metrics(&self.routing_snapshot())
+                    + &self.metrics.lock().unwrap().prometheus(now_ms()),
+                body_bytes: None,
+            },
+            ("GET", "/v1beta/models") => {
+                match self.models_visible(api_key.as_deref()) {
+                    Ok(models) => GatewayResponse::json(
+                        200, &ingress_extras::gemini_models(&models)),
+                    Err(resp) => resp,
+                }
+            }
+            ("POST", _) if path.starts_with("/v1beta/models/") => {
+                let rest = percent_decode(&path["/v1beta/models/".len()..]);
+                let (model, stream) = if let Some(m) = rest.strip_suffix(":streamGenerateContent") {
+                    (m.to_string(), true)
+                } else if let Some(m) = rest.strip_suffix(":generateContent") {
+                    (m.to_string(), false)
+                } else {
+                    return GatewayResponse::json(404, &ingress_extras::gemini_error(
+                        404, "expected /v1beta/models/{model}:generateContent"));
+                };
+                let model = model.strip_prefix("models/").unwrap_or(&model).to_string();
+                self.gemini_generate(&model, stream, body, headers)
+            }
+            ("GET", "/v1/capabilities") | ("GET", "/capabilities") => {
+                let preset_count = ingress_extras::provider_presets()["data"]
+                    .as_array().map(|r| r.len()).unwrap_or(0);
+                let inv = options::inventory(preset_count);
+                GatewayResponse::json(200, &json!({
+                    "object": "capabilities",
+                    "protocols": ["openai_chat", "anthropic_messages",
+                        "openai_responses", "gemini_generate", "embeddings",
+                        "media_passthrough"],
+                    "provider_kinds": ["openai", "openai-responses", "anthropic",
+                        "gemini", "azure-openai", "ollama", "bedrock", "vertex",
+                        "opencode-console", "opencode-go", "echo", "website"],
+                    "routing_strategies": ["strict_priority", "weighted",
+                        "p2c_peak_ewma", "least_busy", "cost_aware"],
+                    "provider_presets": preset_count,
+                    "options_count": inv["count"],
+                    "options_by_category": inv["by_category"],
+                    "providers_enabled": self.effective_providers().iter()
+                        .filter(|p| p.enabled).count(),
+                    "maintenance": self.runtime_options.lock().unwrap().maintenance,
+                }))
+            }
+            ("GET", "/auth/oidc/login") => self.oidc_login(),
+            ("GET", "/auth/oidc/callback") => self.oidc_callback(query),
+            ("POST", "/auth/logout") | ("POST", "/auth/oidc/logout") => {
+                self.oidc_logout(headers)
+            }
+            ("GET", "/auth/me") => {
+                match self.check_admin(method, headers) {
+                    Ok(identity) => GatewayResponse::json(200, &json!({
+                        "actor": identity.actor,
+                        "role": identity.role.as_str(),
+                        "via": identity.via,
+                    })),
+                    Err(resp) => resp,
+                }
+            }
+            ("GET", "/admin/api/provider-presets")
+            | ("GET", "/admin/provider-presets") => {
+                if let Err(resp) = self.check_admin(method, headers) {
                     return resp;
                 }
-                self.handle_admin_virtual_keys(method, path, body)
+                GatewayResponse::json(200, &ingress_extras::provider_presets())
+            }
+            ("GET", "/admin/api/snapshot") | ("GET", "/admin/api/health") => {
+                if let Err(resp) = self.check_admin(method, headers) {
+                    return resp;
+                }
+                GatewayResponse::json(200, &self.routing_snapshot())
+            }
+            _ if path.starts_with("/admin/api/") => {
+                let identity = match self.check_admin(method, headers) {
+                    Ok(identity) => identity,
+                    Err(resp) => return resp,
+                };
+                let resp = self.handle_admin_api(method, path, query, body, &identity);
+                if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
+                    self.audit(
+                        &identity.actor,
+                        &format!("admin {method} {}", Self::path_template(path)),
+                        &format!("status={} via={}", resp.status, identity.via),
+                    );
+                }
+                resp
+            }
+            _ if path.starts_with("/admin/virtual-keys") => {
+                let identity = match self.check_admin(method, headers) {
+                    Ok(identity) => identity,
+                    Err(resp) => return resp,
+                };
+                let resp = self.handle_admin_virtual_keys(method, path, body);
+                if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
+                    self.audit(
+                        &identity.actor,
+                        &format!("admin {method} {}", Self::path_template(path)),
+                        &format!("status={} via={}", resp.status, identity.via),
+                    );
+                }
+                resp
             }
             _ => {
                 let mut e = GatewayError::new(ErrorKind::ModelNotFound,

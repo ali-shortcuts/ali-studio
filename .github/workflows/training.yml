@@ -1,0 +1,282 @@
+# unified v0.1 - Training wave 19: 6 shard runners + 1 merge runner.
+#
+# Prepared locally. NOT pushed by this lane: the parent applies it after
+# PR2 merges, together with the Rust contract binary below, to avoid a
+# workflow-file conflict. First GitHub run after that is the real proof;
+# nothing here is claimed proven on GitHub yet.
+#
+# Design (full rationale, counts, contract, gate: docs/training-workflow-wave19.md):
+#   - 7 jobs total: a 6-entry shard matrix (fail-fast off, so one red
+#     shard never cancels the other five machines) plus one merge /
+#     evaluate-gate job that needs all six.
+#   - Leave-one-fold-out sharding, stratified by section/mode/difficulty:
+#     fold i is shard i's validation slice, shard i trains on the other
+#     five folds (curriculum stages 1-4 cumulative), so every candidate
+#     sees every section and the six candidates share one seed/init.
+#     Deterministic assignment lives in scripts/training-shard.py; the
+#     Rust shard manifest must match it (verified identical, seed 42).
+#   - Training compute is pure Rust: cargo example `training_shard` in
+#     agent-training (plan|shard|merge|eval; implemented wave 19 and
+#     run end to end locally). No Python training, no external model,
+#     no secrets.
+#   - Each shard uploads its report + candidate weights as an artifact
+#     (14 days); the merge job downloads all six, verifies every
+#     candidate, evaluates their weight average as a diagnostic, and
+#     ships a full retrain on all folds as merged.weights (averaging
+#     measurably hurt locally: v10 0.9438 vs 0.9766 full-data). The
+#     script gate fails the run on missing shards, manifest drift,
+#     wrong merge method, or metric regression (v6/v7/v8 floors
+#     unchanged; merged-vs-mean-shard pooled v8+v10, max drop 0.03).
+#   - Weekly schedule + manual dispatch only; this workflow publishes
+#     nothing and pushes nothing. Merged weights stay an artifact for a
+#     human/coordinator decision, never auto-committed.
+#   - User-visible version is exactly two numbers: v0.1.
+
+name: Training
+
+"on":
+  schedule:
+    # Mondays 03:17 UTC (off the top of the hour; weekly is enough -
+    # training data only changes on commits, manual runs cover those).
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "full = train shards + merge gate; dry-run = plan/eval smoke only"
+        type: choice
+        options: [full, dry-run]
+        default: full
+      epochs:
+        description: "Curriculum epochs per shard candidate"
+        type: number
+        default: 14
+      seed:
+        description: "Fold assignment + brain init seed (must match across shards)"
+        type: number
+        default: 42
+
+permissions:
+  contents: read
+
+concurrency:
+  group: training-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "4"
+  UNIFIED_VERSION: v0.1
+  # Schedule runs have no inputs; defaults match the manual defaults.
+  TRAINING_MODE: ${{ inputs.mode || 'full' }}
+  TRAINING_EPOCHS: ${{ inputs.epochs || 14 }}
+  TRAINING_SEED: ${{ inputs.seed || 42 }}
+  TRAINING_FOLDS: "6"
+
+jobs:
+  shard:
+    name: Training shard fold ${{ matrix.fold }}/6
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fold: 0
+          - fold: 1
+          - fold: 2
+          - fold: 3
+          - fold: 4
+          - fold: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      # Registry/git shared by all training runners; target per fold so
+      # six concurrent cache saves never race on one key, with restore
+      # fallback to any sibling fold's target (same example binary).
+      - name: Cache cargo registry and git
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: linux-training-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-training-cargo-registry-
+
+      - name: Cache cargo target (this fold)
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: linux-training-fold-${{ matrix.fold }}-target-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/agent-training/Cargo.toml', 'crates/agent-brain/Cargo.toml') }}
+          restore-keys: |
+            linux-training-fold-${{ matrix.fold }}-target-${{ hashFiles('Cargo.lock') }}-
+            linux-training-fold-
+
+      - name: Deterministic fold plan + workflow self-check
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p training-out/shard
+          python3 scripts/training-shard.py check-workflow
+          python3 scripts/training-shard.py plan \
+            --folds "$TRAINING_FOLDS" --seed "$TRAINING_SEED" \
+            > training-out/shard/plan.json
+          python3 - <<'PY'
+          import json
+          plan = json.load(open("training-out/shard/plan.json"))
+          assert not plan["problems"], plan["problems"]
+          print(f"plan OK: {plan['routing_rows']} routing rows, "
+                f"{plan['eval_rows_total']} eval rows, "
+                f"validation per shard "
+                f"{[s['validation_rows'] for s in plan['shards']]}")
+          PY
+
+      - name: Dry-run shard (plan slice + existing eval_report example)
+        if: env.TRAINING_MODE == 'dry-run'
+        shell: bash
+        run: |
+          set -eu
+          python3 scripts/training-shard.py dry-run \
+            --folds "$TRAINING_FOLDS" --seed "$TRAINING_SEED" \
+            --out-dir training-out/dry-run
+          cp "training-out/dry-run/shard-${{ matrix.fold }}-report.json" \
+             training-out/shard/shard-report.json
+          cargo run --release --locked -p agent-training \
+            --example eval_report > training-out/shard/pack-eval.json
+          echo "dry-run shard ${{ matrix.fold }} OK (no training performed)"
+
+      - name: Train shard candidate (pure Rust contract example)
+        if: env.TRAINING_MODE == 'full'
+        shell: bash
+        run: |
+          set -eu
+          if [ ! -f crates/agent-training/examples/training_shard.rs ]; then
+            echo "FAIL: crates/agent-training/examples/training_shard.rs" >&2
+            echo "does not exist yet. Implement the command contract in" >&2
+            echo "docs/training-workflow-wave19.md (brain lane), or run" >&2
+            echo "this workflow with mode=dry-run until it lands." >&2
+            exit 1
+          fi
+          cargo run --release --locked -p agent-training \
+            --example training_shard -- shard \
+            --fold "${{ matrix.fold }}" \
+            --folds "$TRAINING_FOLDS" \
+            --seed "$TRAINING_SEED" \
+            --epochs "$TRAINING_EPOCHS" \
+            --out-dir training-out/shard
+          test -f training-out/shard/shard-report.json
+          test -f training-out/shard/candidate.weights
+          cat training-out/shard/shard-report.json
+
+      - name: Upload shard artifact (report + candidate weights)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: training-shard-${{ matrix.fold }}
+          path: training-out/shard
+          if-no-files-found: warn
+          retention-days: 14
+
+  merge:
+    name: Merge (full retrain) + evaluate gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: shard
+    # Run even if a shard failed, so the gate names exactly which fold
+    # is missing/regressed instead of the merge silently skipping.
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        if: env.TRAINING_MODE == 'full'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and git
+        if: env.TRAINING_MODE == 'full'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: linux-training-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-training-cargo-registry-
+
+      - name: Cache cargo target (merge)
+        if: env.TRAINING_MODE == 'full'
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: linux-training-merge-target-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/agent-training/Cargo.toml', 'crates/agent-brain/Cargo.toml') }}
+          restore-keys: |
+            linux-training-merge-target-${{ hashFiles('Cargo.lock') }}-
+            linux-training-fold-
+
+      - name: Download all shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: training-shard-*
+          path: training-in
+
+      - name: Dry-run merge check (six shard reports, manifests clean)
+        if: env.TRAINING_MODE == 'dry-run'
+        shell: bash
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import glob, json, sys
+          reports = {}
+          for path in glob.glob("training-in/**/shard-report.json", recursive=True):
+              report = json.load(open(path))
+              reports[report["fold"]] = report
+          if sorted(reports) != list(range(6)):
+              sys.exit(f"FAIL: dry-run folds present {sorted(reports)}, want 0..5")
+          bad = [f for f, r in reports.items() if r.get("problems")]
+          if bad:
+              sys.exit(f"FAIL: dry-run problems in folds {bad}")
+          print("dry-run merge OK: 6/6 shard reports, no plan problems, "
+                "no training performed, nothing merged")
+          PY
+
+      - name: Merge by full retrain + evaluate (pure Rust)
+        if: env.TRAINING_MODE == 'full'
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p training-out/merged
+          cargo run --release --locked -p agent-training \
+            --example training_shard -- merge \
+            --inputs training-in \
+            --folds "$TRAINING_FOLDS" \
+            --seed "$TRAINING_SEED" \
+            --epochs "$TRAINING_EPOCHS" \
+            --out-dir training-out/merged
+          test -f training-out/merged/merge-report.json
+          test -f training-out/merged/merged.weights
+          cat training-out/merged/merge-report.json
+
+      - name: Evaluate gate (completeness, manifests, metrics)
+        if: env.TRAINING_MODE == 'full'
+        shell: bash
+        run: |
+          set -eu
+          python3 scripts/training-shard.py gate \
+            --folds "$TRAINING_FOLDS" \
+            --seed "$TRAINING_SEED" \
+            --epochs "$TRAINING_EPOCHS" \
+            --shards-dir training-in \
+            --merge-report training-out/merged/merge-report.json
+
+      - name: Upload merged artifact (weights + reports, human decision)
+        if: always() && env.TRAINING_MODE == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: training-merged
+          path: training-out/merged
+          if-no-files-found: warn
+          retention-days: 30

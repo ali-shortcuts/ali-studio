@@ -20,11 +20,13 @@
 //! An individual tool can still refuse at runtime (missing ffmpeg or
 //! external tool, invalid input, unsupported option); that structured
 //! refusal is returned as-is, never disguised as success.
+pub mod agent_video;
 pub mod caption;
 pub mod catalog;
 pub mod ingest;
 pub mod native;
 pub mod native_ops;
+pub mod options;
 pub mod qc;
 pub mod recipes;
 pub mod studio_api;
@@ -41,7 +43,11 @@ pub mod studio_request;
 pub mod studio_subtitle;
 pub mod studio_tts;
 pub mod subtitle_pipeline;
+pub mod traceability;
+pub mod wave18;
+pub mod wave18_specs;
 pub mod wave16;
+pub mod wave19;
 
 use serde_json::{json, Value};
 
@@ -138,6 +144,9 @@ pub fn media_doctor() -> Value {
         "doctor": ali_studio::doctor::doctor_lines(),
         "native_tools": NATIVE_TOOLS,
         "native_note": "caption/loudness/scene-detect/silence-trim are native Rust over the system ffmpeg (no Python scripts/venvs); ingest orchestrates a user-installed yt-dlp only and refuses clearly when absent; subtitle-pipeline does cue reflow/CPS, gateway-or-Argos translation and atempo/duck/loudnorm dubbing (fa/ps first, no non-commercial defaults, missing tools refused clearly); remotion-render stays licence-gated",
+        "wave19": wave19::wave19_doctor(),
+        "agent_video": agent_video::agent_video_doctor(),
+        "options": options::options_summary(),
         "studio": {
             "templates": studio_gallery::gallery().len(),
             "caption_styles": studio_subtitle::all_caption_styles().len(),
@@ -171,6 +180,8 @@ pub fn media_doctor() -> Value {
                 "note": "wave16 adds native biquad EQ/de-ess/stereo width/true-peak approx/loudness range/waveform peaks/band energies/pitch/onsets/fade curves, image saturation/hue/vignette/histeq/Sobel/palette/smart-crop/border/tint, VTT+ASS caption parse/lint/audience profiles/drift fit/cue split, gif/bmp/jpeg/webp/flac/mp3/ogg header probe, 6 templates, 3 presets, 3 caption styles, 24 QC checks and 6 recipes (4 native + 2 render); true-peak and loudness figures are labelled approximations/estimates, codec encode/decode, libass rasterisation and speech stay labelled engines",
             },
         },
+        "traceability": traceability::traceability_summary(),
+        "wave18": wave18::wave18_summary(),
         "yt_dlp_present": native::find_on_path("yt-dlp").is_some(),
         "ffmpeg_present": native::find_on_path("ffmpeg").is_some(),
         "dispatch_note": "catalogue, doctor and per-tool dispatch are native in-process via ali_studio::mcp::dispatch_tool_blocking; individual tools may still refuse at runtime (missing ffmpeg/external tool, invalid input, unsupported option)"

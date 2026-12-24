@@ -114,3 +114,23 @@ Before/after: `routing_examples_wave15()` vs full set on
 `eval_tasks_v5()` (see examples/eval_report.rs). The brain-side
 sibling dataset and held-out v6 are documented in
 docs/agent-brain-wave16.md.
+
+## Wave 19 wide (training round 9)
+
+`scripts/generate_wave19_wide.py` first froze held-out eval v6
+(`data/eval_tasks_v6.json`, 70 tasks, 7/section, new topics),
+measured the pre-wide pack on it (route 0.9143, overall 0.9500),
+then added `data/routing_examples_wave19_wide.json`: 200 English
+rows (20/section; modes wide_specialist, wide_protocol,
+wide_recovery, wide_trajectory, wide_lawful, wide_args,
+wide_hard_negative, wide_safety, wide_clarify, wide_tool_route --
+2 each per section; refusal rows generic category labels only,
+wide_safety/wide_clarify ask-first). Pack total: **690 rows
+(630 English-only shipped)**, 69/section, 29 modes. After-wide
+on frozen v6: route **0.9429**, overall **0.9679** (fixture
+planner scope, not live-model proof). Normalised-disjoint from
+eval v1-v6 (crate tests). Full numbers:
+`docs/brain-training-wave19.md`. The training-workflow contract
+example `examples/training_shard.rs` (plan|shard|merge|eval)
+bridges this pack to the native brain; see
+`docs/training-workflow-wave19.md` and `docs/training/README.md`.

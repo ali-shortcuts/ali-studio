@@ -20,10 +20,17 @@
 //! over supplied records. Wave 16 converts 40 more in
 //! `depth16.rs` (`CONVERTED_TO_NATIVE_WAVE16`): core-engine
 //! planning/analysis, editing selection, editor-interop document
-//! authoring, animation timing/tween/sprite math. Everything
-//! needing a browser,
-//! network, account, stored state or pixel rendering stays here
-//! as an engine-driven descriptor.
+//! authoring, animation timing/tween/sprite math. Wave 17
+//! converts 15 more in `depth17.rs`
+//! (`CONVERTED_TO_NATIVE_WAVE17`) as summarized compatible
+//! equivalents: editor/animation document authoring and
+//! planning cores. Wave 18 converts the last 18 in
+//! `depth18.rs` (`CONVERTED_TO_NATIVE_WAVE18`): speech/render/
+//! gateway/website/news/scanner/telegram/core native cores over
+//! supplied data with explicit not-performed flags for the live
+//! engine step. No descriptor-only seed remains; the engine
+//! seed list below is kept so future seeds follow the same
+//! honest adapter pattern.
 //!
 //! The 179 media names and families mirror the real catalogue
 //! (`ali_studio::mcp::TOOL_NAMES` categorized by
@@ -32,22 +39,27 @@
 //! the coordinator can also enrich descriptions from
 //! `media_tools_catalogue()` at wiring time.
 
+use crate::behavior::behavior_skills;
 use crate::depth::{wave12_skills, CONVERTED_TO_NATIVE};
 use crate::depth13::{wave13_skills, CONVERTED_TO_NATIVE_WAVE13};
 use crate::depth14::{wave14_skills, CONVERTED_TO_NATIVE_WAVE14};
 use crate::depth15::{wave15_skills, CONVERTED_TO_NATIVE_WAVE15};
 use crate::depth16::{wave16_skills, CONVERTED_TO_NATIVE_WAVE16};
+use crate::depth17::{wave17_skills, CONVERTED_TO_NATIVE_WAVE17};
+use crate::depth18::{wave18_skills, CONVERTED_TO_NATIVE_WAVE18};
 use crate::variants13::variant_skills_wave13;
 use crate::variants14::variant_skills_wave14;
 use crate::variants15::variant_skills_wave15;
 
-/// True when a seed id was converted to native in waves 12-16.
+/// True when a seed id was converted to native in waves 12-18.
 fn is_converted(id: &str) -> bool {
     CONVERTED_TO_NATIVE.contains(&id)
         || CONVERTED_TO_NATIVE_WAVE13.contains(&id)
         || CONVERTED_TO_NATIVE_WAVE14.contains(&id)
         || CONVERTED_TO_NATIVE_WAVE15.contains(&id)
         || CONVERTED_TO_NATIVE_WAVE16.contains(&id)
+        || CONVERTED_TO_NATIVE_WAVE17.contains(&id)
+        || CONVERTED_TO_NATIVE_WAVE18.contains(&id)
 }
 use crate::native::native_skills;
 use crate::variants::variant_skills;
@@ -522,6 +534,15 @@ pub fn registry_with_adapters(adapters: &Adapters) -> Registry {
     registry
         .register_all(wave16_skills())
         .expect("wave-16 native skill ids are unique");
+    registry
+        .register_all(wave17_skills())
+        .expect("wave-17 native skill ids are unique");
+    registry
+        .register_all(wave18_skills())
+        .expect("wave-18 native skill ids are unique");
+    registry
+        .register_all(behavior_skills())
+        .expect("wave-19 behavior skill ids are unique");
     registry
         .register_all(engine_skills(adapters))
         .expect("engine seed ids are unique");

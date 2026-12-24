@@ -157,15 +157,15 @@ fn smart_local_end_to_end() {
     let measured = h.measured_ms.unwrap();
     assert!((3500..4500).contains(&measured), "reel {measured}ms");
 
-    // Filler removal en+fa, rendered.
+    // Filler removal en + transliterated fa, rendered (English-only product).
     let clean = d.join("clean.mp4");
     let words = vec![
         WordTiming { start_ms: 0, end_ms: 900, text: "Hello".into() },
         WordTiming { start_ms: 1000, end_ms: 1300, text: "um".into() },
         WordTiming { start_ms: 1400, end_ms: 2400, text: "world".into() },
-        WordTiming { start_ms: 8000, end_ms: 8900, text: "سلام".into() },
-        WordTiming { start_ms: 9000, end_ms: 9300, text: "ام".into() },
-        WordTiming { start_ms: 9400, end_ms: 10400, text: "دنیا".into() },
+        WordTiming { start_ms: 8000, end_ms: 8900, text: "salam".into() },
+        WordTiming { start_ms: 9000, end_ms: 9300, text: "am".into() },
+        WordTiming { start_ms: 9400, end_ms: 10400, text: "donya".into() },
     ];
     let f = filler_removal(&FillerRequest {
         source: src_s.clone(),
@@ -178,7 +178,7 @@ fn smart_local_end_to_end() {
     })
     .unwrap();
     assert_eq!(f.removed_fillers.len(), 2);
-    assert_eq!(f.cleaned_text, "Hello world سلام دنیا");
+    assert_eq!(f.cleaned_text, "Hello world salam donya");
     assert_eq!(f.verified, Some(true));
     assert!(f.kept_ms < 6_000, "kept {}ms of 12000", f.kept_ms);
 

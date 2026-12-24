@@ -1,0 +1,27 @@
+[package]
+name = "kernel-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embeddable, GUI-free bridge API between Ali Studio sections and the future Living Kernel: versioned traits, capability negotiation, plugin manifests, lifecycle, and MCP/JSON protocol types."
+readme = "README.md"
+
+# Pure Rust, synchronous, no async runtime and no GUI dependency, so the
+# crate can be embedded by a desktop binary, a headless service, a test
+# harness, or (later) the Living Kernel itself without dragging a stack in.
+[features]
+default = ["mcp", "manifest", "memory-inmemory"]
+# MCP / JSON-RPC 2.0 protocol types and the request dispatcher.
+mcp = []
+# Plugin manifest schema and validation.
+manifest = []
+# In-memory reference MemoryStore / event bus implementations.
+memory-inmemory = []
+# Adapters from unified-core types (Section, ToolDef). Off by default so a
+# standalone Living Kernel checkout can depend on this crate alone.
+unified-core = ["dep:unified-core"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+unified-core = { path = "../core", optional = true }

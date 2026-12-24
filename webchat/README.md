@@ -1,9 +1,10 @@
-# webchat — Unified app shell (v0.1, wave 15)
+# webchat — Unified app shell (v0.1, wave 19)
 
 Eight sections in one polished shell: **Chat, Console, Video Studio,
 Telegram, News, Scanner, Pipeline, Skills** (hash routes `#/chat` …
 `#/skills`). Full design-system / endpoint documentation:
-`docs/frontend-wave13.md`. Evidence: `evidence/wave15-frontend/`.
+`docs/frontend-wave18.md`. Evidence: `evidence/wave18-design/`
+(before/after screenshots + design audit).
 
 Static, fully self-contained web-chat UI for the unified native tool
 (CLI/Linux side). English only, LTR only. No CDN, no external fonts, no
@@ -104,6 +105,27 @@ tabs (Overview / Live & breakers / System — `/admin/live`,
 per tab), monitor-issue triage (`POST /admin/monitor/issues/status`),
 the Studio natural-request planner (`POST /admin/studio/plan` and
 `/plan/enqueue`), and skill detail (`GET /admin/skills/{id}`).
+
+## Agent behavior card (wave 19)
+
+The Live activity panel carries the Agent card, backed by the same
+persisted behavior store as the CLI (`unified goal …`,
+`unified behavior …`, `unified browser-use …`,
+`unified computer-use …`) and the MCP behavior tools, via the
+admin-token-gated `/admin/agent/*` routes: voice/text toggle (browser
+SpeechRecognition; unavailable browsers fail closed to text, never a
+fake transcript), Guide/Do segmented control (Guide annotates and
+dispatches nothing), overlay annotation + watch/approval/budget/
+takeover cards, Stop button and Esc-twice stop, cursor/action speed
+sliders, custom instructions, rebindable in-page shortcut, sensitive
+review and overlay/watch/Esc-twice toggles, usage budget meter with
+explicit Continue past a pause, live timeline polling, goal
+plan/run/status/resume (approve & resume)/cancel/schedule/takeover,
+and browser-use / computer-use probe, plan and typed-actions calls.
+Browser actions dispatch only into the one already-open tab (debug
+port required in Do mode); live desktop execution fails closed on the
+backend and the exact refusal is shown. Without the admin token the
+card stays local-only and says so.
 
 ## Honest limits
 

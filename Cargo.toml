@@ -15,6 +15,7 @@ members = [
   "crates/agent-brain",
   "crates/ali-studio",
   "crates/unified",
+  "crates/kernel-bridge",
 ]
 
 [workspace.package]

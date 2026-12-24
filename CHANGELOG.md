@@ -20,7 +20,7 @@ yet; this entry will be dated when **v0.1** is actually published.
   routing with failover and circuit breaker, incremental SSE streaming,
   HTTPS, per-install admin token, usage ledger (never prompt text).
   Upstream kinds: OpenAI-compatible, Anthropic, Ollama, Gemini, and
-  Azure OpenAI.
+  Azure OpenAI, Bedrock, and Vertex.
 - 🧠 **Orchestration** — task DAG, bounded agent pool, multi-layer
   verifier, provenance memory, checkpoint/resume, composed mission
   runner.
@@ -36,21 +36,33 @@ yet; this entry will be dated when **v0.1** is actually published.
   authentication, and ports, with labelled fixtures.
 - ✈️ **Telegram** — lawful Bot-API-only section: analytics, automation
   dry-run, anti-scam review queue, evidence-based Reporting Center.
-- 🧩 **Skills** — **12,227 skills** in the registry, **12,194 native**
-  Rust; the remaining 33 are labelled engine-driven.
+- 🧩 **Skills** — **12,233 skills** in the registry, **all 12,233
+  native** Rust, descriptor-only 0 (462 hand-written incl. 202
+  converted + 11,771 templated variants).
 - 🤖 **Agent brain** — native parametric router/planner trained in pure
   Rust on in-project synthetic data, no external model embedded;
-  **0.9767** section accuracy on the frozen synthetic held-out set
-  (n = 600).
+  **405,098 parameters**, **0.9766** section accuracy on the frozen
+  synthetic held-out v10 set (n = 640).
 - 🩺 **Bug monitor** — one `bugs.jsonl` for every section with
-  **65 capabilities**: redaction, issue grouping, audit verdicts,
+  **66 capabilities**: redaction, issue grouping, audit verdicts,
   metrics, and alerts.
 - 🖥️ **Embedded English web UI** — console, web chat, video studio,
   skills, and monitor screens served by the binary itself.
 - 📦 **Packaging** — Linux tarball with install/uninstall scripts and a
   Windows per-user setup; uninstall removes everything the tool created.
-- ✅ **1,588 workspace tests passing** at the wave 16 snapshot, plus an
+- ✅ **4,437 workspace tests passing, 0 failures, 14 ignored** at the
+  wave 19 snapshot (15 packages, sequential `-j1`), plus an
   English-only gate over shipped surfaces.
+- 📡 **Scanner suite** — clean-room discovery/TCP/UDP/service/HTTP/
+  TLS/DNS/subdomain/template suite with an IANA registry (144 assigned
+  IP protocols, 425 services) and one JSON schema; raw protocols are
+  permission-required and fail closed, never faked.
+- 🧑‍🤝‍🧑 **Specialist agents + section options** — 24-specialist roster
+  over the agent core, and typed option registries per section
+  (registry-only options are labelled, never claimed as working).
+- 🔌 **Kernel bridge** — versioned Living Kernel contract crate
+  (traits, manifests, lifecycle, MCP types); not yet wired into the
+  shipped binary.
 
 ### Known limitations in v0.1
 

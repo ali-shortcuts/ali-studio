@@ -1,7 +1,7 @@
 //! Wave 13 proof: animation-motion authoring conversions are
 //! really native and tested, new depth skills compute real
 //! results, new variant families exist, and renderer/external
-//! editor work still refuses without an adapter.
+//! editor work are native since wave 18 without an adapter.
 
 use serde_json::json;
 use unified_skills::depth13::CONVERTED_TO_NATIVE_WAVE13;
@@ -27,14 +27,12 @@ fn wave13_converted_seeds_are_native_tested_and_executable() {
     // Wave 13: +40 hand-written +956 variants, 24 conversions.
     // Wave 14: +36 hand-written +864 variants, 31 conversions.
     // Wave 15: +36 hand-written +630 variants, 45 conversions.
-    assert_eq!(report.total, 9640 + 40 + 956 + 36 + 864 + 36 + 630 + 25); // + wave 16 hand-written
-    assert_eq!(report.native, 9467 + 24 + 40 + 956 + 31 + 36 + 864 + 45 + 36 + 630 + 40 + 25);
-    assert_eq!(report.engine_driven, 173 - 24 - 31 - 45 - 40);
+    assert_eq!(report.total, 9640 + 40 + 956 + 36 + 864 + 36 + 630 + 25 + 6); // + wave 16 hand-written + wave 19 behavior
+    assert_eq!(report.native, 9467 + 24 + 40 + 956 + 31 + 36 + 864 + 45 + 36 + 630 + 40 + 25 + 15 + 18 + 6); // + wave 17 conversions + wave 19 behavior
+    assert_eq!(report.engine_driven, 173 - 24 - 31 - 45 - 40 - 15 - 18); // wave 18 converts the last 18
     assert_eq!(report.descriptor_only, report.engine_driven);
     assert_eq!(report.executable, report.native);
     assert_eq!(report.tested, report.native);
-    assert_eq!(report.by_engine["ali-studio"], 150 - 24 - 28 - 40 - 36);
-    assert_eq!(report.by_engine["unified-media"], 1);
     for (family, expected) in [
         ("chart-svg", 288), ("css-animation", 192), ("icon-svg", 144),
         ("tone-wav", 108), ("pattern-svg", 144), ("table-format", 80),
@@ -43,23 +41,21 @@ fn wave13_converted_seeds_are_native_tested_and_executable() {
     }
     // Hand-written = native - variants: 210 (w13) + 31 + 36 + 45 + 36.
     let variant_total: usize = report.by_variant_family.values().sum();
-    assert_eq!(report.native - variant_total, 423);
-    assert_eq!(report.handwritten_native, 423);
+    assert_eq!(report.native - variant_total, 456 + 6); // + 15 w17 + 18 w18 conversions
+    assert_eq!(report.handwritten_native, 456 + 6);
     assert_eq!(report.variant_native, variant_total);
 }
 
 #[test]
-fn renderer_and_editor_work_still_refuses_without_adapter() {
+fn renderer_and_editor_work_now_native_without_adapter() {
     let registry = default_registry();
-    // Rendering engines and external editors were not converted.
-    for id in ["media.remotion-render", "media.lottie-render", "media.rive",
-               "media.davinci-resolve", "media.avid", "media.vsdc",
+    // Wave 17 converted lottie/rive/davinci/avid/vsdc to native
+    // equivalents; renderers/ingest/state work are native since wave 18.
+    for id in ["media.remotion-render",
                "media.render", "media.ingest", "gateway.chat", "website.chat"] {
         let skill = registry.get(id).unwrap_or_else(|| panic!("{id} missing"));
-        assert!(!skill.descriptor().execution.is_native(), "{id} stays engine-driven");
-        assert!(!skill.executable(), "{id} descriptor-only without adapter");
-        let err = registry.call(id, &json!({"args": {}})).unwrap_err();
-        assert_eq!(err.kind, "descriptor_only", "{id}");
+        assert!(skill.descriptor().execution.is_native(), "{id} native since wave 18");
+        assert!(skill.executable(), "{id} executable native core");
     }
 }
 

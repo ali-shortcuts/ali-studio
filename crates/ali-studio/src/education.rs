@@ -172,9 +172,10 @@ fn html_escape(s: &str) -> String {
 pub fn worksheet_html(req: &EducationRequest) -> String {
     let title = if req.title.trim().is_empty() { "Worksheet" } else { &req.title };
     let mut h = String::new();
-    h.push_str("<!DOCTYPE html>\n<html lang=\"fa\" dir=\"auto\"><head><meta charset=\"utf-8\">\n");
+    h.push_str("<!DOCTYPE html>\n<html lang=\"en\" dir=\"auto\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light\">\n");
     h.push_str(&format!("<title>{}</title>\n", html_escape(title)));
-    h.push_str("<style>body{font-family:sans-serif;max-width:800px;margin:40px auto;padding:0 24px;line-height:1.7}h1{text-align:center}.subject{text-align:center;color:#555}.q{margin:28px 0}.opts{margin:8px 0 8px 24px}.line{border-bottom:1px solid #999;height:34px}.key{page-break-before:always}@media print{body{margin:0}}</style></head><body>\n");
+    // Printable worksheet stays light (paper), AA text on white.
+    h.push_str("<style>*{box-sizing:border-box}body{font-family:Inter,'Segoe UI',system-ui,-apple-system,Roboto,Arial,sans-serif;max-width:800px;margin:40px auto;padding:0 24px;line-height:1.7;color:#18203a;background:#fff}h1{text-align:center;letter-spacing:-.02em}.subject{text-align:center;color:#46537c}.q{margin:28px 0;padding:18px 20px;border:1px solid #a8b4d4;border-radius:14px}.opts{margin:8px 0 8px 24px}.box{display:inline-block;width:15px;height:15px;border:2px solid #46537c;border-radius:4px;vertical-align:-2px;margin-inline-end:8px}.line{border-bottom:1.5px solid #6d7ca6;height:34px}.key{page-break-before:always}.empty{color:#46537c;border:1.5px dashed #6d7ca6;border-radius:14px;padding:28px;text-align:center}@media print{body{margin:0}.q{border-color:#999}}@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}</style></head><body>\n");
     h.push_str(&format!("<h1>{}</h1>\n", html_escape(title)));
     if !req.subject.trim().is_empty() {
         h.push_str(&format!("<p class=\"subject\">{}</p>\n", html_escape(&req.subject)));
@@ -188,7 +189,7 @@ pub fn worksheet_html(req: &EducationRequest) -> String {
             h.push_str("<div class=\"opts\">\n");
             for (j, o) in q.options.iter().enumerate() {
                 let letter = (b'A' + (j as u8).min(25)) as char;
-                h.push_str(&format!("<p>☐ {letter}) {}</p>\n", html_escape(o)));
+                h.push_str(&format!("<p><span class=\"box\" aria-hidden=\"true\"></span>{letter}) {}</p>\n", html_escape(o)));
             }
             h.push_str("</div>\n");
         }
@@ -215,6 +216,9 @@ pub fn worksheet_html(req: &EducationRequest) -> String {
             ));
         }
         h.push_str("</ol>\n");
+    }
+    if req.questions.is_empty() && req.cards.is_empty() && req.chapters.is_empty() {
+        h.push_str("<p class=\"empty\">No questions, cards or chapters in this worksheet yet.</p>\n");
     }
     h.push_str("<div class=\"key\"><h2>Answer key</h2><ol>\n");
     for q in &req.questions {

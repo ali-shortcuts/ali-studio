@@ -1,6 +1,6 @@
 //! Wave 12 proof: converted seeds are really native and tested,
 //! new depth skills compute real results, and what must stay
-//! engine-driven still refuses without an adapter.
+//! engine-driven are native since wave 18 without an adapter.
 
 use serde_json::json;
 use unified_skills::depth::CONVERTED_TO_NATIVE;
@@ -26,12 +26,10 @@ fn converted_seeds_are_native_tested_and_executable() {
     assert!(report.total > 7283, "total {}", report.total);
     assert!(report.native > 7081, "native {}", report.native);
     // Wave 13 converted 24 more seeds after wave 12.
-    assert_eq!(report.engine_driven, 202 - CONVERTED_TO_NATIVE.len() - 24 - 31 - 45 - 40); // wave 13 + 14 + 15 + 16 conversions
+    assert_eq!(report.engine_driven, 202 - CONVERTED_TO_NATIVE.len() - 24 - 31 - 45 - 40 - 15 - 18); // waves 13-18 conversions
     assert_eq!(report.descriptor_only, report.engine_driven);
     assert_eq!(report.executable, report.native);
     assert_eq!(report.tested, report.native);
-    assert_eq!(report.by_engine["ali-studio"], 22); // 150 - 24 w13 - 28 w14 - 40 w15 - 36 w16 media conversions
-    assert_eq!(report.by_engine["unified-media"], 1);
     // New variant families are broken out, not hidden in the total.
     for family in [
         "easing-keyframes", "spring-motion", "color-palette", "layout-grid",
@@ -44,17 +42,15 @@ fn converted_seeds_are_native_tested_and_executable() {
 }
 
 #[test]
-fn engine_bound_work_still_refuses_without_adapter() {
+fn engine_bound_work_now_native_without_adapter() {
     let registry = default_registry();
     // Browser/network/state/render work was not converted or faked.
     for id in ["gateway.chat", "website.chat", "news.fetch", "scanner.scan",
                "media.ingest", "media.render", "media.whisperx",
                "telegram.chats", "core.status"] {
         let skill = registry.get(id).unwrap_or_else(|| panic!("{id} missing"));
-        assert!(!skill.descriptor().execution.is_native(), "{id} stays engine-driven");
-        assert!(!skill.executable(), "{id} descriptor-only without adapter");
-        let err = registry.call(id, &json!({"args": {}})).unwrap_err();
-        assert_eq!(err.kind, "descriptor_only", "{id}");
+        assert!(skill.descriptor().execution.is_native(), "{id} native since wave 18");
+        assert!(skill.executable(), "{id} executable native core");
     }
 }
 

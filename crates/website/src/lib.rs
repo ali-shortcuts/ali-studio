@@ -6,14 +6,21 @@
 //! gemma) are transferred verbatim from MaxRouter in [`maps`];
 //! deepseek is login-gated/structural there and fails closed here.
 pub mod accounts;
+pub mod browser_use;
 pub mod cdp_wire;
 pub mod companion_auth;
 pub mod companion_server;
+pub mod config;
+pub mod depth;
 pub mod drivers;
+pub mod identity;
 pub mod maps;
 pub mod model_display;
 pub mod one_browser;
+pub mod ops;
+pub mod options;
 pub mod snapshot;
+pub mod traceability;
 
 use drivers::{
     AgentLoopAction, AgentSiteStop, AgentToolDef, AgentToolLoop, CompletionTracker, Observation,

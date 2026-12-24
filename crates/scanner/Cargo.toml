@@ -8,3 +8,6 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unified-core = { path = "../core" }
+# Live HTTPS/DoH/DoT (wave 18): same rustls stack as news/telegram.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"

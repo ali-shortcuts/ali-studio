@@ -97,9 +97,9 @@ fn class_from_raw_code(code: i32, windows: bool) -> Option<NetErrorClass> {
         match code {
             10061 => C::Refused,          // WSAECONNREFUSED
             10060 => C::Timeout,          // WSAETIMEDOUT
-            10035 => C::WouldBlock,       // WSAEWOULDBLOCK
-            10051 | 10065 => C::Unreachable, // WSAENETUNREACH | WSAEHOSTUNREACH
-            10054 => C::Reset,            // WSAECONNRESET
+            10035 | 10036 | 10037 => C::WouldBlock, // WSAEWOULDBLOCK | WSAEINPROGRESS | WSAEALREADY
+            10050 | 10051 | 10064 | 10065 => C::Unreachable, // WSAENETDOWN | WSAENETUNREACH | WSAEHOSTDOWN | WSAEHOSTUNREACH
+            10052 | 10054 => C::Reset,    // WSAENETRESET | WSAECONNRESET
             10053 => C::Aborted,          // WSAECONNABORTED
             10058 => C::BrokenPipe,       // WSAESHUTDOWN (send after shutdown)
             10057 => C::NotConnected,     // WSAENOTCONN
@@ -112,11 +112,11 @@ fn class_from_raw_code(code: i32, windows: bool) -> Option<NetErrorClass> {
         match code {
             111 | 61 => C::Refused,       // ECONNREFUSED (Linux | macOS/BSD)
             110 | 60 => C::Timeout,       // ETIMEDOUT (Linux | macOS/BSD)
-            11 | 35 => C::WouldBlock,     // EAGAIN/EWOULDBLOCK (Linux | macOS/BSD)
-            101 | 113 | 51 | 65 => C::Unreachable, // ENETUNREACH/EHOSTUNREACH
-            104 | 54 => C::Reset,         // ECONNRESET
+            11 | 35 | 115 | 36 | 114 | 37 => C::WouldBlock, // EAGAIN/EWOULDBLOCK | EINPROGRESS | EALREADY
+            100 | 50 | 101 | 51 | 112 | 64 | 113 | 65 => C::Unreachable, // ENETDOWN/ENETUNREACH/EHOSTDOWN/EHOSTUNREACH
+            102 | 52 | 104 | 54 => C::Reset, // ENETRESET | ECONNRESET
             103 | 53 => C::Aborted,       // ECONNABORTED
-            32 => C::BrokenPipe,          // EPIPE
+            32 | 108 | 58 => C::BrokenPipe, // EPIPE | ESHUTDOWN
             107 | 57 => C::NotConnected,  // ENOTCONN
             98 | 48 => C::AddrInUse,      // EADDRINUSE
             99 | 49 => C::AddrNotAvailable, // EADDRNOTAVAIL
@@ -196,26 +196,69 @@ pub fn classify_error_text(text: &str) -> Option<NetErrorClass> {
     {
         return Some(C::Timeout);
     }
-    if lower.contains("would block") || lower.contains("temporarily unavailable") {
+    if lower.contains("would block")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("could not be completed immediately")
+        || lower.contains("operation now in progress")
+        || lower.contains("already in progress")
+    {
         return Some(C::WouldBlock);
     }
     if lower.contains("network is unreachable")
         || lower.contains("no route to host")
         || lower.contains("host is unreachable")
         || lower.contains("network unreachable")
+        || lower.contains("unreachable network")
+        || lower.contains("unreachable host")
+        || lower.contains("destination host was down")
+        || lower.contains("encountered a dead network")
     {
         return Some(C::Unreachable);
     }
-    if lower.contains("connection reset") || lower.contains("forcibly closed") {
+    if lower.contains("connection reset")
+        || lower.contains("forcibly closed")
+        || lower.contains("connection has been broken")
+    {
         return Some(C::Reset);
     }
     if lower.contains("connection aborted") || lower.contains("software caused connection abort") {
         return Some(C::Aborted);
     }
-    if lower.contains("broken pipe") {
+    if lower.contains("broken pipe") || lower.contains("already been shut down") {
         return Some(C::BrokenPipe);
     }
+    if lower.contains("socket is not connected")
+        || lower.contains("transport endpoint is not connected")
+    {
+        return Some(C::NotConnected);
+    }
+    if lower.contains("only one usage of each socket address")
+        || lower.contains("address already in use")
+    {
+        return Some(C::AddrInUse);
+    }
+    if lower.contains("requested address is not valid")
+        || lower.contains("cannot assign requested address")
+    {
+        return Some(C::AddrNotAvailable);
+    }
+    if lower.contains("forbidden by its access permissions")
+        || lower.contains("permission denied")
+    {
+        return Some(C::PermissionDenied);
+    }
     None
+}
+
+/// True when an error *string* is a deadline expiry on either
+/// platform — including the Windows `WSAETIMEDOUT` (os error
+/// 10060) phrasing, which contains neither "timed out" nor
+/// "timeout" ("…the connected party did not properly respond
+/// after a period of time…"). String classifiers must use this
+/// instead of hand-rolled `contains("timeout")` checks, which
+/// misfile every Windows timeout as a generic network error.
+pub fn is_timeout_error_text(text: &str) -> bool {
+    classify_error_text(text).is_some_and(|class| class.is_timeout_like())
 }
 
 /// Connect with a timeout, with identical semantics on every
@@ -499,6 +542,16 @@ mod tests {
         assert_eq!(class_from_raw_code(10065, true), Some(C::Unreachable));
         assert_eq!(class_from_raw_code(10054, true), Some(C::Reset));
         assert_eq!(class_from_raw_code(10053, true), Some(C::Aborted));
+        assert_eq!(class_from_raw_code(10036, true), Some(C::WouldBlock));
+        assert_eq!(class_from_raw_code(10037, true), Some(C::WouldBlock));
+        assert_eq!(class_from_raw_code(10050, true), Some(C::Unreachable));
+        assert_eq!(class_from_raw_code(10064, true), Some(C::Unreachable));
+        assert_eq!(class_from_raw_code(10052, true), Some(C::Reset));
+        assert_eq!(class_from_raw_code(10048, true), Some(C::AddrInUse));
+        assert_eq!(class_from_raw_code(10049, true), Some(C::AddrNotAvailable));
+        assert_eq!(class_from_raw_code(10057, true), Some(C::NotConnected));
+        assert_eq!(class_from_raw_code(10058, true), Some(C::BrokenPipe));
+        assert_eq!(class_from_raw_code(10013, true), Some(C::PermissionDenied));
         // Unix (Linux + macOS/BSD spellings).
         assert_eq!(class_from_raw_code(111, false), Some(C::Refused));
         assert_eq!(class_from_raw_code(61, false), Some(C::Refused));
@@ -546,6 +599,65 @@ mod tests {
             Some(C::WouldBlock)
         );
         assert_eq!(classify_error_text("dns example.af: no addresses"), None);
+        // Windows phrasings with the "(os error N)" suffix stripped
+        // by a wrapper: the phrase alone must still classify. The
+        // WSAETIMEDOUT sentence contains neither "timed out" nor
+        // "timeout" — the exact trap that filed a Windows DNS UDP
+        // recv deadline as a generic network error.
+        let wsaetimedout = "recv 127.0.0.1:53: A connection attempt failed because the \
+             connected party did not properly respond after a period of time, or \
+             established connection failed because connected host has failed to respond.";
+        assert_eq!(classify_error_text(wsaetimedout), Some(C::Timeout));
+        assert!(is_timeout_error_text(wsaetimedout));
+        assert!(is_timeout_error_text(&format!("{wsaetimedout} (os error 10060)")));
+        assert!(!is_timeout_error_text(
+            "No connection could be made because the target machine actively refused it. (os error 10061)"
+        ));
+        assert_eq!(
+            classify_error_text(
+                "A non-blocking socket operation could not be completed immediately."
+            ),
+            Some(C::WouldBlock)
+        );
+        assert_eq!(
+            classify_error_text("A socket operation was attempted to an unreachable network."),
+            Some(C::Unreachable)
+        );
+        assert_eq!(
+            classify_error_text("A socket operation was attempted to an unreachable host."),
+            Some(C::Unreachable)
+        );
+        assert_eq!(
+            classify_error_text(
+                "A socket operation failed because the destination host was down."
+            ),
+            Some(C::Unreachable)
+        );
+        assert_eq!(
+            classify_error_text(
+                "The connection has been broken due to keep-alive activity detecting \
+                 a failure while the operation was in progress."
+            ),
+            Some(C::Reset)
+        );
+        assert_eq!(
+            classify_error_text(
+                "Only one usage of each socket address (protocol/network address/port) \
+                 is normally permitted."
+            ),
+            Some(C::AddrInUse)
+        );
+        assert_eq!(
+            classify_error_text("The requested address is not valid in its context."),
+            Some(C::AddrNotAvailable)
+        );
+        assert_eq!(
+            classify_error_text(
+                "An attempt was made to access a socket in a way forbidden by its \
+                 access permissions."
+            ),
+            Some(C::PermissionDenied)
+        );
     }
 
     #[test]

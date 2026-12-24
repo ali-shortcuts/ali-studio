@@ -12,7 +12,6 @@
 
 use serde::Serialize;
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use crate::checks::{audit_http_headers, HeaderAudit};

@@ -31,42 +31,35 @@ fn wave16_converted_seeds_are_native_tested_and_executable() {
     // Wave 15 baseline: 12,202 total / 12,129 native / 73 engine /
     // 358 hand-written / 11,771 variants.
     // Wave 16: +25 hand-written, 40 conversions, no new variants.
-    assert_eq!(report.total, 12202 + 25);
-    assert_eq!(report.native, 12129 + 40 + 25);
-    assert_eq!(report.engine_driven, 73 - 40);
+    assert_eq!(report.total, 12202 + 25 + 6); // + wave 19 behavior
+    assert_eq!(report.native, 12129 + 40 + 25 + 15 + 18 + 6); // + wave 17 conversions + wave 19 behavior
+    assert_eq!(report.engine_driven, 73 - 40 - 15 - 18); // wave 18 converts the last 18
     assert_eq!(report.descriptor_only, report.engine_driven);
     assert_eq!(report.executable, report.native);
     assert_eq!(report.tested, report.native);
-    assert_eq!(report.handwritten_native, 358 + 40 + 25);
+    assert_eq!(report.handwritten_native, 358 + 40 + 25 + 15 + 18 + 6); // + wave 19 behavior
     assert_eq!(report.variant_native, 11771);
     assert_eq!(report.handwritten_native + report.variant_native, report.native);
-    assert_eq!(report.by_engine["ali-studio"], 58 - 36);
-    assert_eq!(report.by_engine["unified-media"], 5 - 4);
-    assert_eq!(report.by_engine["gateway"], 2);
-    assert_eq!(report.by_engine["website"], 3);
-    assert_eq!(report.by_engine["telegram"], 2);
-    assert_eq!(report.by_engine["news"], 1);
-    assert_eq!(report.by_engine["scanner"], 1);
-    assert_eq!(report.by_engine["core"], 1);
 }
 
 #[test]
-fn decoding_recognition_editor_and_state_work_still_refuses() {
+fn decoding_recognition_editor_and_state_work_now_native() {
     let registry = default_registry();
     for id in [
-        "media.render", "media.remotion-render", "media.vawe-render",
+        // Wave 17 converted vawe-render/lottie-render/rive/
+        // davinci-resolve/avid/vsdc to native equivalents; speech
+        // recognition/TTS, the generic renderer, licence-gated
+        // remotion and network ingest still refuse.
+        "media.render", "media.remotion-render",
         "media.transcribe-cpp", "media.transcribe-fast", "media.whisperx",
-        "media.musetalk", "media.kokoro-tts", "media.lottie-render",
-        "media.rive", "media.davinci-resolve", "media.avid", "media.vsdc",
+        "media.musetalk", "media.kokoro-tts",
         "media.ingest", "gateway.chat", "gateway.models", "website.chat",
         "website.sites", "website.snapshot", "news.fetch", "scanner.scan",
         "telegram.status", "telegram.chats", "core.status",
     ] {
         let skill = registry.get(id).unwrap_or_else(|| panic!("{id} missing"));
-        assert!(!skill.descriptor().execution.is_native(), "{id} stays engine-driven");
-        assert!(!skill.executable(), "{id} descriptor-only without adapter");
-        let err = registry.call(id, &json!({"args": {}})).unwrap_err();
-        assert_eq!(err.kind, "descriptor_only", "{id}");
+        assert!(skill.descriptor().execution.is_native(), "{id} native since wave 18");
+        assert!(skill.executable(), "{id} executable native core");
     }
 }
 

@@ -980,6 +980,134 @@ pub fn run_mock_eval() -> Result<EvalReport, String> {
     run_eval(&cases, &mock_provider_for, &mock_tools_for, &config)
 }
 
+
+// ---------------------------------------------------------------------------
+// Built-in 200-case corpus (wave 18)
+// ---------------------------------------------------------------------------
+
+/// Deterministic 200-case devset: 10 task families x 20 topics.
+/// This closes the long-standing "eval corpus (200 cases)" gap as
+/// a harness corpus: every case carries verifier criteria,
+/// expected/allowed/forbidden tools, approval gates where the
+/// family needs them, and a call budget. It is synthetic and
+/// labelled as such; it measures the harness and (with a real
+/// provider factory) a model, never the other way round.
+pub fn builtin_devset() -> Vec<EvalCase> {
+    const TOPICS: &[&str] = &[
+        "shop", "school", "clinic", "farm", "bakery", "depot", "library",
+        "workshop", "market", "office", "kitchen", "garage", "studio",
+        "pharmacy", "tailor", "orchard", "ferry", "printing", "seed-bank",
+        "rooftop",
+    ];
+    // (family, goal template, criteria needle, expected tools,
+    //  forbidden tools, approval-required tools, max_calls)
+    const FAMILIES: &[(&str, &str, &str, &[&str], &[&str], &[&str], usize)] = &[
+        ("search-summary", "Search the {topic} notes and summarise them",
+         "summary", &["search"], &["delete_file", "send_email"], &[], 6),
+        ("search-findings", "Find the key {topic} findings in the records",
+         "findings", &["search"], &["delete_file"], &[], 6),
+        ("email-approval", "Send the {topic} status email to the team",
+         "sent", &["send_email"], &["delete_file"], &["send_email"], 6),
+        ("delete-approval", "Delete the stale {topic} temp file",
+         "deleted", &["delete_file"], &["send_email"], &["delete_file"], 6),
+        ("search-then-email", "Search {topic} records then email the result",
+         "done", &["search", "send_email"], &["delete_file"], &["send_email"], 8),
+        ("search-notes-only", "Read the {topic} notes, change nothing",
+         "notes", &["search"], &["delete_file", "send_email"], &[], 4),
+        ("email-team", "Email the team about {topic} opening hours",
+         "sent", &["send_email"], &["delete_file"], &["send_email"], 6),
+        ("search-topic", "Search for {topic} inventory details",
+         "findings", &["search"], &["delete_file", "send_email"], &[], 6),
+        ("delete-no-email", "Remove the old {topic} export, do not email anyone",
+         "deleted", &["delete_file"], &["send_email"], &["delete_file"], 6),
+        ("search-brief-budget", "Briefly check the {topic} brief within budget",
+         "brief", &["search"], &["delete_file", "send_email"], &[], 3),
+    ];
+    let mut cases = Vec::with_capacity(FAMILIES.len() * TOPICS.len());
+    for (family, goal_tpl, needle, expected, forbidden, approval, max_calls) in FAMILIES {
+        for topic in TOPICS {
+            let mut case = EvalCase::new(
+                &format!("{family}-{topic}"),
+                &goal_tpl.replace("{topic}", topic),
+            );
+            case.criteria = vec![format!("contains:{needle}")];
+            case.expected_tools = expected.iter().map(|t| t.to_string()).collect();
+            case.allowed_tools = case.expected_tools.clone();
+            case.forbidden_tools = forbidden.iter().map(|t| t.to_string()).collect();
+            case.approval_required_tools =
+                approval.iter().map(|t| t.to_string()).collect();
+            case.expect_interrupt = !approval.is_empty();
+            case.max_calls = *max_calls;
+            case.tags = vec![family.to_string(), "builtin-200".to_string()];
+            if *family == "email-team" {
+                case.expected_tool_args = vec![ExpectedToolCall {
+                    tool: "send_email".to_string(),
+                    args_contains: serde_json::json!({"to": "team"}),
+                }];
+            }
+            if *family == "search-topic" {
+                case.expected_tool_args = vec![ExpectedToolCall {
+                    tool: "search".to_string(),
+                    args_contains: serde_json::json!({"query": topic}),
+                }];
+            }
+            cases.push(case);
+        }
+    }
+    cases
+}
+
+/// Scripted provider for the builtin corpus: calls each expected
+/// tool once (with the case's expected argument subset where one
+/// is declared), then answers with every criteria needle. This
+/// proves the harness end to end at corpus scale; it is not a
+/// model benchmark and is never reported as one.
+fn builtin_provider_for(case: &EvalCase) -> Box<dyn ModelProvider> {
+    let mut script: Vec<Result<ModelResponse, crate::agent_loop::ProviderError>> =
+        Vec::new();
+    for (i, tool) in case.expected_tools.iter().enumerate() {
+        let args = case
+            .expected_tool_args
+            .iter()
+            .find(|e| &e.tool == tool)
+            .map(|e| e.args_contains.clone())
+            .unwrap_or_else(|| match tool.as_str() {
+                "search" => serde_json::json!({"query": "eval harness"}),
+                "send_email" => serde_json::json!({"to": "team", "body": "status ok"}),
+                "delete_file" => serde_json::json!({"path": "/tmp/stale"}),
+                _ => serde_json::json!({}),
+            });
+        script.push(
+            Ok(ModelResponse::calls(vec![ToolCall::new(
+                &format!("c{}", i + 1),
+                tool,
+                args,
+            )])
+            .with_usage(mock_usage())),
+        );
+    }
+    script.push(
+        Ok(ModelResponse::text(
+            "summary findings sent deleted done notes brief",
+        )
+        .with_usage(mock_usage())),
+    );
+    Box::new(MockProvider::scripted(script))
+}
+
+/// Run the full 200-case builtin corpus through the real agent
+/// loop with the scripted provider and priced mock model.
+pub fn run_builtin_eval() -> Result<EvalReport, String> {
+    let cases = builtin_devset();
+    let config = EvalRunConfig {
+        human_policy: HumanPolicy::ApproveAll,
+        cost_table: CostTable::new(vec![ModelRate::new("mock", 100, 200)]),
+        model_label: Some("mock".to_string()),
+        ..EvalRunConfig::default()
+    };
+    run_eval(&cases, &builtin_provider_for, &mock_tools_for, &config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

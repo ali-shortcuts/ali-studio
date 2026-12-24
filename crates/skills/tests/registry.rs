@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use unified_skills::seed::{default_registry, make_video_pipeline, registry_with_adapters, Adapters, MEDIA_TOOLS};
 use unified_skills::{
-    dry_run, run_pipeline, validate_pipeline, ClosureAdapter, ClosureSkill, ExecutionKind,
+    dry_run, run_pipeline, validate_pipeline, ClosureAdapter, ClosureSkill, EngineSkill,
+    ExecutionKind,
     Pipeline, PipelineEdge, PipelineNode, Port, PortType, Registry, SearchFilter,
     SkillDescriptor, VecSink, SKILLS_VERSION,
 };
@@ -25,8 +26,10 @@ fn counts_are_honest_and_split_native_vs_engine() {
     assert_eq!(report.native, report.native_tested);
     assert_eq!(report.tested, report.native);
     assert_eq!(report.untested, report.engine_driven);
-    // No adapters bound: engine seeds are descriptor-only.
-    assert_eq!(report.descriptor_only, report.engine_driven);
+    // Wave 18: every seed converted; nothing descriptor-only.
+    assert_eq!(report.descriptor_only, 0);
+    assert_eq!(report.engine_driven, 0);
+    assert!(report.by_engine.is_empty());
     assert_eq!(report.executable, report.native);
     // Media catalogue seed is the real 179 + ingest + subtitle-pipeline.
     assert_eq!(MEDIA_TOOLS.len(), 179);
@@ -37,8 +40,6 @@ fn counts_are_honest_and_split_native_vs_engine() {
         .map(|(_, n)| n)
         .sum();
     assert!(media > 179, "media category includes native variants too: {media}");
-    assert_eq!(report.by_engine["ali-studio"], 22); // 175 - 25 w12 - 24 w13 - 28 w14 - 40 w15 - 36 w16 media conversions
-    assert_eq!(report.by_engine["unified-media"], 1); // only ingest left after wave 16
     // Thousands of native skills, and variants are broken out.
     assert!(report.native >= 3000, "native count {}", report.native);
     let variant_total: usize = report.by_variant_family.values().sum();
@@ -280,41 +281,83 @@ fn runner_stops_at_failure_without_dispatching_downstream() {
 
 #[test]
 fn engine_seeds_refuse_until_adapter_bound_then_route() {
-    // Unbound: descriptor-only refusal, never fake success.
+    // Wave 18 converted every seed, so the default registry has
+    // no descriptor-only skill and binding adapters changes no
+    // count (converted ids are filtered out of the seed list).
     let registry = default_registry();
-    let err = registry.call("media.render", &json!({"args": {}})).unwrap_err();
-    assert_eq!(err.kind, "descriptor_only");
-    assert!(!registry.get("gateway.chat").unwrap().executable());
-
-    // Bound: routes to the adapter with the section tool name and
-    // the args object; refusal from the section surfaces honestly.
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen_clone = seen.clone();
+    assert!(registry.get("media.render").unwrap().executable());
+    assert!(registry.get("gateway.chat").unwrap().executable());
     let adapters = Adapters {
-        media: Some(Arc::new(ClosureAdapter::new("unified-media", move |tool, args| {
-            seen_clone.lock().unwrap().push((tool.to_string(), args.clone()));
-            if tool == "render" {
-                Ok(json!({"status": "ok"}))
-            } else {
-                Err("missing ffmpeg".to_string())
-            }
+        media: Some(Arc::new(ClosureAdapter::new("unified-media", |_, _| {
+            Ok(json!({"status": "ok"}))
         }))),
         ..Default::default()
     };
-    let registry = registry_with_adapters(&adapters);
-    let report = registry.count_report();
-    assert_eq!(report.descriptor_only, report.engine_driven - 23); // 181 media seeds - 26 w12 - 24 w13 - 28 w14 - 40 w15 - 40 w16
-    let out = registry
-        .call("media.render", &json!({"args": {"preset": "web"}}))
+    let bound = registry_with_adapters(&adapters);
+    assert_eq!(bound.count_report().total, registry.count_report().total);
+    assert_eq!(bound.count_report().descriptor_only, 0);
+
+    // The adapter mechanism itself still refuses honestly for a
+    // future engine seed: unbound = descriptor_only, bound routes
+    // with the section tool name, section refusal = engine_refused.
+    let descriptor = SkillDescriptor {
+        id: "test.engine-seed".into(),
+        name: "Engine seed fixture".into(),
+        category: "test".into(),
+        description: "Adapter mechanism fixture.".into(),
+        inputs: vec![Port::req("args", PortType::Json, "args")],
+        outputs: vec![Port::req("result", PortType::Json, "result")],
+        tags: vec![],
+        version: SKILLS_VERSION.into(),
+        execution: ExecutionKind::EngineDriven { engine: "test".into() },
+        tested: false,
+        variant_family: None,
+        example_input: None,
+    };
+    let mut unbound = Registry::new();
+    unbound
+        .register(Arc::new(EngineSkill::new(descriptor.clone(), "render", None)))
+        .unwrap();
+    let err = unbound
+        .call("test.engine-seed", &json!({"args": {}}))
+        .unwrap_err();
+    assert_eq!(err.kind, "descriptor_only");
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+    let adapter = Arc::new(ClosureAdapter::new("test", move |tool, args| {
+        seen_clone.lock().unwrap().push((tool.to_string(), args.clone()));
+        if tool == "render" {
+            Ok(json!({"status": "ok"}))
+        } else {
+            Err("missing ffmpeg".to_string())
+        }
+    }));
+    let mut bound_reg = Registry::new();
+    bound_reg
+        .register(Arc::new(EngineSkill::new(
+            descriptor.clone(),
+            "render",
+            Some(adapter.clone()),
+        )))
+        .unwrap();
+    let out = bound_reg
+        .call("test.engine-seed", &json!({"args": {"preset": "web"}}))
         .unwrap();
     assert_eq!(out["result"]["status"], "ok");
     assert_eq!(seen.lock().unwrap()[0].0, "render");
-    // caption converted native in wave 16; ingest stays engine-driven.
-    let err = registry.call("media.ingest", &json!({"args": {}})).unwrap_err();
+    // Binding an adapter never makes the seed "tested" here.
+    assert!(!bound_reg.get("test.engine-seed").unwrap().descriptor().tested);
+
+    let mut refusing = Registry::new();
+    refusing
+        .register(Arc::new(EngineSkill::new(descriptor, "ingest", Some(adapter))))
+        .unwrap();
+    let err = refusing
+        .call("test.engine-seed", &json!({"args": {}}))
+        .unwrap_err();
     assert_eq!(err.kind, "engine_refused");
     assert!(err.message.contains("missing ffmpeg"));
-    // Binding an adapter never makes the seed "tested" here.
-    assert!(!registry.get("media.render").unwrap().descriptor().tested);
 }
 
 #[test]

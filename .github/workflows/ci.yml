@@ -7,8 +7,9 @@
 # Design (full rationale, counts and estimates: docs/ci-wave19.md):
 #   - exactly 5 jobs total: one matrix, five entries, fail-fast off so one
 #     red shard never cancels the other four machines.
-#   - every workspace package is tested exactly once per OS (14 Linux +
-#     14 Windows package slots); the linux-core shard re-checks that
+#   - every workspace package is tested exactly once per OS (15 Linux +
+#     15 Windows package slots, incl. wave-19 kernel-bridge); the
+#     linux-core shard re-checks that
 #     against crates/*/Cargo.toml on every run, so adding a crate without
 #     assigning it to a shard fails CI instead of silently dropping it.
 #   - ali-studio is 2,476 of 4,229 wave-18 tests (59%) and by far the
@@ -56,14 +57,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # --- Linux machine 1/3: core + orchestration + gateway ---
-          # 128 + 228 + 447 + 15 = 818 wave-18 tests. Runs the once-only
+          # --- Linux machine 1/3: core + orchestration + gateway + kernel-bridge ---
+          # 151 + 271 + 468 + 16 + 17 = 923 wave-19 tests. Runs the once-only
           # source guards.
           - shard: linux-core
             name: Linux core/orchestration/gateway
             os: linux
             runs-on: ubuntu-latest
-            packages: "unified-core unified-orchestration unified-gateway agent-training"
+            packages: "unified-core unified-orchestration unified-gateway agent-training kernel-bridge"
             guards: true
             package-build: false
             python: python3
@@ -71,7 +72,7 @@ jobs:
             build-jobs: "4"
             timeout-minutes: 60
           # --- Linux machine 2/3: website + sections + unified ---
-          # 293 + 144 + 113 + 112 + 96 + 35 + 11 + 70 = 874 tests.
+          # 316 + 165 + 126 + 126 + 108 + 38 + 15 + 74 = 968 tests.
           # Owns `unified`, so it also does the Linux release build.
           - shard: linux-sections
             name: Linux website/news/scanner/telegram/media/skills/brain/unified
@@ -85,7 +86,7 @@ jobs:
             build-jobs: "4"
             timeout-minutes: 60
           # --- Linux machine 3/3: ali-studio + engines (heaviest) ---
-          # 2,476 + 61 = 2,537 tests. Build jobs stay at 2: the media
+          # 2,478 + 68 = 2,546 tests. Build jobs stay at 2: the media
           # crate is huge and can OOM fully parallel in small runners.
           - shard: linux-studio
             name: Linux ali-studio/engines
@@ -99,8 +100,8 @@ jobs:
             build-jobs: "2"
             timeout-minutes: 90
           # --- Windows machine 1/2: core + all sections ---
-          # 128 + 447 + 228 + 293 + 144 + 113 + 112 + 96 + 35 + 15 + 11
-          # = 1,622 tests (everything except ali-studio/engines/unified).
+          # 151 + 468 + 271 + 316 + 165 + 126 + 126 + 108 + 38 + 16
+          # + 15 + 17 = 1,817 tests (all but ali-studio/engines/unified).
           # Does the Windows release build: it already compiles nearly
           # all of `unified`'s dependency tree, and it is far lighter
           # than the ali-studio shard.
@@ -108,7 +109,7 @@ jobs:
             name: Windows core/sections
             os: windows
             runs-on: windows-latest
-            packages: "unified-core unified-gateway unified-orchestration unified-website unified-news unified-scanner unified-media unified-telegram unified-skills agent-training agent-brain"
+            packages: "unified-core unified-gateway unified-orchestration unified-website unified-news unified-scanner unified-media unified-telegram unified-skills agent-training agent-brain kernel-bridge"
             guards: false
             package-build: true
             python: python
@@ -116,7 +117,7 @@ jobs:
             build-jobs: "4"
             timeout-minutes: 75
           # --- Windows machine 2/2: ali-studio + engines + unified ---
-          # 2,476 + 61 + 70 = 2,607 tests (heaviest, critical path).
+          # 2,478 + 68 + 74 = 2,620 tests (heaviest, critical path).
           # No release build here; windows-sections carries it.
           - shard: windows-studio
             name: Windows ali-studio/engines/unified

@@ -100,10 +100,26 @@ fn score(tasks: &[EvalTask], plans: &[FixturePlan]) -> Scores {
     }
 }
 
+/// What this harness measures, stated in every report so a score
+/// can never be quoted as live-model proof.
+pub const EVAL_SCOPE: &str =
+    "fixture planners (baseline vs pack retrieval) on held-out tasks; not a live model";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
+    /// Always [`EVAL_SCOPE`]: the numbers below measure fixture
+    /// planners, never a live gateway/website model.
+    #[serde(default)]
+    pub scope: String,
+    /// Always false from this harness. Live-model improvement is
+    /// proven only by measuring a real connected model on the
+    /// same held-out suite, which this crate does not do.
+    #[serde(default)]
+    pub live_model_proven: bool,
     pub before: Scores,
     pub after: Scores,
+    /// `id: expected X, got Y` only. Request text is deliberately
+    /// not copied into reports (it may be user text).
     pub misses_after: Vec<String>,
 }
 
@@ -112,7 +128,13 @@ pub fn run_eval(tasks: &[EvalTask], examples: &[RoutingExample]) -> EvalReport {
     let after_plans: Vec<_> = tasks.iter().map(|t| pack_plan(&t.request, examples)).collect();
     let misses_after = tasks.iter().zip(&after_plans)
         .filter(|(t, p)| t.expected_section != p.section)
-        .map(|(t, p)| format!("{}: expected {}, got {} ({})", t.id, t.expected_section, p.section, t.request))
+        .map(|(t, p)| format!("{}: expected {}, got {}", t.id, t.expected_section, p.section))
         .collect();
-    EvalReport { before: score(tasks, &before_plans), after: score(tasks, &after_plans), misses_after }
+    EvalReport {
+        scope: EVAL_SCOPE.to_string(),
+        live_model_proven: false,
+        before: score(tasks, &before_plans),
+        after: score(tasks, &after_plans),
+        misses_after,
+    }
 }

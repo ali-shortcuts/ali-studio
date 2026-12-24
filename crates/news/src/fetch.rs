@@ -581,7 +581,7 @@ fn connect_proxy_tcp(proxy: &ProxyConfig, deadline: Instant) -> Result<TcpStream
         .map_err(|e| format!("fetcher: proxy dns {}: {e}", proxy.host))?
         .collect();
     for addr in &addrs {
-        match unified_core::net::connect_timeout(addr, remaining) {
+        match TcpStream::connect_timeout(addr, remaining) {
             Ok(s) => {
                 s.set_timeouts(remaining);
                 return Ok(s);
@@ -856,7 +856,7 @@ fn fetch_url_inner(url: &str, opts: &FetchOptions) -> Result<FetchResponse, Stri
                     } else {
                         remaining
                     };
-                    match unified_core::net::connect_timeout(addr, slice.min(remaining)) {
+                    match TcpStream::connect_timeout(addr, slice.min(remaining)) {
                         Ok(stream) => {
                             tcp = Some(stream);
                             break;
@@ -1152,7 +1152,7 @@ pub fn is_retryable_error(err: &str) -> bool {
     match error_status(err) {
         Some(408) | Some(429) => true,
         Some(status) => status >= 500,
-        None => err.contains("timeout")
+        None => unified_core::net::is_timeout_error_text(err)
             || err.contains("truncated")
             || err.contains("malformed chunked")
             || err.contains("corrupt")

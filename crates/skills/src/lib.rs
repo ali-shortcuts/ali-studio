@@ -31,11 +31,14 @@
 //! kind / outcome / cause) from `crates/core/src/bug_monitor.rs`.
 //! Monitor events carry operation codes only, never input values.
 
+pub mod behavior;
 pub mod depth;
 pub mod depth13;
 pub mod depth14;
 pub mod depth15;
 pub mod depth16;
+pub mod depth17;
+pub mod depth18;
 pub mod native;
 pub mod seed;
 pub mod variants;
@@ -426,6 +429,17 @@ pub struct CountReport {
     /// Native templated-variant skills (sum of by_variant_family).
     #[serde(default)]
     pub variant_native: usize,
+    /// Hand-written native skills converted from engine-driven
+    /// seeds (tagged `converted-native`): a subset of
+    /// `handwritten_native`, named so reports can separate
+    /// originally-native code from converted pure-function cores.
+    #[serde(default)]
+    pub converted_native: usize,
+    /// Ids of the descriptor-only skills (adapter not bound), in
+    /// registration order. The count alone hid which skills refuse;
+    /// traceability reports name them.
+    #[serde(default)]
+    pub descriptor_only_ids: Vec<String>,
     pub by_category: BTreeMap<String, usize>,
     pub by_variant_family: BTreeMap<String, usize>,
     pub by_engine: BTreeMap<String, usize>,
@@ -440,6 +454,7 @@ impl CountReport {
             format!("executable now: {}", self.executable),
             format!("descriptor-only (adapter not bound): {}", self.descriptor_only),
             format!("hand-written native (incl. converted seeds): {}", self.handwritten_native),
+            format!("converted-native (subset of hand-written): {}", self.converted_native),
             format!("templated-variant native: {}", self.variant_native),
             format!("tested by this crate's suite: {}", self.tested),
             format!("not tested here: {}", self.untested),
@@ -491,6 +506,29 @@ impl Registry {
         }
         if d.name.trim().is_empty() || d.category.trim().is_empty() || d.description.trim().is_empty() {
             return Err(format!("skill '{}' needs name, category and description", d.id));
+        }
+        // Honesty guards (wave 17 traceability): `tested` is a claim
+        // this crate's suite executes the skill on its example
+        // input, so it requires that example; engine-driven seeds
+        // are proved by their owning section and must never claim
+        // it here, or the tested count would lie.
+        if d.tested && d.example_input.is_none() {
+            return Err(format!(
+                "skill '{}' claims tested but carries no example_input",
+                d.id
+            ));
+        }
+        if d.tested && !d.execution.is_native() {
+            return Err(format!(
+                "skill '{}' is engine-driven and cannot claim tested in this crate",
+                d.id
+            ));
+        }
+        if d.variant_family.is_some() && !d.execution.is_native() {
+            return Err(format!(
+                "skill '{}' is engine-driven but claims a variant family",
+                d.id
+            ));
         }
         for ports in [&d.inputs, &d.outputs] {
             let mut seen = HashSet::new();
@@ -615,6 +653,8 @@ impl Registry {
             native_tested: 0,
             handwritten_native: 0,
             variant_native: 0,
+            converted_native: 0,
+            descriptor_only_ids: Vec::new(),
             by_category: BTreeMap::new(),
             by_variant_family: BTreeMap::new(),
             by_engine: BTreeMap::new(),
@@ -632,6 +672,9 @@ impl Registry {
                     if d.tested {
                         report.native_tested += 1;
                     }
+                    if d.tags.iter().any(|t| t == "converted-native") {
+                        report.converted_native += 1;
+                    }
                 }
                 ExecutionKind::EngineDriven { engine } => {
                     report.engine_driven += 1;
@@ -642,6 +685,7 @@ impl Registry {
                 report.executable += 1;
             } else {
                 report.descriptor_only += 1;
+                report.descriptor_only_ids.push(d.id.clone());
             }
             if d.tested {
                 report.tested += 1;

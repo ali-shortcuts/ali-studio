@@ -37,6 +37,18 @@ pub enum RecordType {
     Mx,
     /// CNAME; values returned as target hostnames.
     Cname,
+    /// HTTPS (SVCB service binding, RFC 9460); parsed in `tls_depth`.
+    Https,
+    /// SVCB (generic service binding, RFC 9460).
+    Svcb,
+    /// NS (wave 19 dnsx-style suite); values are nameserver hostnames.
+    Ns,
+    /// SOA; value is "mname rname serial refresh retry expire minimum".
+    Soa,
+    /// SRV; value is "priority weight port target".
+    Srv,
+    /// CAA; value is "<flags> <tag> <value>".
+    Caa,
 }
 
 impl RecordType {
@@ -47,6 +59,12 @@ impl RecordType {
             RecordType::Txt => 16,
             RecordType::Mx => 15,
             RecordType::Cname => 5,
+            RecordType::Https => 65,
+            RecordType::Svcb => 64,
+            RecordType::Ns => 2,
+            RecordType::Soa => 6,
+            RecordType::Srv => 33,
+            RecordType::Caa => 257,
         }
     }
     pub fn label(self) -> &'static str {
@@ -56,13 +74,19 @@ impl RecordType {
             RecordType::Txt => "TXT",
             RecordType::Mx => "MX",
             RecordType::Cname => "CNAME",
+            RecordType::Https => "HTTPS",
+            RecordType::Svcb => "SVCB",
+            RecordType::Ns => "NS",
+            RecordType::Soa => "SOA",
+            RecordType::Srv => "SRV",
+            RecordType::Caa => "CAA",
         }
     }
 }
 
 /// Decode a (possibly compressed) DNS name at `pos`; bounded jumps so a
 /// malicious packet cannot loop the parser.
-fn decode_name(data: &[u8], mut pos: usize) -> Result<String, String> {
+pub(crate) fn decode_name(data: &[u8], mut pos: usize) -> Result<String, String> {
     let mut labels = Vec::new();
     let mut jumps = 0usize;
     loop {
@@ -151,7 +175,7 @@ pub fn build_query(host: &str, record: RecordType, id: u16) -> Result<Vec<u8>, S
     Ok(packet)
 }
 
-fn skip_name(data: &[u8], mut pos: usize) -> Result<usize, String> {
+pub(crate) fn skip_name(data: &[u8], mut pos: usize) -> Result<usize, String> {
     loop {
         let len = *data.get(pos).ok_or("dns: truncated name")? as usize;
         if len == 0 {
@@ -250,6 +274,55 @@ pub fn parse_answers(
             (RecordType::Cname, 5, _) => {
                 addresses.push(decode_name(data, rdata)?);
             }
+            (RecordType::Ns, 2, _) => {
+                addresses.push(decode_name(data, rdata)?);
+            }
+            (RecordType::Soa, 6, _) => {
+                let mname = decode_name(data, rdata)?;
+                // rname follows mname; walk wire labels (compression
+                // pointer ends a name in 2 bytes).
+                let mut at = rdata;
+                loop {
+                    let len = *data.get(at).ok_or("dns: truncated SOA mname")? as usize;
+                    if len == 0 { at += 1; break; }
+                    if len & 0xC0 == 0xC0 { at += 2; break; }
+                    at += 1 + len;
+                }
+                let rname = decode_name(data, at)?;
+                let mut nums_at = at;
+                loop {
+                    let len = *data.get(nums_at).ok_or("dns: truncated SOA rname")? as usize;
+                    if len == 0 { nums_at += 1; break; }
+                    if len & 0xC0 == 0xC0 { nums_at += 2; break; }
+                    nums_at += 1 + len;
+                }
+                if nums_at + 20 > rdata + rdlen {
+                    return Err("dns: truncated SOA numbers".into());
+                }
+                let num = |i: usize| u32::from_be_bytes([
+                    data[nums_at + i * 4], data[nums_at + i * 4 + 1],
+                    data[nums_at + i * 4 + 2], data[nums_at + i * 4 + 3]]);
+                addresses.push(format!(
+                    "{mname} {rname} {} {} {} {} {}",
+                    num(0), num(1), num(2), num(3), num(4)));
+            }
+            (RecordType::Srv, 33, _) if rdlen >= 7 => {
+                let u16at = |i: usize| u16::from_be_bytes([data[rdata + i], data[rdata + i + 1]]);
+                addresses.push(format!(
+                    "{} {} {} {}",
+                    u16at(0), u16at(2), u16at(4), decode_name(data, rdata + 6)?));
+            }
+            (RecordType::Caa, 257, _) if rdlen >= 2 => {
+                let flags = data[rdata];
+                let tag_len = data[rdata + 1] as usize;
+                if rdata + 2 + tag_len > rdata + rdlen {
+                    return Err("dns: truncated CAA tag".into());
+                }
+                let tag = String::from_utf8_lossy(&data[rdata + 2..rdata + 2 + tag_len]);
+                let value = String::from_utf8_lossy(
+                    &data[rdata + 2 + tag_len..rdata + rdlen]);
+                addresses.push(format!("{flags} {tag} {value}"));
+            }
             _ => {}
         }
         pos = rdata + rdlen;
@@ -259,7 +332,7 @@ pub fn parse_answers(
     Ok((addresses, truncated))
 }
 
-fn query_id() -> u16 {
+pub(crate) fn query_id() -> u16 {
     // No RNG dependency: mix time and pid. The id only has to match the
     // response on this socket, it is not a security token.
     let nanos = std::time::SystemTime::now()

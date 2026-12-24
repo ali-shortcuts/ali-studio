@@ -105,12 +105,12 @@ fn social_end_to_end() {
     r.srt_path = Some(srt.to_string_lossy().into_owned());
     assert!(run_social(&r).is_err());
 
-    // Hook (fa template) + progress bar.
+    // Hook (question template, ASCII punctuation) + progress bar.
     let mut r = req("hook", &src, &d.join("hook.mp4"));
     r.text = "این ترفند تدوین".into();
     r.template = "question".into();
     let res = run_social(&r).unwrap();
-    assert!(res.verified && res.notes[0].contains("؟"));
+    assert!(res.verified && res.notes[0].contains("?"), "{:?}", res.notes);
     let res = run_social(&req("progress-bar", &src, &d.join("progress.mp4"))).unwrap();
     assert!(res.verified);
 

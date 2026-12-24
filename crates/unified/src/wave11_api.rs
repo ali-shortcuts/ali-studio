@@ -60,6 +60,26 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("/api/v1/telegram/review-queue", "api_telegram_review_queue", "telegram"),
     ("/api/v1/news/headlines", "api_news_headlines", "news"),
     ("/api/v1/news/search", "api_news_search", "news"),
+    // Wave 17: news public/admin handlers wired read-only behind the
+    // same admin-token gate (the gateway owns /v1/*, so the news
+    // contract shapes ride the screen-API namespace, not a public
+    // unauthenticated /v1/news/*). {id} templates match one segment.
+    ("/api/v1/news/home", "api_news_home", "news"),
+    ("/api/v1/news/articles", "api_news_articles", "news"),
+    ("/api/v1/news/articles/{id}", "api_news_article", "news"),
+    ("/api/v1/news/articles/{id}/related", "api_news_article_related", "news"),
+    ("/api/v1/news/categories", "api_news_categories", "news"),
+    ("/api/v1/news/provinces", "api_news_provinces", "news"),
+    ("/api/v1/news/provinces/{id}/articles", "api_news_province_articles", "news"),
+    ("/api/v1/news/sources", "api_news_sources", "news"),
+    ("/api/v1/news/sources/{id}", "api_news_source", "news"),
+    ("/api/v1/news/clusters/{id}", "api_news_cluster", "news"),
+    ("/api/v1/news/trending", "api_news_trending", "news"),
+    ("/api/v1/news/notifications", "api_news_notifications", "news"),
+    ("/api/v1/news/dashboard", "api_news_dashboard", "news"),
+    ("/api/v1/news/reference", "api_news_reference", "news"),
+    ("/api/v1/news/feeds", "api_news_feeds", "news"),
+    ("/api/v1/news/activation", "api_news_activation", "news"),
     ("/api/v1/scanner/checks", "api_scanner_checks", "scanner"),
     ("/api/v1/scanner/last-report", "api_scanner_last_report", "scanner"),
     ("/api/v1/studio/projects", "api_studio_projects", "studio"),
@@ -80,7 +100,7 @@ pub(crate) fn route_template(path: &str) -> Option<&'static str> {
     }
     ROUTES
         .iter()
-        .find(|(p, _, _)| *p == path)
+        .find(|(p, _, _)| route_matches(p, path))
         .map(|(p, _, _)| *p)
         .or(Some("/api/v1/<unknown>"))
 }
@@ -89,7 +109,7 @@ pub(crate) fn route_template(path: &str) -> Option<&'static str> {
 pub(crate) fn monitor_taxonomy(path: &str) -> (&'static str, Section, EventKind) {
     let op = ROUTES
         .iter()
-        .find(|(p, _, _)| *p == path)
+        .find(|(p, _, _)| route_matches(p, path))
         .map(|(_, op, _)| *op)
         .unwrap_or("api_unknown_route");
     let (section, kind) = if path.starts_with("/api/v1/telegram/") {
@@ -107,6 +127,34 @@ pub(crate) fn monitor_taxonomy(path: &str) -> (&'static str, Section, EventKind)
         (Section::Gateway, EventKind::Gateway)
     };
     (op, section, kind)
+}
+
+/// Route-template match: exact, or a `{id}` segment matching exactly
+/// one non-empty path segment (never recorded anywhere).
+fn route_matches(template: &str, path: &str) -> bool {
+    if !template.contains("{id}") {
+        return template == path;
+    }
+    let mut t = template.split('/');
+    let mut p = path.split('/');
+    loop {
+        match (t.next(), p.next()) {
+            (None, None) => return true,
+            (Some("{id}"), Some(seg)) if !seg.is_empty() => {}
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
+/// The `{id}` segment of a matched template path, percent-decoded.
+fn route_id(template: &str, path: &str) -> Option<String> {
+    template
+        .split('/')
+        .zip(path.split('/'))
+        .find(|(t, _)| *t == "{id}")
+        .and_then(|(_, seg)| pct_decode(seg))
+        .filter(|id| !id.is_empty() && id.chars().count() <= 200)
 }
 
 // --- envelope -------------------------------------------------------------
@@ -589,6 +637,266 @@ fn news_page(
     )
 }
 
+
+/// Map a news handler result into the screen-API envelope. The
+/// handler's own status/code are preserved; its message names at
+/// most an id the caller supplied.
+fn news_result(result: Result<Value, unified_news::api::ApiError>) -> HttpReply {
+    match result {
+        Ok(v) => ok(v),
+        Err(e) => error_reply(e.status, e.code, &e.message),
+    }
+}
+
+fn news_bool(query: &str, key: &str) -> Result<bool, HttpReply> {
+    match param(query, key).as_deref() {
+        None | Some("") | Some("0") | Some("false") => Ok(false),
+        Some("1") | Some("true") => Ok(true),
+        Some(_) => Err(error_reply(
+            400,
+            "INVALID_QUERY",
+            "boolean query parameters accept 1/true or 0/false",
+        )),
+    }
+}
+
+fn news_language(query: &str) -> Result<Option<String>, HttpReply> {
+    let language = param(query, "language").filter(|s| !s.is_empty());
+    if let Some(l) = &language {
+        if !["fa", "ps", "en"].contains(&l.as_str()) {
+            return Err(error_reply(
+                400,
+                "INVALID_QUERY",
+                "language must be one of: fa, ps, en",
+            ));
+        }
+    }
+    Ok(language)
+}
+
+/// Wave-17 news routes: the pure public/admin handlers from
+/// `unified_news::{api,admin}` over the cached local store and the
+/// bundled vetted feed pack. Read-only; mutations (feed CRUD, push
+/// send, editorial writes, auth sessions) stay unwired until a
+/// persisted operator pack + user store exist — see
+/// docs/traceability-index.md. Returns None for non-news paths.
+fn news_route(
+    path: &str,
+    query: &str,
+    cfg: &Config,
+    admin: &AdminState,
+) -> Option<HttpReply> {
+    use unified_news::{admin as news_admin, api as news_api, bundled};
+    if !path.starts_with("/api/v1/news/") {
+        return None;
+    }
+    let page = match parse_page(query) {
+        Ok(p) => p,
+        Err(r) => return Some(r),
+    };
+    // Categories/reference shapes need no store read for categories.
+    if path == "/api/v1/news/categories" {
+        return Some(ok(news_api::categories()));
+    }
+    let db = match news_db(admin) {
+        Ok(db) => db,
+        Err(r) => return Some(r),
+    };
+    let reply = match path {
+        "/api/v1/news/home" => {
+            let language = match news_language(query) {
+                Ok(l) => l,
+                Err(r) => return Some(r),
+            };
+            let topics: Vec<String> = param(query, "topics")
+                .map(|t| {
+                    t.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty() && x.chars().count() <= 64)
+                        .take(8)
+                        .collect()
+                })
+                .unwrap_or_default();
+            ok(news_api::home_with_topics(
+                &db,
+                param(query, "province").filter(|s| !s.is_empty()).as_deref(),
+                language.as_deref(),
+                &topics,
+            ))
+        }
+        "/api/v1/news/articles" => {
+            let (breaking, featured, has_image) = match (
+                news_bool(query, "breaking"),
+                news_bool(query, "featured"),
+                news_bool(query, "has_image"),
+            ) {
+                (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+                (Err(r), _, _) | (_, Err(r), _) | (_, _, Err(r)) => return Some(r),
+            };
+            let sort = match param(query, "sort").as_deref() {
+                None | Some("") | Some("newest") => {
+                    unified_news::store::QuerySort::Newest
+                }
+                Some("oldest") => unified_news::store::QuerySort::Oldest,
+                Some("relevance") => unified_news::store::QuerySort::Relevance,
+                Some(_) => {
+                    return Some(error_reply(
+                        400,
+                        "INVALID_QUERY",
+                        "sort must be one of: newest, oldest, relevance",
+                    ))
+                }
+            };
+            let q = param(query, "q").filter(|s| !s.trim().is_empty());
+            if q.as_deref().is_some_and(|t| t.chars().count() > 200) {
+                return Some(error_reply(
+                    400,
+                    "INVALID_QUERY",
+                    "q must be at most 200 characters",
+                ));
+            }
+            news_result(news_api::list_articles(
+                &db,
+                &unified_news::store::ArticleQuery {
+                    category_id: param(query, "category").filter(|s| !s.is_empty()),
+                    province_id: param(query, "province").filter(|s| !s.is_empty()),
+                    source_id: param(query, "source").filter(|s| !s.is_empty()),
+                    language: match news_language(query) {
+                        Ok(l) => l,
+                        Err(r) => return Some(r),
+                    },
+                    search: q,
+                    breaking_only: breaking,
+                    has_image_only: has_image,
+                    featured_only: featured,
+                    sort,
+                    limit: page.limit.min(100),
+                    cursor: param(query, "cursor").filter(|s| !s.is_empty()),
+                    ..Default::default()
+                },
+            ))
+        }
+        "/api/v1/news/provinces" => ok(news_api::provinces(&db)),
+        "/api/v1/news/sources" => {
+            let mut v = news_admin::sources_registry(&db, &bundled::bundled_pack());
+            v["source_pack"] = json!("bundled vetted pack (operator pack persistence not wired yet)");
+            ok(v)
+        }
+        "/api/v1/news/trending" => {
+            let window = match param(query, "window_hours")
+                .or_else(|| param(query, "window"))
+            {
+                None => 24,
+                Some(v) => match v.parse::<u32>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return Some(error_reply(
+                            400,
+                            "INVALID_QUERY",
+                            "window_hours must be an integer 1..=168",
+                        ))
+                    }
+                },
+            };
+            news_result(news_api::trending(
+                &db,
+                window,
+                page.limit,
+                unified_core::now_ms(),
+            ))
+        }
+        "/api/v1/news/notifications" => {
+            let since = match param(query, "since_ms") {
+                None => 0,
+                Some(v) => match v.parse::<u128>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return Some(error_reply(
+                            400,
+                            "INVALID_QUERY",
+                            "since_ms must be a non-negative integer",
+                        ))
+                    }
+                },
+            };
+            ok(news_api::notifications(&db, since, page.limit))
+        }
+        "/api/v1/news/dashboard" => {
+            // No persisted feed states / import history / push ledger
+            // yet: empty inputs, stated in the payload, never invented.
+            let mut v = news_admin::dashboard(
+                &db,
+                &bundled::bundled_pack(),
+                &[],
+                &news_admin::ImportHistory::new(),
+                &news_admin::PushLedger::new(),
+                unified_core::now_ms(),
+            );
+            v["feeds_configured"] = json!(cfg.news_feeds.len());
+            v["note"] = json!("feed health states, import history and push ledger are not persisted yet; their dashboard blocks are empty, article counts are from the local store");
+            ok(v)
+        }
+        "/api/v1/news/reference" => ok(news_admin::reference(&db)),
+        "/api/v1/news/feeds" => ok(news_admin::list_feeds(
+            &bundled::bundled_pack(),
+            &[],
+            param(query, "q").filter(|s| !s.is_empty()).as_deref(),
+            param(query, "health").filter(|s| !s.is_empty()).as_deref(),
+            param(query, "sourceType").filter(|s| !s.is_empty()).as_deref(),
+            param(query, "language").filter(|s| !s.is_empty()).as_deref(),
+            param(query, "categoryKey").filter(|s| !s.is_empty()).as_deref(),
+            page.limit,
+            page.offset,
+        )),
+        "/api/v1/news/activation" => match param(query, "wave") {
+            None => ok(news_admin::activation_waves(&bundled::bundled_pack())),
+            Some(v) => match v.parse::<u8>() {
+                Ok(wave) => {
+                    news_result(news_admin::activation_plan(&bundled::bundled_pack(), wave))
+                }
+                Err(_) => error_reply(400, "INVALID_QUERY", "wave must be 1..=4"),
+            },
+        },
+        _ if route_matches("/api/v1/news/articles/{id}/related", path) => {
+            match route_id("/api/v1/news/articles/{id}/related", path) {
+                Some(id) => news_result(news_api::related_articles(&db, &id, page.limit)),
+                None => error_reply(400, "INVALID_QUERY", "article id is required"),
+            }
+        }
+        _ if route_matches("/api/v1/news/articles/{id}", path) => {
+            match route_id("/api/v1/news/articles/{id}", path) {
+                Some(id) => news_result(news_api::get_article(&db, &id)),
+                None => error_reply(400, "INVALID_QUERY", "article id is required"),
+            }
+        }
+        _ if route_matches("/api/v1/news/provinces/{id}/articles", path) => {
+            match route_id("/api/v1/news/provinces/{id}/articles", path) {
+                Some(id) => news_result(news_api::province_articles(
+                    &db,
+                    &id,
+                    param(query, "cursor").filter(|s| !s.is_empty()),
+                    page.limit.min(100),
+                )),
+                None => error_reply(400, "INVALID_QUERY", "province id is required"),
+            }
+        }
+        _ if route_matches("/api/v1/news/sources/{id}", path) => {
+            match route_id("/api/v1/news/sources/{id}", path) {
+                Some(id) => news_result(news_api::source_by_id(&db, &id)),
+                None => error_reply(400, "INVALID_QUERY", "source id is required"),
+            }
+        }
+        _ if route_matches("/api/v1/news/clusters/{id}", path) => {
+            match route_id("/api/v1/news/clusters/{id}", path) {
+                Some(id) => news_result(news_api::cluster_articles(&db, &id)),
+                None => error_reply(400, "INVALID_QUERY", "cluster id is required"),
+            }
+        }
+        _ => return None,
+    };
+    Some(reply)
+}
+
 // --- studio / scanner / orchestration state --------------------------------
 
 fn studio_projects(admin: &AdminState) -> (Vec<Value>, usize, bool) {
@@ -1040,6 +1348,10 @@ fn route_inner(
         }
         "/api/v1/news/headlines" => news_page(admin, cfg, query, false),
         "/api/v1/news/search" => news_page(admin, cfg, query, true),
+        _ if path.starts_with("/api/v1/news/") => match news_route(path, query, cfg, admin) {
+            Some(reply) => reply,
+            None => error_reply(404, "NO_API_ROUTE", "no such API route; index: GET /api/v1"),
+        },
         "/api/v1/scanner/checks" => {
             let page = match page(query) { Ok(p) => p, Err(r) => return r };
             let category = param(query, "category").filter(|s| !s.is_empty());
@@ -1096,6 +1408,10 @@ fn route_inner(
                 .collect();
             ok_page(items, &page, total, json!({
                 "catalog_total": static_counts().scanner_checks,
+                "suite_schema": "unified-scanner-suite/1",
+                "registry_coverage": unified_scanner::registry::registry_coverage(),
+                "options": unified_scanner::suite::options_inventory(),
+                "agent_scenarios": unified_scanner::suite::agent_tool_scenarios(),
             }))
         }
         "/api/v1/scanner/last-report" => {
@@ -1312,11 +1628,34 @@ mod tests {
     }
 
     #[test]
+    fn wave17_news_route_templates_and_taxonomy() {
+        assert!(route_matches("/api/v1/news/articles/{id}", "/api/v1/news/articles/abc"));
+        assert!(!route_matches("/api/v1/news/articles/{id}", "/api/v1/news/articles/"));
+        assert!(!route_matches(
+            "/api/v1/news/articles/{id}",
+            "/api/v1/news/articles/abc/related"
+        ));
+        assert_eq!(
+            route_template("/api/v1/news/articles/abc"),
+            Some("/api/v1/news/articles/{id}")
+        );
+        assert_eq!(
+            monitor_taxonomy("/api/v1/news/articles/abc/related").0,
+            "api_news_article_related"
+        );
+        assert_eq!(monitor_taxonomy("/api/v1/news/dashboard").1.as_str(), "news");
+        assert_eq!(
+            route_id("/api/v1/news/clusters/{id}", "/api/v1/news/clusters/c%201").as_deref(),
+            Some("c 1")
+        );
+    }
+
+    #[test]
     fn every_route_has_unique_operation() {
         let mut ops: Vec<&str> = ROUTES.iter().map(|(_, op, _)| *op).collect();
         ops.sort();
         ops.dedup();
         assert_eq!(ops.len(), ROUTES.len());
-        assert_eq!(ROUTES.len(), 18);
+        assert_eq!(ROUTES.len(), 34);
     }
 }

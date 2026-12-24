@@ -136,6 +136,39 @@ pub fn classify_scanner_error(err: &str) -> ScannerFailure {
     if lower.contains("no addresses") {
         return classified("SCANNER_DNS_NO_ADDRESSES", C::Mapping, false, Outcome::Refused, detail);
     }
+    // Exact transport cause first, by raw OS code / both platforms'
+    // phrasings via the shared core classifier — before the DNS
+    // prefix branch, so a DNS UDP deadline on Windows
+    // ("recv … did not properly respond … (os error 10060)",
+    // WSAETIMEDOUT, which contains neither "timed out" nor
+    // "timeout") is a timeout particle, never generic network.
+    // DNS parse/rcode/config strings carry no transport code or
+    // phrase, so they still reach the DNS branch below.
+    {
+        use unified_core::net::NetErrorClass as N;
+        match unified_core::net::classify_error_text(err) {
+            Some(N::Refused) => {
+                return classified("SCANNER_CONNECTION_REFUSED", C::Network, false, Outcome::Refused, detail);
+            }
+            Some(N::Timeout) | Some(N::WouldBlock) => {
+                // TLS no-response within the deadline is a timeout
+                // particle, not a generic TLS failure.
+                let code = if lower.contains("tls:") { "SCANNER_TLS_TIMEOUT" } else { "SCANNER_CONNECT_TIMEOUT" };
+                return classified(code, C::Timeout, true, Outcome::Timeout, detail);
+            }
+            Some(N::Reset)
+            | Some(N::Aborted)
+            | Some(N::Unreachable)
+            | Some(N::BrokenPipe)
+            | Some(N::NotConnected)
+            | Some(N::AddrInUse)
+            | Some(N::AddrNotAvailable)
+            | Some(N::PermissionDenied) => {
+                return classified("SCANNER_CONNECT_NETWORK_ERROR", C::Network, true, Outcome::Failed, detail);
+            }
+            Some(N::Other) | None => {}
+        }
+    }
     if lower.starts_with("dns") || lower.contains("dns:") || lower.contains("failed to lookup") {
         if lower.contains("invalid hostname") || lower.contains("ip literal, not a hostname") {
             return classified("SCANNER_HOSTNAME_INVALID", C::Config, false, Outcome::Failed, detail);
@@ -157,28 +190,10 @@ pub fn classify_scanner_error(err: &str) -> ScannerFailure {
         }
         return classified("SCANNER_DNS_FAILED", C::Network, true, Outcome::Failed, detail);
     }
-    // Platform-independent network cause (Windows phrasings and
-    // (os error N) codes included): a closed port is refused on
-    // every OS, never a timeout/filtered particle.
-    match unified_core::net::classify_error_text(err) {
-        Some(unified_core::net::NetErrorClass::Refused) => {
-            return classified("SCANNER_CONNECTION_REFUSED", C::Network, false, Outcome::Refused, detail);
-        }
-        Some(class) if class.is_timeout_like() => {
-            // TLS no-response within the deadline is a timeout particle,
-            // not a generic TLS failure.
-            let code = if lower.contains("tls:") { "SCANNER_TLS_TIMEOUT" } else { "SCANNER_CONNECT_TIMEOUT" };
-            return classified(code, C::Timeout, true, Outcome::Timeout, detail);
-        }
-        Some(unified_core::net::NetErrorClass::Unreachable)
-        | Some(unified_core::net::NetErrorClass::Reset)
-        | Some(unified_core::net::NetErrorClass::Aborted)
-        | Some(unified_core::net::NetErrorClass::BrokenPipe) => {
-            return classified("SCANNER_CONNECT_NETWORK_ERROR", C::Network, true, Outcome::Failed, detail);
-        }
-        _ => {}
-    }
-    if lower.contains("timeout") {
+    if lower.contains("timed out") || lower.contains("timeout")
+        || lower.contains("resource temporarily unavailable")
+        || lower.contains("would block")
+    {
         // TLS no-response within the deadline is a timeout particle,
         // not a generic TLS failure.
         let code = if lower.contains("tls:") { "SCANNER_TLS_TIMEOUT" } else { "SCANNER_CONNECT_TIMEOUT" };
@@ -250,9 +265,9 @@ pub fn classify_connect_kind(kind: std::io::ErrorKind, detail: String) -> Scanne
     }
 }
 
-/// Exact cause from a connect `io::Error` (kind + raw OS code via
-/// `unified_core::net`): closed vs filtered/timeout vs unreachable
-/// are different particles on every platform, Windows included.
+/// Exact cause from a connect `io::Error`, classified by raw OS
+/// code first (Winsock 10061 is refused even when `ErrorKind`
+/// wording differs) via `unified_core::net`.
 pub fn classify_connect_error(err: &std::io::Error, detail: String) -> ScannerFailure {
     use unified_core::net::NetErrorClass as N;
     match unified_core::net::classify_io_error(err) {
@@ -260,7 +275,7 @@ pub fn classify_connect_error(err: &std::io::Error, detail: String) -> ScannerFa
             "SCANNER_CONNECTION_REFUSED", CauseCategory::Network, false,
             Outcome::Refused, Some(detail),
         ),
-        class if class.is_timeout_like() => classified(
+        N::Timeout | N::WouldBlock => classified(
             "SCANNER_CONNECT_TIMEOUT", CauseCategory::Timeout, true,
             Outcome::Timeout, Some(detail),
         ),
@@ -409,10 +424,24 @@ mod tests {
             ("dns example.af: no addresses", "SCANNER_DNS_NO_ADDRESSES", false),
             ("connect 127.0.0.1:9: Connection refused", "SCANNER_CONNECTION_REFUSED", false),
             ("connect 203.0.113.7:443: Connection timed out", "SCANNER_CONNECT_TIMEOUT", true),
-            ("connect 127.0.0.1:9: No connection could be made because the target machine actively refused it. (os error 10061)",
-             "SCANNER_CONNECTION_REFUSED", false),
-            ("connect 203.0.113.7:443: A connection attempt failed because the connected party did not properly respond after a period of time (os error 10060)",
+            // Windows DNS UDP recv deadline: WSAETIMEDOUT phrasing
+            // contains neither "timed out" nor "timeout".
+            ("recv 127.0.0.1:53: A connection attempt failed because the connected party \
+              did not properly respond after a period of time, or established connection \
+              failed because connected host has failed to respond. (os error 10060)",
              "SCANNER_CONNECT_TIMEOUT", true),
+            ("dns example.af: A connection attempt failed because the connected party \
+              did not properly respond after a period of time (os error 10060)",
+             "SCANNER_CONNECT_TIMEOUT", true),
+            ("recv 127.0.0.1:53: A non-blocking socket operation could not be completed \
+              immediately. (os error 10035)",
+             "SCANNER_CONNECT_TIMEOUT", true),
+            ("connect 127.0.0.1:9: No connection could be made because the target \
+              machine actively refused it. (os error 10061)",
+             "SCANNER_CONNECTION_REFUSED", false),
+            ("recv 127.0.0.1:53: An existing connection was forcibly closed by the \
+              remote host. (os error 10054)",
+             "SCANNER_CONNECT_NETWORK_ERROR", true),
             ("tls: no response (Resource temporarily unavailable (os error 11))",
              "SCANNER_TLS_TIMEOUT", true),
             ("server sent alert level 2 description 40 to TLS 1.2 ClientHello",
@@ -438,6 +467,13 @@ mod tests {
                 f.code
             );
         }
+        // The 10060 particle is Timeout category + outcome, not Network.
+        let f = classify_scanner_error(
+            "recv 127.0.0.1:53: A connection attempt failed because the connected party \
+             did not properly respond after a period of time (os error 10060)",
+        );
+        assert_eq!(f.category, CauseCategory::Timeout);
+        assert_eq!(f.outcome, Outcome::Timeout);
         // Raw response bytes in the not-HTTP error never reach the file.
         let f = classify_scanner_error("response is not HTTP (starts \"SSH-2.0-secretbanner\")");
         assert_eq!(f.code, "SCANNER_HTTP_NOT_HTTP_PARSE");

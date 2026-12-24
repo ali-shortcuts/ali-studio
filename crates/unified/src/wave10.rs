@@ -1793,8 +1793,9 @@ pub(crate) const CLI_COMMANDS: &[(&str, &str, &[&str])] = &[
      &["tools", "search", "describe", "doctor", "call", "help"]),
     ("news", "news feeds: parse/fetch/feeds/bundled/classify/opml/search",
      &["parse", "fetch", "feeds", "bundled", "classify", "opml-import", "opml-export", "search", "help"]),
-    ("scanner", "scanner: scan/audit/catalog/checks/resolve",
-     &["scan", "audit", "catalog", "checks", "resolve", "help"]),
+    ("scanner", "scanner: scan/audit/catalog/checks/resolve/suite/registry/options",
+     &["scan", "audit", "catalog", "checks", "resolve", "suite",
+       "registry", "options", "help"]),
     ("completion", "shell completion script (bash|zsh|fish|powershell)", &[]),
     ("about", "version, config/data paths, capability count", &[]),
     ("embed", "embeddings via the gateway", &[]),
@@ -1809,7 +1810,27 @@ pub(crate) const CLI_COMMANDS: &[(&str, &str, &[&str])] = &[
     ("skills", "native skill registry count/search", &["count", "search"]),
     ("brain", "native parameter-trained agent brain", &["predict", "eval"]),
     ("agent", "agent training pack summary/prompt", &["summary", "prompt"]),
-    ("engines", "Blender/FFmpeg detection (native vs engine-driven labels)", &[]),
+    ("engines", "Blender/FFmpeg detection (native vs engine-driven labels)",
+     &["probe", "ffmpeg-native", "help"]),
+    // Wave 17: orchestration planner + control-plane catalog,
+    // wired from main.rs to the crate command adapters.
+    ("plan", "turn a multi-step request into a task DAG (no model call)", &[]),
+    ("control", "orchestration control-plane capability catalog", &[]),
+    // Wave 18/19: agent-core goals 0-to-100 + behavior controls.
+    // Registered natively in wave 19 integration (was augmented from
+    // wave11_cli::WAVE19_CLI_COMMANDS; augmentation stays idempotent).
+    ("goal", "agent goals 0-to-100: plan/run/status/resume/cancel/schedule",
+     &["plan", "run", "status", "resume", "cancel", "schedule",
+       "takeover", "stop", "connectors", "research", "schedule-list",
+       "help"]),
+    ("behavior", "agent behavior controls: voice/text, guide/do, overlay, speeds, budget",
+     &["inventory", "status", "settings", "set", "timeline", "usage",
+       "continue", "stop", "help"]),
+    // Wave 17/19: browser-use / computer-use probe, plan, actions.
+    ("browser-use", "browser-use probe/plan/actions in the one already-open tab",
+     &["probe", "status", "plan", "actions", "help"]),
+    ("computer-use", "computer-use probe/plan/actions (live desktop fails closed)",
+     &["probe", "status", "capabilities", "plan", "actions", "help"]),
 ];
 
 pub(crate) fn cli_capabilities_json() -> Value {
@@ -3203,8 +3224,17 @@ unified scanner catalog [--category=headers|tls|dns|ports|cookies|watch]
                 [--search=TEXT] [--json]
 unified scanner checks [<check-id>] [--json]
 unified scanner resolve <host> [--json]
-  Only the explicitly named host is contacted. Invalid ports are a
-  usage error (exit 2), never silently dropped.";
+unified scanner suite <host> [--ports=80,443] [--udp-ports=53,123]
+                [--timing=0..5] [--url=https://host/] [--resolver=1.1.1.1]
+                [--policy=loopback-only|private-network|named-host]
+                [--no-discovery] [--no-http] [--no-dns] [--jarm]
+                [--templates] [--subdomains=www,api]
+                [--passive-subdomains] [--authorized]
+unified scanner registry [--json]   IANA protocol/service coverage (offline)
+unified scanner options [--json]    options inventory + agent scenarios (offline)
+  Suite output is one JSON schema. Only the explicitly named host is
+  contacted; templates/subdomains require --authorized. Invalid
+  ports are a usage error (exit 2), never silently dropped.";
 
 fn parse_ports(raw: Option<&str>) -> Result<Vec<u16>, String> {
     let Some(raw) = raw else {
@@ -3233,8 +3263,10 @@ pub(crate) fn scanner_cli(args: &[String], bugs: &BugMonitor) -> i32 {
     }
     let rest: Vec<String> = tail.iter().skip(1).cloned().collect();
     let opts = match parse_opts(&rest,
-        &["ports", "timeout-ms", "category", "search"],
-        &["json", "no-dns", "no-tls", "no-http", "help"]) {
+        &["ports", "timeout-ms", "category", "search", "udp-ports",
+          "timing", "url", "resolver", "policy", "subdomains"],
+        &["json", "no-dns", "no-tls", "no-http", "help", "no-discovery",
+          "jarm", "templates", "passive-subdomains", "authorized"]) {
         Ok(o) => o,
         Err(e) => return usage_err("scanner", &e, SCANNER_HELP),
     };
@@ -3389,6 +3421,85 @@ pub(crate) fn scanner_cli(args: &[String], bugs: &BugMonitor) -> i32 {
                     }
                 },
             }
+        }
+        "suite" => {
+            let Some(host) = opts.pos.first() else {
+                return usage_err("scanner", "suite needs a host", SCANNER_HELP);
+            };
+            let ports = match opts.get("ports") {
+                Some(raw) => match parse_ports(Some(raw)) {
+                    Ok(p) => p,
+                    Err(e) => return usage_err("scanner", &e, SCANNER_HELP),
+                },
+                None => unified_scanner::suite::SuiteOptions::default().ports,
+            };
+            let udp_ports = match opts.get("udp-ports") {
+                Some(raw) => match parse_ports(Some(raw)) {
+                    Ok(p) => p,
+                    Err(e) => return usage_err("scanner", &e, SCANNER_HELP),
+                },
+                None => unified_scanner::suite::SuiteOptions::default().udp_ports,
+            };
+            let timing_level = match opts.get("timing") {
+                Some(v) => match v.parse::<u8>() {
+                    Ok(n) if n <= 5 => n,
+                    _ => return usage_err("scanner",
+                        &format!("--timing must be 0..=5, got {v:?}"), SCANNER_HELP),
+                },
+                None => 3,
+            };
+            let policy = match opts.get("policy").unwrap_or("named-host") {
+                "loopback-only" => unified_scanner::depth::TargetPolicy::LoopbackOnly,
+                "private-network" => unified_scanner::depth::TargetPolicy::PrivateNetwork,
+                "named-host" => unified_scanner::depth::TargetPolicy::NamedHost,
+                other => return usage_err("scanner",
+                    &format!("unknown --policy {other:?}"), SCANNER_HELP),
+            };
+            let options = unified_scanner::suite::SuiteOptions {
+                policy,
+                timing_level,
+                ports,
+                udp_ports,
+                do_discovery: !opts.has("no-discovery"),
+                do_http: !opts.has("no-http"),
+                http_url: opts.get("url").map(|s| s.to_string()),
+                do_jarm: opts.has("jarm"),
+                do_dns: !opts.has("no-dns"),
+                resolver: opts.get("resolver").unwrap_or("1.1.1.1").to_string(),
+                subdomain_words: opts.get("subdomains")
+                    .map(|raw| raw.split(',').map(|w| w.trim().to_string()).collect())
+                    .unwrap_or_default(),
+                passive_subdomains: opts.has("passive-subdomains"),
+                do_templates: opts.has("templates"),
+                authorized: opts.has("authorized"),
+            };
+            match unified_scanner::suite::run_suite(host, &options) {
+                Ok(report) => {
+                    // JSON is the single suite output schema.
+                    match report.to_json() {
+                        Ok(json) => { println!("{json}"); 0 }
+                        Err(e) => { eprintln!("scanner: suite JSON failed: {e}"); 1 }
+                    }
+                }
+                Err(e) => { eprintln!("scanner: suite failed: {e}"); 1 }
+            }
+        }
+        "registry" => {
+            let v = json!({
+                "coverage": unified_scanner::registry::registry_coverage(),
+                "ip_protocols": unified_scanner::registry::all_ip_protocols(),
+                "services_embedded": unified_scanner::registry::SERVICES.len(),
+            });
+            emit(&v, true, |v| v.to_string())
+        }
+        "options" => {
+            let v = json!({
+                "options": unified_scanner::suite::options_inventory(),
+                "agent_scenarios": unified_scanner::suite::agent_tool_scenarios(),
+                "templates": unified_scanner::suite::builtin_templates(),
+                "passive_sources": unified_scanner::suite::passive_sources(),
+            });
+            emit(&v, true, |v| v.to_string())
         }
         "resolve" => {
             let Some(host) = opts.pos.first() else {
@@ -3877,10 +3988,10 @@ mod tests {
     #[test]
     fn wave11_registry_and_completions_cover_new_commands() {
         let caps = cli_capabilities_json();
-        assert_eq!(caps["top_level_commands"], json!(34));
+        assert_eq!(caps["top_level_commands"], json!(40)); // wave 19: + behavior
         for name in ["repl", "studio", "news", "scanner", "completion",
                      "about", "embed", "memory", "verify", "templates",
-                     "skills", "brain", "agent", "engines"] {
+                     "skills", "brain", "agent", "engines", "plan", "control"] {
             assert!(CLI_COMMANDS.iter().any(|(n, _, _)| *n == name), "{name}");
         }
         for shell in ["bash", "zsh", "fish", "powershell"] {

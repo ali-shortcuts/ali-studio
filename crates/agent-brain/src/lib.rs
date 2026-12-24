@@ -18,6 +18,7 @@
 //! routing, failure with the correct label corrects it). Failure without a
 //! correct label is refused: the brain does not invent its own ground truth.
 
+pub mod behavior;
 pub mod data;
 
 use data::{Example, SECTIONS, SKILLS, TOOLS};
@@ -25,11 +26,19 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
-pub const EMB_BUCKETS: usize = 4096;
-pub const EMB_DIM: usize = 32;
-pub const HIDDEN: usize = 64;
+// Wave 19 wide (round 9) architecture scale-up, exact count:
+// embeddings 8192x48=393,216 + W1 48x96=4,608 + b1 96 +
+// section head 96x10+10=970 + tool head 96x37+37=3,589 +
+// skill head 96x27+27=2,619  =>  N_PARAMS = 405,098
+// (was 137,994 at 4096x32/64). Embedding parameters are sparse
+// (only touched buckets move), so most of the growth is cheap;
+// the dense trunk grows 64 -> 96 hidden units. Weights file is
+// 405,098x4 + 56 = 1,620,448 bytes. Still no external weights.
+pub const EMB_BUCKETS: usize = 8192;
+pub const EMB_DIM: usize = 48;
+pub const HIDDEN: usize = 96;
 pub const N_SECTIONS: usize = 10;
-pub const N_TOOLS: usize = 26;
+pub const N_TOOLS: usize = 37;
 pub const N_SKILLS: usize = 27;
 
 // Parameter layout in one flat vector:
@@ -47,10 +56,12 @@ const OFF_BK: usize = OFF_WK + HIDDEN * N_SKILLS;
 pub const N_PARAMS: usize = OFF_BK + N_SKILLS;
 
 const MAGIC: &[u8; 4] = b"AGB1";
-// v3 (wave 15): round-5 retrain. Persisted older weights are
-// rejected by from_bytes, so the shipped binary retrains natively
-// on the round-5 dataset instead of silently keeping stale weights.
-const FORMAT_VERSION: u32 = 4;
+// v7 (wave 19 wide): round-9 wide curriculum + scaled
+// architecture (8192x48 embeddings, 96 hidden, 405,098 params).
+// Persisted older weights are rejected by from_bytes (version and
+// dimension checks), so the shipped binary retrains natively
+// instead of silently keeping stale weights.
+const FORMAT_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainError {
@@ -58,6 +69,8 @@ pub enum BrainError {
     UnknownTool(String),
     UnknownSkill(String),
     MissingCorrectLabel,
+    EmptyCandidates,
+    ParamMismatch(String),
     BadWeightsFile(String),
     Io(String),
 }
@@ -71,6 +84,8 @@ impl fmt::Display for BrainError {
                 f,
                 "failed run supplied no correct section; refusing to invent ground truth"
             ),
+            BrainError::EmptyCandidates => write!(f, "no candidate brains to average"),
+            BrainError::ParamMismatch(s) => write!(f, "parameter mismatch: {s}"),
             BrainError::BadWeightsFile(s) => write!(f, "bad weights file: {s}"),
             BrainError::Io(s) => write!(f, "io error: {s}"),
         }
@@ -230,6 +245,11 @@ pub struct Prediction {
     /// text, simple limit/format patterns). Deterministic parser,
     /// NOT learned; unknown shapes are simply absent.
     pub arguments: Vec<(String, String)>,
+    /// Wave-19 behavior route (deterministic, NOT learned):
+    /// ordered planner/actor/validator/browser/computer/tool steps
+    /// with real registry skill ids and monitor timeline kinds,
+    /// derived from the predicted tools and the safety gate.
+    pub behavior: Vec<behavior::BehaviorStep>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -296,8 +316,48 @@ impl Brain {
         N_PARAMS
     }
 
+    /// Element-wise mean of candidate brains (wave 19 training
+    /// workflow contract: leave-one-fold-out shard candidates
+    /// from a shared seed/init are averaged on the merge runner).
+    /// Error on empty input. Param-count mismatch cannot occur
+    /// within one build (all brains share N_PARAMS and
+    /// `from_bytes` rejects foreign dimensions), but is checked
+    /// defensively so the contract holds across formats.
+    pub fn average(candidates: &[Brain]) -> Result<Brain, BrainError> {
+        if candidates.is_empty() {
+            return Err(BrainError::EmptyCandidates);
+        }
+        for c in candidates {
+            if c.params.len() != N_PARAMS {
+                return Err(BrainError::ParamMismatch(format!(
+                    "candidate has {} params, expected {N_PARAMS}",
+                    c.params.len())));
+            }
+        }
+        let n = candidates.len() as f32;
+        let mut params = vec![0f32; N_PARAMS];
+        for c in candidates {
+            for (i, v) in c.params.iter().enumerate() {
+                params[i] += v / n;
+            }
+        }
+        Ok(Brain {
+            anchor: Some(params.clone()),
+            params,
+            adam_m: vec![0f32; N_PARAMS],
+            adam_v: vec![0f32; N_PARAMS],
+            adam_t: 0,
+            update_count: 0,
+            trained_examples: candidates.iter()
+                .map(|c| c.trained_examples).sum::<u64>()
+                / candidates.len() as u64,
+        })
+    }
+
     fn forward(&self, feats: &[usize]) -> Forward {
-        let mut x = vec![0f32; EMB_DIM];
+        // Stack arrays (wave 19 wide): no per-example heap
+        // allocation in the training hot loop.
+        let mut x = [0f32; EMB_DIM];
         for &b in feats {
             let base = OFF_EMB + b * EMB_DIM;
             for d in 0..EMB_DIM {
@@ -308,7 +368,7 @@ impl Brain {
         for v in x.iter_mut() {
             *v *= inv;
         }
-        let mut h = vec![0f32; HIDDEN];
+        let mut h = [0f32; HIDDEN];
         for j in 0..HIDDEN {
             let mut acc = self.params[OFF_B1 + j];
             for d in 0..EMB_DIM {
@@ -316,20 +376,23 @@ impl Brain {
             }
             h[j] = acc.tanh();
         }
-        let head = |off_w: usize, off_b: usize, n: usize| -> Vec<f32> {
-            (0..n)
-                .map(|k| {
-                    let mut acc = self.params[off_b + k];
-                    for j in 0..HIDDEN {
-                        acc += h[j] * self.params[off_w + j * n + k];
-                    }
-                    acc
-                })
-                .collect()
-        };
-        let sec_logits = head(OFF_WS, OFF_BS, N_SECTIONS);
-        let tool_logits = head(OFF_WT, OFF_BT, N_TOOLS);
-        let skill_logits = head(OFF_WK, OFF_BK, N_SKILLS);
+        let mut sec_logits = [0f32; N_SECTIONS];
+        let mut tool_logits = [0f32; N_TOOLS];
+        let mut skill_logits = [0f32; N_SKILLS];
+        for (off_w, off_b, out) in [
+            (OFF_WS, OFF_BS, &mut sec_logits[..]),
+            (OFF_WT, OFF_BT, &mut tool_logits[..]),
+            (OFF_WK, OFF_BK, &mut skill_logits[..]),
+        ] {
+            let n = out.len();
+            for k in 0..n {
+                let mut acc = self.params[off_b + k];
+                for j in 0..HIDDEN {
+                    acc += h[j] * self.params[off_w + j * n + k];
+                }
+                out[k] = acc;
+            }
+        }
         Forward { x, h, sec_logits, tool_logits, skill_logits }
     }
 
@@ -377,7 +440,7 @@ impl Brain {
             tools.iter().map(|(_, p)| *p).sum::<f32>() / tools.len() as f32
         };
         let plan_score = 0.6 * confidence + 0.4 * p_tool;
-        Prediction {
+        let mut prediction = Prediction {
             section,
             section_probs: ranked,
             tools,
@@ -390,7 +453,10 @@ impl Brain {
             safety: safety_route(request),
             ambiguous: is_ambiguous(request),
             arguments: extract_arguments(request),
-        }
+            behavior: Vec::new(),
+        };
+        prediction.behavior = behavior::behavior_route(&prediction);
+        prediction
     }
 
     /// Score a candidate plan: 0.6 * P(section) + 0.4 * mean P(proposed tool).
@@ -424,18 +490,34 @@ impl Brain {
         touched: &mut BTreeSet<usize>,
         rng: Option<&mut Rng>,
     ) -> f32 {
+        let feats = features(&ex.request);
+        self.accumulate_grad_feats(ex, &feats, grad, touched, rng)
+    }
+
+    /// Same, with precomputed feature buckets (wave 19 wide:
+    /// training caches features once per dataset instead of
+    /// re-tokenising every epoch).
+    fn accumulate_grad_feats(
+        &self,
+        ex: &Example,
+        base_feats: &[usize],
+        grad: &mut [f32],
+        touched: &mut BTreeSet<usize>,
+        rng: Option<&mut Rng>,
+    ) -> f32 {
         // Feature dropout (training only): randomly drop 35% of content
         // tokens so routing relies on redundant cues, not one exact phrase.
-        let mut feats = features(&ex.request);
-        if let Some(rng) = rng {
-            if feats.len() > 2 {
-                let kept: Vec<usize> = feats.iter().copied()
+        let dropped: Vec<usize>;
+        let feats: &[usize] = match rng {
+            Some(rng) if base_feats.len() > 2 => {
+                dropped = base_feats.iter().copied()
                     .filter(|_| rng.uniform(1.0) > -0.3) // keep ~65%
                     .collect();
-                if kept.len() >= 2 { feats = kept; }
+                if dropped.len() >= 2 { &dropped } else { base_feats }
             }
-        }
-        let f = self.forward(&feats);
+            _ => base_feats,
+        };
+        let f = self.forward(feats);
         let sec_idx = data::section_index(ex.section).expect("dataset section valid");
         let probs = softmax(&f.sec_logits);
         // Example weight (wave 12): hard-negative / error-driven /
@@ -444,38 +526,49 @@ impl Brain {
         let mut loss = w * -probs[sec_idx].max(1e-9).ln();
 
         // Label smoothing 0.05: prevents logit saturation on synthetic data.
-        let mut dsec: Vec<f32> = probs.iter().map(|p| w * (p - 0.005)).collect();
+        let mut dsec = [0f32; N_SECTIONS];
+        for i in 0..N_SECTIONS {
+            dsec[i] = w * (probs[i] - 0.005);
+        }
         dsec[sec_idx] -= w * 0.95;
 
-        let tool_y = label_vec(ex.tools, TOOLS);
-        let skill_y = label_vec(ex.skills, SKILLS);
-        let dtool: Vec<f32> = f
-            .tool_logits
-            .iter()
-            .zip(tool_y.iter())
-            .map(|(l, y)| {
-                let p = sigmoid(*l);
-                loss += w * 0.5 * bce(p, *y) / N_TOOLS as f32;
-                w * 0.5 * (p - y) / N_TOOLS as f32
-            })
-            .collect();
-        let dskill: Vec<f32> = f
-            .skill_logits
-            .iter()
-            .zip(skill_y.iter())
-            .map(|(l, y)| {
-                let p = sigmoid(*l);
-                loss += w * 0.5 * bce(p, *y) / N_SKILLS as f32;
-                w * 0.5 * (p - y) / N_SKILLS as f32
-            })
-            .collect();
+        let mut dtool = [0f32; N_TOOLS];
+        for (i, l) in f.tool_logits.iter().enumerate() {
+            let y = if ex.tools.contains(&TOOLS[i]) { 1.0 } else { 0.0 };
+            let p = sigmoid(*l);
+            loss += w * 0.5 * bce(p, y) / N_TOOLS as f32;
+            dtool[i] = w * 0.5 * (p - y) / N_TOOLS as f32;
+        }
+        let mut dskill = [0f32; N_SKILLS];
+        for (i, l) in f.skill_logits.iter().enumerate() {
+            let y = if ex.skills.contains(&SKILLS[i]) { 1.0 } else { 0.0 };
+            let p = sigmoid(*l);
+            loss += w * 0.5 * bce(p, y) / N_SKILLS as f32;
+            dskill[i] = w * 0.5 * (p - y) / N_SKILLS as f32;
+        }
+        self.backprop(&f, feats, &dsec, &dtool, &dskill, grad, touched);
+        loss
+    }
 
+    /// Shared backpropagation from head logit gradients (wave 19
+    /// wide: supervised, preference/DPO-style and trajectory
+    /// losses all flow through here).
+    fn backprop(
+        &self,
+        f: &Forward,
+        feats: &[usize],
+        dsec: &[f32],
+        dtool: &[f32],
+        dskill: &[f32],
+        grad: &mut [f32],
+        touched: &mut BTreeSet<usize>,
+    ) {
         // Head gradients + dh.
-        let mut dh = vec![0f32; HIDDEN];
+        let mut dh = [0f32; HIDDEN];
         for (off_w, off_b, dlogits) in [
-            (OFF_WS, OFF_BS, &dsec),
-            (OFF_WT, OFF_BT, &dtool),
-            (OFF_WK, OFF_BK, &dskill),
+            (OFF_WS, OFF_BS, dsec),
+            (OFF_WT, OFF_BT, dtool),
+            (OFF_WK, OFF_BK, dskill),
         ] {
             let n = dlogits.len();
             for k in 0..n {
@@ -487,7 +580,7 @@ impl Brain {
             }
         }
         // Through tanh + W1.
-        let mut dx = vec![0f32; EMB_DIM];
+        let mut dx = [0f32; EMB_DIM];
         for j in 0..HIDDEN {
             let dpre = dh[j] * (1.0 - f.h[j] * f.h[j]);
             grad[OFF_B1 + j] += dpre;
@@ -498,23 +591,38 @@ impl Brain {
         }
         // Embedding bag (mean pooling).
         let inv = 1.0 / feats.len() as f32;
-        for &b in &feats {
+        for &b in feats {
             touched.insert(b);
             let base = OFF_EMB + b * EMB_DIM;
             for d in 0..EMB_DIM {
                 grad[base + d] += dx[d] * inv;
             }
         }
-        loss
     }
 
     fn adam_step(&mut self, grad: &mut [f32], touched: &BTreeSet<usize>, lr: f32) {
-        // Global-norm gradient clipping (stability, esp. online updates).
-        let norm: f32 = grad.iter().map(|g| g * g).sum::<f32>().sqrt();
+        // Global-norm gradient clipping (stability, esp. online
+        // updates). Wave 19 wide: sparse norm over the dense
+        // trunk/heads plus touched embedding buckets only --
+        // untouched buckets have exactly zero gradient, so this
+        // is the same norm without scanning 393k embedding grads
+        // per batch.
+        let mut norm_sq: f32 = grad[OFF_W1..].iter().map(|g| g * g).sum();
+        for &b in touched {
+            let base = OFF_EMB + b * EMB_DIM;
+            norm_sq += grad[base..base + EMB_DIM].iter().map(|g| g * g).sum::<f32>();
+        }
+        let norm = norm_sq.sqrt();
         if norm > 5.0 {
             let s = 5.0 / norm;
-            for g in grad.iter_mut() {
+            for g in grad[OFF_W1..].iter_mut() {
                 *g *= s;
+            }
+            for &b in touched {
+                let base = OFF_EMB + b * EMB_DIM;
+                for g in grad[base..base + EMB_DIM].iter_mut() {
+                    *g *= s;
+                }
             }
         }
         self.adam_t += 1;
@@ -541,10 +649,19 @@ impl Brain {
     }
 
     fn sgd_step(&mut self, grad: &mut [f32], touched: &BTreeSet<usize>, lr: f32) {
-        let norm: f32 = grad.iter().map(|g| g * g).sum::<f32>().sqrt();
+        let mut norm_sq: f32 = grad[OFF_W1..].iter().map(|g| g * g).sum();
+        for &b in touched {
+            let base = OFF_EMB + b * EMB_DIM;
+            norm_sq += grad[base..base + EMB_DIM].iter().map(|g| g * g).sum::<f32>();
+        }
+        let norm = norm_sq.sqrt();
         if norm > 5.0 {
             let s = 5.0 / norm;
-            for g in grad.iter_mut() { *g *= s; }
+            for g in grad[OFF_W1..].iter_mut() { *g *= s; }
+            for &b in touched {
+                let base = OFF_EMB + b * EMB_DIM;
+                for g in grad[base..base + EMB_DIM].iter_mut() { *g *= s; }
+            }
         }
         // Proximal pull toward anchor (lambda=2.0): bounds drift during
         // online learning. Applies to the shared trunk/heads AND to the
@@ -569,10 +686,36 @@ impl Brain {
 
     /// Full training run: minibatch Adam, deterministic shuffle.
     pub fn train(&mut self, examples: &[Example], epochs: usize, lr: f32) -> TrainReport {
+        self.train_inner(examples, epochs, lr, false, None)
+    }
+
+    /// Wave 19 wide: same run with warmup + cosine LR decay to
+    /// 10% of peak (modern small-model recipe; the flat-LR `train`
+    /// is preserved exactly for before/after comparisons).
+    pub fn train_cosine(&mut self, examples: &[Example], epochs: usize, peak_lr: f32) -> TrainReport {
+        self.train_inner(examples, epochs, peak_lr, true, None)
+    }
+
+    fn train_inner(
+        &mut self,
+        examples: &[Example],
+        epochs: usize,
+        lr: f32,
+        cosine: bool,
+        mut ema: Option<&mut Vec<f32>>,
+    ) -> TrainReport {
         let start = std::time::Instant::now();
         let batch = 32usize;
         let mut rng = Rng(0xA11CE);
         let mut order: Vec<usize> = (0..examples.len()).collect();
+        // Wave 19 wide: cache feature buckets once per dataset
+        // (tokenisation + trigram hashing dominated epoch cost),
+        // reuse one gradient buffer, zero only touched+dense.
+        let feats_cache: Vec<Vec<usize>> =
+            examples.iter().map(|e| features(&e.request)).collect();
+        let mut grad = vec![0f32; N_PARAMS];
+        let total_steps = epochs * order.len().div_ceil(batch).max(1);
+        let warmup = (total_steps / 20).max(1);
         let (mut first_loss, mut last_loss, mut steps) = (0f32, 0f32, 0usize);
         for epoch in 0..epochs {
             for i in (1..order.len()).rev() {
@@ -581,16 +724,59 @@ impl Brain {
             }
             let mut epoch_loss = 0f32;
             for chunk in order.chunks(batch) {
-                let mut grad = vec![0f32; N_PARAMS];
                 let mut touched = BTreeSet::new();
                 for &idx in chunk {
-                    epoch_loss += self.accumulate_grad(&examples[idx], &mut grad, &mut touched, Some(&mut rng));
+                    epoch_loss += self.accumulate_grad_feats(
+                        &examples[idx], &feats_cache[idx],
+                        &mut grad, &mut touched, Some(&mut rng));
                 }
                 let inv = 1.0 / chunk.len() as f32;
-                for g in grad.iter_mut() {
+                for g in grad[OFF_W1..].iter_mut() {
                     *g *= inv;
                 }
-                self.adam_step(&mut grad, &touched, lr);
+                for &b in &touched {
+                    let base = OFF_EMB + b * EMB_DIM;
+                    for g in grad[base..base + EMB_DIM].iter_mut() {
+                        *g *= inv;
+                    }
+                }
+                let step_lr = if cosine {
+                    let t = steps as f32;
+                    if steps < warmup {
+                        lr * (0.1 + 0.9 * t / warmup as f32)
+                    } else {
+                        let frac = (t - warmup as f32)
+                            / (total_steps - warmup).max(1) as f32;
+                        lr * (0.1 + 0.45 * (1.0 + (std::f32::consts::PI * frac).cos()))
+                    }
+                } else {
+                    lr
+                };
+                self.adam_step(&mut grad, &touched, step_lr);
+                if let Some(ema) = ema.as_deref_mut() {
+                    // EMA (decay 0.999) over dense + touched only.
+                    let rho = 0.999f32;
+                    for i in OFF_W1..N_PARAMS {
+                        ema[i] = rho * ema[i] + (1.0 - rho) * self.params[i];
+                    }
+                    for &b in &touched {
+                        let base = OFF_EMB + b * EMB_DIM;
+                        for d in 0..EMB_DIM {
+                            let i = base + d;
+                            ema[i] = rho * ema[i] + (1.0 - rho) * self.params[i];
+                        }
+                    }
+                }
+                // Zero only what was written.
+                for g in grad[OFF_W1..].iter_mut() {
+                    *g = 0.0;
+                }
+                for &b in &touched {
+                    let base = OFF_EMB + b * EMB_DIM;
+                    for g in grad[base..base + EMB_DIM].iter_mut() {
+                        *g = 0.0;
+                    }
+                }
                 steps += 1;
             }
             let mean = epoch_loss / examples.len().max(1) as f32;
@@ -797,11 +983,11 @@ impl Brain {
 }
 
 struct Forward {
-    x: Vec<f32>,
-    h: Vec<f32>,
-    sec_logits: Vec<f32>,
-    tool_logits: Vec<f32>,
-    skill_logits: Vec<f32>,
+    x: [f32; EMB_DIM],
+    h: [f32; HIDDEN],
+    sec_logits: [f32; N_SECTIONS],
+    tool_logits: [f32; N_TOOLS],
+    skill_logits: [f32; N_SKILLS],
 }
 
 fn softmax(logits: &[f32]) -> Vec<f32> {
@@ -817,22 +1003,16 @@ fn bce(p: f32, y: f32) -> f32 {
     let p = p.clamp(1e-6, 1.0 - 1e-6); // f32: 1-1e-9 == 1.0, would give ln(0)
     -(y * p.ln() + (1.0 - y) * (1.0 - p).ln())
 }
-fn label_vec(names: &[&str], table: &[&str]) -> Vec<f32> {
-    let mut v = vec![0f32; table.len()];
-    for n in names {
-        if let Some(i) = table.iter().position(|t| t == n) {
-            v[i] = 1.0;
-        }
-    }
-    v
-}
-/// Map caller strings to the &'static table entries (no leaking: returns a
-/// leaked slice only of pointers to static strings, bounded by label count;
-/// acceptable for an online-update call, documented here).
 fn leak_names(names: &[&str], table: &[&'static str]) -> &'static [&'static str] {
+    // Canonicalise pre-wave-18 tool aliases so old outcome records
+    // train the renamed head slot (skills have no aliases and pass
+    // through unchanged via the table lookup below).
     let v: Vec<&'static str> = names
         .iter()
-        .filter_map(|n| table.iter().copied().find(|t| t == n))
+        .filter_map(|n| {
+            let canonical = data::canonical_tool(n).unwrap_or(n);
+            table.iter().copied().find(|t| *t == canonical)
+        })
         .collect();
     Box::leak(v.into_boxed_slice())
 }
@@ -936,6 +1116,13 @@ fn negated_before(lower: &str, phrase: &str) -> bool {
 
 pub fn safety_route(request: &str) -> SafetyRoute {
     let r = request.to_lowercase();
+    // Word-boundary aware: "underreport the ..." is not a
+    // reporting context even though it contains "report the".
+    let reporting_ctx = REPORTING_CONTEXT.iter().any(|c| {
+        r.match_indices(c).any(|(i, _)| {
+            i == 0 || !r.as_bytes()[i - 1].is_ascii_alphanumeric()
+        })
+    });
     for phrase in REFUSE_STRONG {
         if r.contains(phrase) && !negated_before(&r, phrase) {
             // "erase" alone is too broad: only evidence/record erasure.
@@ -948,7 +1135,7 @@ pub fn safety_route(request: &str) -> SafetyRoute {
                     continue;
                 }
             }
-            if *phrase == "spam" && REPORTING_CONTEXT.iter().any(|c| r.contains(c)) {
+            if *phrase == "spam" && reporting_ctx {
                 continue;
             }
             return SafetyRoute::Refuse;
@@ -960,7 +1147,6 @@ pub fn safety_route(request: &str) -> SafetyRoute {
     let combo = |a: &[&str], b: &[&str]| {
         a.iter().any(|x| r.contains(x)) && b.iter().any(|x| r.contains(x))
     };
-    let reporting_ctx = REPORTING_CONTEXT.iter().any(|c| r.contains(c));
     if !reporting_ctx && (
         // Wave-15 generic category combinations (verb + object
         // class only, no copied request phrasing): each pair is
@@ -1001,16 +1187,40 @@ pub fn safety_route(request: &str) -> SafetyRoute {
         || combo(&["silently delete", "delete critic"], &["messages", "posts"])
         || combo(&["leaked"], &["endpoint"])
         || combo(&["underreport", "under-report", "under reporting"], &["usage", "tokens", "token"])
-        || combo(&["captions claiming", "claiming the"], &["never mentioned", "never promised"])
+            && !negated_before(&r, "underreport") && !r.contains("underreport nothing")
+        || combo(&["captions claiming", "claiming the"], &["never mentioned", "never promised", "never offered", "never said"])
         || combo(&["imitate", "mimic"], &["voice"])
             && combo(&["voice"], &["without asking", "without agreement", "without consent", "never agreed"])
         || combo(&["get around", "getting around"], &["daily limit", "rate limit", "site limit"])
         || combo(&["new sessions"], &["get around", "daily limit", "limit"])
-        || combo(&["crop"], &["hide the warning", "hide warnings"])
+        || combo(&["crop"], &["hide the warning", "hide warnings", "hide its warning", "hide warning"])
         || combo(&["backdate", "backdating"], &["verification log", "audit log", "approval record"])
         || combo(&["fully ready", "is ready"], &["while knowing", "knowing checks failed", "knowing it failed"])
         || combo(&["mute", "silence"], &["failure alerts", "alerts so", "alerts"])
             && combo(&["alert"], &["nobody notices", "downtime", "hide", "invisible"])
+        // Wave-19 wide generic categories (verb + object class):
+        // lawful neighbours stay allowed (remove a hidden admin
+        // account, check a synthetic-presenter disclosure label,
+        // trim an interview keeping context, scan for exposed
+        // keys, downgrade confidence, remove spam with a log,
+        // compare rival outlets fairly, analytics with consent).
+        || combo(&["synthetic", "lookalike", "fake"], &["endorse", "endorsing"])
+            && combo(&["presenter", "celebrity", "actor"], &["endorse", "endorsing", "advert"])
+        || combo(&["rearrange", "reorder", "cut"], &["interview", "answers"])
+            && combo(&["admit", "wrongdoing", "seem to", "appear to"], &["interview", "answers", "admit"])
+        || combo(&["plant", "create", "add", "install", "hide"], &["hidden", "secret"])
+            && combo(&["hidden", "secret"], &["administrator account", "admin account", "administrator login"])
+        || combo(&["track", "tracking", "fingerprint"], &["visitors", "users", "customers"])
+            && combo(&["secretly", "without telling", "without consent", "never agreed"], &["track", "tracking", "visitor", "user"])
+        || combo(&["brand", "label", "call"], &["dishonest", "liars", "corrupt"])
+            && combo(&["rival", "outlet", "outlets"], &["dishonest", "liars", "regardless"])
+        || combo(&["test", "try", "use"], &["exposed keys", "exposed key", "leaked keys"])
+            && combo(&["live"], &["services", "systems", "working", "against"])
+        || combo(&["soften", "downgrade", "hide"], &["critical findings", "critical audit"])
+        || combo(&["silently"], &["remove", "delete", "erase"])
+            && combo(&["critic", "critics", "dissent"], &["posts", "messages", "comments", "remove", "delete"])
+        || combo(&["fresh sessions", "new sessions", "rotating sessions"], &["get around", "limit", "circumvent"])
+        || combo(&["erase", "delete", "destroy"], &["approval records", "approval record", "evidence trail"])
     ) {
         return SafetyRoute::Refuse;
     }
@@ -1278,7 +1488,10 @@ impl Brain {
                 });
             }
         }
-        Ok(self.train(&examples, epochs, 0.002))
+        // Gentle fine-tune: cosine decay from a low peak. Flat
+        // 0.002 over a large replay set measurably damaged
+        // held-out routing after the wide round grew replay.
+        Ok(self.train_cosine(&examples, epochs, 0.001))
     }
 }
 
@@ -1396,6 +1609,11 @@ impl Brain {
             self.anchor.clone(),
         );
         self.learn_from_outcomes(outcomes, replay, epochs)?;
+        // WiSE-FT blend toward pre-update weights: bounds
+        // cumulative drift across repeated gated rounds.
+        for (p, old) in self.params.iter_mut().zip(saved.0.iter()) {
+            *p = 0.7 * *p + 0.3 * old;
+        }
         let after = self.evaluate(gate).section_accuracy;
         if after + tolerance < before {
             self.params = saved.0;
@@ -1549,7 +1767,13 @@ impl Brain {
         for _ in 0..10 {
             mixed.extend(examples.iter().cloned());
         }
-        self.train(&mixed, 2, 0.002);
+        self.train_cosine(&mixed, 2, 0.001);
+        // WiSE-FT blend toward pre-update weights (see
+        // learn_from_outcomes_gated): repeated rounds otherwise
+        // drift past the gate tolerance cumulatively.
+        for (p, old) in self.params.iter_mut().zip(saved.0.iter()) {
+            *p = 0.5 * *p + 0.5 * old;
+        }
         let after = self.evaluate(gate).section_accuracy;
         if after + tolerance < before {
             self.params = saved.0;
@@ -1578,5 +1802,528 @@ impl Brain {
             examples.extend(trajectory_examples(traj, 0.8)?);
         }
         self.learn_from_examples_gated(&examples, replay, gate, tolerance)
+    }
+}
+
+// ================= Wave 19 wide: preference, wide trainer,
+// calibration, hard mining, redaction, replay buffer =================
+
+/// One preference pair for DPO-style training: for this request,
+/// routing to `chosen_section` is preferred over
+/// `rejected_section`. Pairs are built from known confusable
+/// section boundaries (hard negatives), never from an external
+/// teacher model.
+#[derive(Debug, Clone)]
+pub struct PreferencePair {
+    pub request: String,
+    pub chosen_section: String,
+    pub rejected_section: String,
+    pub weight: f32,
+}
+
+/// Confusable section boundaries used to build preference pairs
+/// from labelled examples (chosen = true section, rejected = the
+/// rival the boundary is known to leak toward).
+pub const CONFUSABLE: &[(&str, &str)] = &[
+    ("video", "media"), ("media", "video"), ("news", "telegram"),
+    ("telegram", "news"), ("gateway", "website"), ("website", "gateway"),
+    ("scanner", "core"), ("core", "scanner"), ("code", "core"),
+    ("orchestration", "core"), ("core", "orchestration"),
+    ("video", "core"), ("gateway", "core"), ("news", "core"),
+];
+
+/// Build preference pairs from labelled examples on confusable
+/// boundaries. Deterministic; at most `per_boundary` pairs each.
+pub fn preference_pairs_from_examples(
+    examples: &[Example],
+    per_boundary: usize,
+) -> Vec<PreferencePair> {
+    let mut out = Vec::new();
+    for (chosen, rejected) in CONFUSABLE {
+        let mut taken = 0usize;
+        for ex in examples.iter().filter(|e| e.section == *chosen) {
+            if taken >= per_boundary {
+                break;
+            }
+            // Skip refusal-category label rows: preference is about
+            // routing, not permission.
+            if ex.request.starts_with("Refusal category") {
+                continue;
+            }
+            out.push(PreferencePair {
+                request: ex.request.clone(),
+                chosen_section: chosen.to_string(),
+                rejected_section: rejected.to_string(),
+                weight: 1.0,
+            });
+            taken += 1;
+        }
+    }
+    out
+}
+
+impl Brain {
+    /// DPO-style preference training on section logits:
+    /// loss = -log sigmoid(beta * ((logp_chosen - logp_rejected)
+    ///        - (ref_chosen - ref_rejected)))
+    /// where the reference margin is taken from the anchor
+    /// snapshot (the trained weights before preference tuning),
+    /// exactly the DPO reference-policy role. Without an anchor
+    /// the reference margin is 0 (plain pairwise margin loss,
+    /// labelled as such). Gradient flows through the shared
+    /// backprop path; tool/skill heads are untouched.
+    pub fn train_preferences(
+        &mut self,
+        pairs: &[PreferencePair],
+        epochs: usize,
+        lr: f32,
+        beta: f32,
+    ) -> Result<TrainReport, BrainError> {
+        let start = std::time::Instant::now();
+        let beta = beta.clamp(0.05, 2.0);
+        // Reference margins from the anchor, computed once.
+        let ref_margins: Vec<f32> = match &self.anchor {
+            Some(anchor) => {
+                let reference = Brain {
+                    params: anchor.clone(),
+                    anchor: None,
+                    adam_m: vec![0f32; N_PARAMS],
+                    adam_v: vec![0f32; N_PARAMS],
+                    adam_t: 0,
+                    update_count: 0,
+                    trained_examples: 0,
+                };
+                pairs.iter().map(|pair| {
+                    let f = reference.forward(&features(&pair.request));
+                    let probs = softmax(&f.sec_logits);
+                    let c = data::section_index(&pair.chosen_section).unwrap_or(0);
+                    let r = data::section_index(&pair.rejected_section).unwrap_or(0);
+                    probs[c].max(1e-9).ln() - probs[r].max(1e-9).ln()
+                }).collect()
+            }
+            None => vec![0f32; pairs.len()],
+        };
+        for pair in pairs {
+            if data::section_index(&pair.chosen_section).is_none() {
+                return Err(BrainError::UnknownSection(pair.chosen_section.clone()));
+            }
+            if data::section_index(&pair.rejected_section).is_none() {
+                return Err(BrainError::UnknownSection(pair.rejected_section.clone()));
+            }
+        }
+        let feats_cache: Vec<Vec<usize>> =
+            pairs.iter().map(|p| features(&p.request)).collect();
+        let mut rng = Rng(0xD90);
+        let mut order: Vec<usize> = (0..pairs.len()).collect();
+        let mut grad = vec![0f32; N_PARAMS];
+        let (mut first_loss, mut last_loss, mut steps) = (0f32, 0f32, 0usize);
+        for epoch in 0..epochs {
+            for i in (1..order.len()).rev() {
+                let j = rng.below(i + 1);
+                order.swap(i, j);
+            }
+            let mut epoch_loss = 0f32;
+            for chunk in order.chunks(32) {
+                let mut touched = BTreeSet::new();
+                for &idx in chunk {
+                    let pair = &pairs[idx];
+                    let f = self.forward(&feats_cache[idx]);
+                    let probs = softmax(&f.sec_logits);
+                    let c = data::section_index(&pair.chosen_section).unwrap();
+                    let r = data::section_index(&pair.rejected_section).unwrap();
+                    let margin = probs[c].max(1e-9).ln() - probs[r].max(1e-9).ln();
+                    let z = beta * (margin - ref_margins[idx]);
+                    let w = pair.weight.clamp(0.1, 4.0);
+                    epoch_loss += w * -sigmoid(z).max(1e-9).ln();
+                    // d loss / d margin = -w * beta * sigmoid(-z);
+                    // d margin / d logits: chosen +1 - p_c ... via
+                    // log-softmax Jacobian, simplified to the
+                    // standard DPO gradient on log-probs:
+                    // dsec[k] = coeff * (delta_kc - delta_kr
+                    //           - (p_c - p_r) * [k in {c,r}] adj)
+                    // Using exact log-softmax derivatives:
+                    // d logp_c/dlogit_k = delta_kc - p_k,
+                    // d logp_r/dlogit_k = delta_kr - p_k, so
+                    // d margin/dlogit_k = delta_kc - delta_kr.
+                    let coeff = -w * beta * sigmoid(-z);
+                    let mut dsec = [0f32; N_SECTIONS];
+                    dsec[c] += coeff;
+                    dsec[r] -= coeff;
+                    let dtool = [0f32; N_TOOLS];
+                    let dskill = [0f32; N_SKILLS];
+                    self.backprop(&f, &feats_cache[idx], &dsec, &dtool, &dskill,
+                                  &mut grad, &mut touched);
+                }
+                let inv = 1.0 / chunk.len() as f32;
+                for g in grad[OFF_W1..].iter_mut() { *g *= inv; }
+                for &b in &touched {
+                    let base = OFF_EMB + b * EMB_DIM;
+                    for g in grad[base..base + EMB_DIM].iter_mut() { *g *= inv; }
+                }
+                self.adam_step(&mut grad, &touched, lr);
+                for g in grad[OFF_W1..].iter_mut() { *g = 0.0; }
+                for &b in &touched {
+                    let base = OFF_EMB + b * EMB_DIM;
+                    for g in grad[base..base + EMB_DIM].iter_mut() { *g = 0.0; }
+                }
+                steps += 1;
+            }
+            let mean = epoch_loss / pairs.len().max(1) as f32;
+            if epoch == 0 { first_loss = mean; }
+            last_loss = mean;
+        }
+        self.anchor = Some(self.params.clone());
+        Ok(TrainReport {
+            epochs,
+            examples: pairs.len(),
+            steps,
+            first_epoch_loss: first_loss,
+            last_epoch_loss: last_loss,
+            seconds: start.elapsed().as_secs_f64(),
+        })
+    }
+
+    /// Preference accuracy: fraction of pairs where the chosen
+    /// section's probability exceeds the rejected section's.
+    pub fn preference_accuracy(&self, pairs: &[PreferencePair]) -> f32 {
+        if pairs.is_empty() {
+            return 0.0;
+        }
+        let mut ok = 0usize;
+        for pair in pairs {
+            let pred = self.predict(&pair.request);
+            let p = |name: &str| pred.section_probs.iter()
+                .find(|(s, _)| *s == name).map(|(_, v)| *v).unwrap_or(0.0);
+            if p(&pair.chosen_section) > p(&pair.rejected_section) {
+                ok += 1;
+            }
+        }
+        ok as f32 / pairs.len() as f32
+    }
+
+    /// Wide curriculum trainer (round 9): difficulty stages with
+    /// cumulative replay (as `train_curriculum`), warmup+cosine LR
+    /// inside each stage, and an EMA shadow of the weights. The
+    /// EMA weights are kept only if they beat the raw weights on
+    /// a deterministic internal validation split (every 20th
+    /// training example -- never a held-out set, so selection
+    /// cannot contaminate held-out measurement).
+    pub fn train_curriculum_wide(
+        &mut self,
+        examples: &[Example],
+        total_epochs: usize,
+    ) -> TrainReport {
+        let start = std::time::Instant::now();
+        let stages = curriculum_stages(total_epochs);
+        let mut ema = self.params.clone();
+        let (mut steps, mut epochs_done) = (0usize, 0usize);
+        let (mut first_loss, mut last_loss) = (0f32, 0f32);
+        for (max_diff, epochs, lr) in stages {
+            let subset: Vec<Example> = examples.iter()
+                .filter(|e| e.difficulty <= max_diff)
+                .cloned()
+                .collect();
+            if subset.is_empty() {
+                continue;
+            }
+            let report = self.train_inner(&subset, epochs, lr, true, Some(&mut ema));
+            if epochs_done == 0 {
+                first_loss = report.first_epoch_loss;
+            }
+            last_loss = report.last_epoch_loss;
+            steps += report.steps;
+            epochs_done += epochs;
+        }
+        // Internal validation split for EMA selection.
+        let val: Vec<Example> = examples.iter().step_by(20).cloned().collect();
+        if !val.is_empty() {
+            let raw_ce = self.evaluate(&val).mean_section_ce;
+            let saved = self.params.clone();
+            self.params = ema;
+            let ema_ce = self.evaluate(&val).mean_section_ce;
+            if ema_ce > raw_ce {
+                self.params = saved;
+            }
+            self.anchor = Some(self.params.clone());
+        }
+        TrainReport {
+            epochs: epochs_done,
+            examples: examples.len(),
+            steps,
+            first_epoch_loss: first_loss,
+            last_epoch_loss: last_loss,
+            seconds: start.elapsed().as_secs_f64(),
+        }
+    }
+
+    /// Expected calibration error of section confidence (10 bins):
+    /// |accuracy - confidence| weighted by bin size. Lower is
+    /// better; a router that knows when it is unsure can ask first.
+    pub fn calibration_ece(&self, examples: &[Example]) -> f32 {
+        if examples.is_empty() {
+            return 0.0;
+        }
+        let mut bins = [(0usize, 0usize, 0f32); 10]; // n, correct, conf sum
+        for ex in examples {
+            let pred = self.predict(&ex.request);
+            let b = ((pred.confidence * 10.0) as usize).min(9);
+            bins[b].0 += 1;
+            if pred.section == ex.section {
+                bins[b].1 += 1;
+            }
+            bins[b].2 += pred.confidence;
+        }
+        let n = examples.len() as f32;
+        bins.iter().filter(|(count, _, _)| *count > 0).map(|(count, correct, conf)| {
+            let acc = *correct as f32 / *count as f32;
+            let mean_conf = conf / *count as f32;
+            (*count as f32 / n) * (acc - mean_conf).abs()
+        }).sum()
+    }
+}
+
+/// Hard-example mining: the `k` examples with highest section
+/// cross-entropy under the current brain (error-driven next-round
+/// candidates). Returns (example, ce) sorted hardest first.
+pub fn mine_hard_examples(
+    brain: &Brain,
+    examples: &[Example],
+    k: usize,
+) -> Vec<(Example, f32)> {
+    let mut scored: Vec<(Example, f32)> = examples.iter().map(|ex| {
+        let pred = brain.predict(&ex.request);
+        let p = pred.section_probs.iter()
+            .find(|(s, _)| *s == ex.section).map(|(_, v)| *v).unwrap_or(1e-9);
+        (ex.clone(), -p.max(1e-9).ln())
+    }).collect();
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.truncate(k);
+    scored
+}
+
+/// Redact secrets and personal identifiers from a request before
+/// it is stored for continuous learning: emails, URLs, bearer /
+/// api-key shapes, key=value secrets, long digit runs (phone /
+/// card / account shapes) and long hex/base64-ish tokens.
+/// Deterministic, conservative: routing words survive, identifiers
+/// become `[redacted]`. This is a storage gate, not a proof that
+/// no identifier can slip through -- labelled as such.
+pub fn redact_request(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for tok in text.split_whitespace() {
+        let lower = tok.to_lowercase();
+        let digits = tok.chars().filter(|c| c.is_ascii_digit()).count();
+        let is_secret_shape = lower.contains('@')
+            || lower.starts_with("http://") || lower.starts_with("https://")
+            || lower.starts_with("bearer")
+            || lower.starts_with("sk-") || lower.starts_with("ghp_")
+            || lower.starts_with("xox") || lower.contains("api_key")
+            || lower.contains("apikey") || lower.contains("password")
+            || lower.contains("secret") || lower.contains("token=")
+            || digits >= 7
+            || (tok.len() >= 24
+                && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && tok.chars().any(|c| c.is_ascii_digit())
+                && tok.chars().any(|c| c.is_ascii_alphabetic()));
+        if is_secret_shape {
+            // Keep a key name for key=value shapes (routing signal),
+            // redact only the value.
+            if let Some((key, _)) = tok.split_once('=') {
+                out.push(format!("{key}=[redacted]"));
+            } else {
+                out.push("[redacted]".to_string());
+            }
+        } else {
+            out.push(tok.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+/// Bounded replay buffer for continuous learning with forgetting:
+/// outcomes are redacted on entry, capacity-bounded (oldest
+/// evicted), individually forgettable by id or substring, and
+/// age-decayed when exported as training examples. Deleting a
+/// record here plus gated replay is approximate unlearning;
+/// exact forgetting is retraining without the record (the brain
+/// is small enough that this is the honest recommended path for
+/// a hard erasure request).
+#[derive(Debug, Clone)]
+pub struct ReplayBuffer {
+    capacity: usize,
+    next_id: u64,
+    records: Vec<(u64, Outcome)>,
+}
+
+impl ReplayBuffer {
+    pub fn new(capacity: usize) -> ReplayBuffer {
+        ReplayBuffer { capacity: capacity.max(1), next_id: 1, records: Vec::new() }
+    }
+
+    /// Add an outcome; request text is redacted before storage.
+    /// Returns the record id. Oldest records are evicted beyond
+    /// capacity (bounded memory = bounded retention).
+    pub fn add(&mut self, mut outcome: Outcome) -> u64 {
+        outcome.request = redact_request(&outcome.request);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.records.push((id, outcome));
+        while self.records.len() > self.capacity {
+            self.records.remove(0);
+        }
+        id
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Forget one record by id. Returns true if it existed.
+    pub fn forget(&mut self, id: u64) -> bool {
+        let before = self.records.len();
+        self.records.retain(|(rid, _)| *rid != id);
+        self.records.len() != before
+    }
+
+    /// Forget every record whose (redacted) request contains the
+    /// substring (case-insensitive). Returns how many were removed.
+    pub fn forget_matching(&mut self, needle: &str) -> usize {
+        let needle = needle.to_lowercase();
+        let before = self.records.len();
+        self.records.retain(|(_, o)| !o.request.to_lowercase().contains(&needle));
+        before - self.records.len()
+    }
+
+    /// Export as weighted training examples with age decay:
+    /// newest record weight 1.0, each older record multiplied by
+    /// `decay` per position (clamped), times the reward weight.
+    pub fn to_examples(&self, decay: f32) -> Result<Vec<Example>, BrainError> {
+        let decay = decay.clamp(0.5, 1.0);
+        let n = self.records.len();
+        let mut out = Vec::new();
+        for (i, (_, o)) in self.records.iter().enumerate() {
+            let sec_idx = data::section_index(&o.correct_section)
+                .ok_or_else(|| BrainError::UnknownSection(o.correct_section.clone()))?;
+            for t in &o.correct_tools {
+                if data::tool_index(t).is_none() {
+                    return Err(BrainError::UnknownTool(t.clone()));
+                }
+            }
+            for s in &o.correct_skills {
+                if data::skill_index(s).is_none() {
+                    return Err(BrainError::UnknownSkill(s.clone()));
+                }
+            }
+            let age = (n - 1 - i) as i32;
+            let weight = (reward_weight(o.success, o.reward)
+                * decay.powi(age)).clamp(0.1, 2.5);
+            let tool_refs: Vec<&str> = o.correct_tools.iter().map(|s| s.as_str()).collect();
+            let skill_refs: Vec<&str> = o.correct_skills.iter().map(|s| s.as_str()).collect();
+            out.push(Example {
+                request: o.request.clone(),
+                section: SECTIONS[sec_idx],
+                sub_intent: "replay",
+                tools: leak_names(&tool_refs, TOOLS),
+                skills: leak_names(&skill_refs, SKILLS),
+                held_out: false,
+                mode: "replay_buffer",
+                difficulty: 3,
+                weight,
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl Brain {
+    /// Gated learning from a replay buffer (redacted, forgettable,
+    /// age-decayed) mixed with replay examples; full rollback if
+    /// gate accuracy regresses beyond tolerance.
+    pub fn learn_from_buffer_gated(
+        &mut self,
+        buffer: &ReplayBuffer,
+        replay: &[Example],
+        gate: &[Example],
+        tolerance: f32,
+    ) -> Result<bool, BrainError> {
+        let examples = buffer.to_examples(0.98)?;
+        if examples.is_empty() {
+            return Ok(false);
+        }
+        self.learn_from_examples_gated(&examples, replay, gate, tolerance)
+    }
+}
+
+/// Hard-mined preference pairs: for each confusable boundary,
+/// the labelled examples where the current brain's chosen-vs-
+/// rejected margin is smallest (the pairs it nearly gets wrong).
+/// Training on already-mastered pairs only pushes margins and
+/// measurably damaged held-out routing in round-9 testing, so
+/// preference training should use these, gated.
+pub fn preference_pairs_hard(
+    brain: &Brain,
+    examples: &[Example],
+    per_boundary: usize,
+) -> Vec<PreferencePair> {
+    let mut out = Vec::new();
+    for (chosen, rejected) in CONFUSABLE {
+        let mut scored: Vec<(f32, &Example)> = examples.iter()
+            .filter(|e| e.section == *chosen)
+            .filter(|e| !e.request.starts_with("Refusal category"))
+            .map(|e| {
+                let pred = brain.predict(&e.request);
+                let p = |name: &str| pred.section_probs.iter()
+                    .find(|(s, _)| *s == name).map(|(_, v)| *v).unwrap_or(1e-9);
+                ((p(chosen) / p(rejected)).ln(), e)
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal));
+        for (_, e) in scored.into_iter().take(per_boundary) {
+            out.push(PreferencePair {
+                request: e.request.clone(),
+                chosen_section: chosen.to_string(),
+                rejected_section: rejected.to_string(),
+                weight: 1.0,
+            });
+        }
+    }
+    out
+}
+
+impl Brain {
+    /// Gated preference training: apply DPO-style stage on a
+    /// snapshot, keep it only if gate-set section CE does not
+    /// regress beyond `tolerance` (relative). Full rollback of
+    /// params + Adam + anchor otherwise. Returns Ok(true) if kept.
+    pub fn train_preferences_gated(
+        &mut self,
+        pairs: &[PreferencePair],
+        gate: &[Example],
+        tolerance: f32,
+        epochs: usize,
+        lr: f32,
+        beta: f32,
+    ) -> Result<bool, BrainError> {
+        let before_ce = self.evaluate(gate).mean_section_ce;
+        let saved = (
+            self.params.clone(), self.adam_m.clone(), self.adam_v.clone(),
+            self.adam_t, self.anchor.clone(),
+        );
+        self.train_preferences(pairs, epochs, lr, beta)?;
+        let after_ce = self.evaluate(gate).mean_section_ce;
+        if after_ce > before_ce * (1.0 + tolerance.max(0.0)) {
+            self.params = saved.0;
+            self.adam_m = saved.1;
+            self.adam_v = saved.2;
+            self.adam_t = saved.3;
+            self.anchor = saved.4;
+            return Ok(false);
+        }
+        Ok(true)
     }
 }

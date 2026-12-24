@@ -1,19 +1,28 @@
 //! Orchestration section (Matrix role), native Rust.
 //! Task DAG with dependency scheduling, bounded agent pool, verifier,
 //! provenance memory. Lean core: deterministic, no external services.
+pub mod agent_core;
 pub mod agent_loop;
 pub mod assurance;
+pub mod behavior;
 pub mod checkpoint;
+pub mod control_plane;
 pub mod episodic;
 pub mod eval;
 pub mod hitl;
 pub mod mission;
 pub mod monitor;
 pub mod planner;
+pub mod specialists;
 pub mod templates;
 pub mod vector_memory;
 
 pub use monitor::MonitorSink;
+pub use specialists::{
+    allocate_budgets, authorize, authorize_action, form_team, goal_templates, roster,
+    specialist, validate_handoff, validate_roster, verify_specialist_output, Access,
+    AccessDecision, Specialist, SpecialistId, TeamPlan, TeamTimeline, ToolKind,
+};
 pub use hitl::{
     BudgetDimension, BudgetEntry, BudgetHeadroom, BudgetLedger, BudgetLimits, BudgetReport,
     CostTable,

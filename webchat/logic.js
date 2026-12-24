@@ -664,7 +664,21 @@
     adminCompanion:{ method: "GET",  path: "/admin/companion", admin: true, assumed: false },
     issueStatus:   { method: "POST", path: "/admin/monitor/issues/status", admin: true, assumed: false },
     studioPlan:    { method: "POST", path: "/admin/studio/plan", admin: true, assumed: false },
-    studioEnqueue: { method: "POST", path: "/admin/studio/plan/enqueue", admin: true, assumed: false }
+    studioEnqueue: { method: "POST", path: "/admin/studio/plan/enqueue", admin: true, assumed: false },
+    // Wave 19 agent behavior surfaces (main.rs ADMIN_ROUTES).
+    behaviorStatus:  { method: "GET",  path: "/admin/agent/behavior", admin: true, assumed: false },
+    behaviorInventory:{ method: "GET", path: "/admin/agent/behavior/inventory", admin: true, assumed: false },
+    behaviorSettings:{ method: "POST", path: "/admin/agent/behavior/settings", admin: true, assumed: false },
+    behaviorStop:    { method: "POST", path: "/admin/agent/behavior/stop", admin: true, assumed: false },
+    behaviorContinue:{ method: "POST", path: "/admin/agent/behavior/continue", admin: true, assumed: false },
+    goalPlan:        { method: "POST", path: "/admin/agent/goal/plan", admin: true, assumed: false },
+    goalAction:      { method: "POST", path: "/admin/agent/goal/action", admin: true, assumed: false },
+    browserPlan:     { method: "POST", path: "/admin/agent/browser/plan", admin: true, assumed: false },
+    browserActions:  { method: "POST", path: "/admin/agent/browser/actions", admin: true, assumed: false },
+    browserProbe:    { method: "GET",  path: "/admin/agent/browser/probe", admin: true, assumed: false },
+    computerPlan:    { method: "POST", path: "/admin/agent/computer/plan", admin: true, assumed: false },
+    computerActions: { method: "POST", path: "/admin/agent/computer/actions", admin: true, assumed: false },
+    computerProbe:   { method: "GET",  path: "/admin/agent/computer/probe", admin: true, assumed: false }
   };
 
   function sectionById(id) {
@@ -1085,6 +1099,133 @@
     return base;
   }
 
+
+  /* ---------------- agent behavior (wave 19) ----------------
+   * Pure models for the Skydive-style controls. The backend store is
+   * the source of truth when the admin token is present; these helpers
+   * normalize/validate identically so local-only mode stays honest. */
+
+  var BEHAVIOR_DEFAULTS = {
+    input_mode: "text", execution_mode: "guide",
+    overlay_annotations: true, watch_cards: true,
+    cursor_speed: 1, action_speed: 1, custom_instructions: "",
+    shortcut: "ctrl+shift+space", sensitive_review: true,
+    esc_twice_stop: true, budget_max_actions: 100, budget_max_tokens: 0
+  };
+
+  function validateShortcut(raw) {
+    var parts = String(raw || "").split("+").map(function (p) {
+      return p.trim().toLowerCase();
+    }).filter(Boolean);
+    if (!parts.length || parts.length > 4) return null;
+    var key = parts[parts.length - 1], mods = parts.slice(0, -1);
+    var keyOk = /^[a-z0-9]$/.test(key) ||
+      ["space", "escape", "enter", "tab"].indexOf(key) !== -1 ||
+      /^f([1-9]|1[0-2])$/.test(key);
+    if (!keyOk) return null;
+    var seen = {};
+    for (var i = 0; i < mods.length; i++) {
+      if (["ctrl", "alt", "shift", "meta"].indexOf(mods[i]) === -1 ||
+          seen[mods[i]]) return null;
+      seen[mods[i]] = true;
+    }
+    if (!mods.length && !/^f/.test(key)) return null;
+    return parts.join("+");
+  }
+
+  function normalizeBehaviorSettings(raw) {
+    var s = (raw && typeof raw === "object") ? raw : {};
+    var out = {};
+    Object.keys(BEHAVIOR_DEFAULTS).forEach(function (k) {
+      out[k] = BEHAVIOR_DEFAULTS[k];
+    });
+    if (s.input_mode === "voice" || s.input_mode === "text")
+      out.input_mode = s.input_mode;
+    if (s.execution_mode === "guide" || s.execution_mode === "do")
+      out.execution_mode = s.execution_mode;
+    ["overlay_annotations", "watch_cards", "sensitive_review",
+     "esc_twice_stop"].forEach(function (k) {
+      if (typeof s[k] === "boolean") out[k] = s[k];
+    });
+    ["cursor_speed", "action_speed"].forEach(function (k) {
+      if (typeof s[k] === "number" && isFinite(s[k]))
+        out[k] = Math.max(0.25, Math.min(4, s[k]));
+    });
+    if (typeof s.custom_instructions === "string")
+      out.custom_instructions = s.custom_instructions.slice(0, 2000);
+    var shortcut = validateShortcut(s.shortcut);
+    if (shortcut) out.shortcut = shortcut;
+    ["budget_max_actions", "budget_max_tokens"].forEach(function (k) {
+      if (typeof s[k] === "number" && isFinite(s[k]) && s[k] >= 0)
+        out[k] = Math.floor(s[k]);
+    });
+    return out;
+  }
+
+  function budgetState(settings, usage) {
+    var s = normalizeBehaviorSettings(settings);
+    var u = (usage && typeof usage === "object") ? usage : {};
+    var usedA = Math.max(0, Number(u.actions_used) || 0);
+    var usedT = Math.max(0, Number(u.tokens_used) || 0);
+    var exceeded = (s.budget_max_actions > 0 && usedA >= s.budget_max_actions) ||
+      (s.budget_max_tokens > 0 && usedT >= s.budget_max_tokens);
+    return {
+      maxActions: s.budget_max_actions, actionsUsed: usedA,
+      maxTokens: s.budget_max_tokens, tokensUsed: usedT,
+      exceeded: exceeded,
+      pausedReason: u.paused_reason || null,
+      paused: exceeded || !!u.paused_reason,
+      fraction: s.budget_max_actions > 0
+        ? Math.min(1, usedA / s.budget_max_actions) : 0
+    };
+  }
+
+  // Esc-twice stop: true only on the second Esc inside the window.
+  function createEscTwice(windowMs) {
+    var last = 0, span = windowMs || 900;
+    return {
+      press: function (now) {
+        var t = typeof now === "number" ? now : Date.now();
+        if (last && t - last <= span) { last = 0; return true; }
+        last = t; return false;
+      },
+      reset: function () { last = 0; }
+    };
+  }
+
+  function shortcutMatches(shortcut, ev) {
+    var normalized = validateShortcut(shortcut);
+    if (!normalized || !ev) return false;
+    var parts = normalized.split("+");
+    var key = parts[parts.length - 1], mods = parts.slice(0, -1);
+    var evKey = String(ev.key || "").toLowerCase();
+    if (evKey === " ") evKey = "space";
+    if (evKey === "esc") evKey = "escape";
+    if (evKey !== key) return false;
+    return (!!ev.ctrlKey) === (mods.indexOf("ctrl") !== -1) &&
+      (!!ev.altKey) === (mods.indexOf("alt") !== -1) &&
+      (!!ev.shiftKey) === (mods.indexOf("shift") !== -1) &&
+      (!!ev.metaKey) === (mods.indexOf("meta") !== -1);
+  }
+
+  // Overlay annotation card model from a backend plan/goal payload.
+  function overlayCards(payload) {
+    var overlay = payload && payload.overlay;
+    if (!overlay || overlay.enabled === false) return [];
+    var cards = Array.isArray(overlay.cards) ? overlay.cards : [];
+    return cards.map(function (c, i) {
+      c = c || {};
+      return {
+        step: typeof c.step === "number" ? c.step : i + 1,
+        id: String(c.id || ""), title: String(c.title || ""),
+        annotation: String(c.annotation || c.title || ""),
+        actionKind: String(c.action_kind || ""),
+        risk: String(c.risk || "safe"),
+        requiresApproval: c.requires_approval === true
+      };
+    });
+  }
+
   var api = {
     STRINGS: STRINGS, strings: strings, dirFor: dirFor,
     WEBSITE_SITES: WEBSITE_SITES, isWebsiteModel: isWebsiteModel,
@@ -1111,7 +1252,12 @@
     normalizeSkills: normalizeSkills, normalizePipelineRun: normalizePipelineRun,
     normalizeIssue: normalizeIssue, ISSUE_STATUSES: ISSUE_STATUSES,
     ledgerRow: ledgerRow, normalizeStudioPlan: normalizeStudioPlan,
-    normalizeSkillDetail: normalizeSkillDetail
+    normalizeSkillDetail: normalizeSkillDetail,
+    BEHAVIOR_DEFAULTS: BEHAVIOR_DEFAULTS,
+    validateShortcut: validateShortcut,
+    normalizeBehaviorSettings: normalizeBehaviorSettings,
+    budgetState: budgetState, createEscTwice: createEscTwice,
+    shortcutMatches: shortcutMatches, overlayCards: overlayCards
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = api;

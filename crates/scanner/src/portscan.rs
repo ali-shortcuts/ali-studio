@@ -122,9 +122,6 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
             }
         }
         Err(e) => {
-            // Closed = actively refused (kind + raw OS code, so
-            // Windows WSAECONNREFUSED counts); anything else is
-            // filtered/timeout, never guessed closed.
             let state = if unified_core::net::classify_io_error(&e)
                 == unified_core::net::NetErrorClass::Refused
             {

@@ -2,14 +2,17 @@
 //! Everything here is native Rust, std + serde only.
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod alerts;
 pub mod bug_monitor;
+pub mod computer_use;
 pub mod encoded_text;
 pub mod monitor_faults;
 pub mod monitor_issues;
 pub mod net;
+pub mod options;
 pub mod prompt_versions;
 pub mod trace;
 pub mod validate;
@@ -550,7 +553,7 @@ pub fn http_request(method: &str, url: &str, headers: &[(String, String)], body:
             last_err = "connect timed out".to_string();
             break;
         }
-        match net::connect_timeout(addr, remaining) {
+        match TcpStream::connect_timeout(addr, remaining) {
             Ok(s) => { stream = Some(s); break; }
             Err(e) => last_err = format!("connect: {e}"),
         }

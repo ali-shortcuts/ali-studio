@@ -21,3 +21,10 @@ fa-training-data = []
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+# Training-workflow contract example (examples/training_shard.rs)
+# bridges the pack to the native brain. Dev-only: the shipped
+# crate and English-only binary are untouched, no cycle
+# (agent-brain does not depend on agent-training).
+agent-brain = { path = "../agent-brain" }

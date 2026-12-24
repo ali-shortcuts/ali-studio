@@ -183,12 +183,10 @@ pub fn classify_fetch_error(err: &str) -> NewsFailure {
         f.http_status = Some(status);
         return f;
     }
-    if unified_core::net::classify_error_text(err)
-        .map(|c| c.is_timeout_like())
-        .unwrap_or(false)
-        || lower.contains("timeout")
-        || lower.contains("timed out")
-    {
+    // Core classifier, not phrase matching: the Windows
+    // WSAETIMEDOUT (os error 10060) sentence contains neither
+    // "timed out" nor "timeout".
+    if unified_core::net::is_timeout_error_text(err) {
         return failure(
             "feed_fetch",
             "NEWS_FEED_TIMEOUT",
@@ -523,6 +521,9 @@ mod tests {
             ("fetcher: http status 404", "feed_fetch", "NEWS_FEED_HTTP_404", false),
             ("fetcher: http status 429 retry-after=60", "feed_fetch", "NEWS_FEED_HTTP_429", true),
             ("fetcher: timeout", "feed_fetch", "NEWS_FEED_TIMEOUT", true),
+            ("read: A connection attempt failed because the connected party did not \
+              properly respond after a period of time (os error 10060)",
+             "feed_fetch", "NEWS_FEED_TIMEOUT", true),
             ("fetcher: response too large", "feed_fetch", "NEWS_RESPONSE_TOO_LARGE_INVALID", false),
             ("fetcher: unexpected content type \"text/html\" (HTML, not a feed)",
              "feed_fetch", "NEWS_UNEXPECTED_CONTENT_PARSE", false),

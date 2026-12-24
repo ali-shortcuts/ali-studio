@@ -35,15 +35,38 @@ function render() {
   document.getElementById("poll").textContent = TEXT.poll;
 }
 
+// Honest controls (wave 18): actions that cannot do anything yet are
+// disabled with the reason in their title, never dead buttons.
+function syncButtons(hasToken) {
+  const save = document.getElementById("save");
+  save.disabled = !tokenInput.value.trim();
+  save.title = save.disabled ? "Enter the pairing code first" : "";
+  for (const id of ["poll", "clear"]) {
+    const b = document.getElementById(id);
+    b.disabled = !hasToken;
+    b.title = hasToken ? "" : "Pair first — enter the code above";
+  }
+}
+
 async function renderState() {
   const { companionToken, companionAuthState } =
     await chrome.storage.local.get(["companionToken", "companionAuthState"]);
   const state = companionToken ? companionAuthState || "unreachable" : "unpaired";
   status.textContent = TEXT.states[state] || TEXT.states.unpaired;
+  syncButtons(!!companionToken);
 }
 
 render();
 renderState();
+tokenInput.addEventListener("input", () => {
+  const save = document.getElementById("save");
+  save.disabled = !tokenInput.value.trim();
+  save.title = save.disabled ? "Enter the pairing code first" : "";
+});
+tokenInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && tokenInput.value.trim())
+    document.getElementById("save").click();
+});
 
 document.getElementById("save").addEventListener("click", async () => {
   const code = tokenInput.value.trim();
@@ -53,6 +76,7 @@ document.getElementById("save").addEventListener("click", async () => {
   }
   await chrome.storage.local.set({ companionToken: code });
   tokenInput.value = "";
+  syncButtons(true);
   status.textContent = TEXT.saved;
   chrome.runtime.sendMessage({ type: "poll-now" });
   setTimeout(renderState, 800);
@@ -61,6 +85,7 @@ document.getElementById("save").addEventListener("click", async () => {
 document.getElementById("clear").addEventListener("click", async () => {
   await chrome.storage.local.remove(["companionToken", "companionAuthState"]);
   tokenInput.value = "";
+  syncButtons(false);
   status.textContent = TEXT.cleared;
 });
 

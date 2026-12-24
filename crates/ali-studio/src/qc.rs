@@ -364,21 +364,34 @@ pub fn qc_report_html(r: &QcResult) -> String {
             html_escape(&c.detail),
         ));
     }
+    if rows.is_empty() {
+        rows = "<tr><td colspan=\"5\">No checks were measured for this file.</td></tr>\n".to_string();
+    }
     let notes: Vec<String> = r.notes.iter().map(|n| html_escape(n)).collect();
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n\
+        "<!DOCTYPE html>\n<html lang=\"en\" dir=\"ltr\"><head><meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"dark light\">\n\
          <title>Ali Studio QC — {verdict}</title>\n<style>\n\
-         body{{font-family:system-ui,sans-serif;margin:2rem;background:#14161a;color:#e8e8e8}}\n\
-         table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #333;padding:.4rem .6rem;text-align:left}}\n\
-         tr.pass td:nth-child(2){{color:#7dd87d}}tr.warn td:nth-child(2){{color:#e8c547}}\n\
-         tr.fail td:nth-child(2){{color:#e86a6a}}tr.not_measured td:nth-child(2){{color:#999}}\n\
+         :root{{--bg:#0b0e17;--surface:#141a2e;--surface-2:#1b233c;--border:#3d4a78;--text:#edf0fa;--muted:#9aa6c7;--ok:#2ee6a8;--warn:#ffb454;--fail:#ff6b7a}}\n\
+         @media (prefers-color-scheme:light){{:root{{--bg:#eef1f9;--surface:#fff;--surface-2:#f0f3fb;--border:#a8b4d4;--text:#18203a;--muted:#46537c;--ok:#056b47;--warn:#8a5208;--fail:#c81e3a}}}}\n\
+         *{{box-sizing:border-box}}body{{font-family:Inter,'Segoe UI',system-ui,-apple-system,Roboto,Arial,sans-serif;margin:0;padding:28px;background:var(--bg);color:var(--text);line-height:1.6;font-variant-numeric:tabular-nums}}\n\
+         h1{{letter-spacing:-.02em}}.meta,.foot{{color:var(--muted)}}\n\
+         .table-wrap{{overflow-x:auto;border:1px solid var(--border);border-radius:14px;background:var(--surface)}}\n\
+         table{{border-collapse:collapse;width:100%;min-width:640px;font-size:14px}}\n\
+         td,th{{border-bottom:1px solid var(--border);padding:.65rem .8rem;text-align:left;vertical-align:top;overflow-wrap:anywhere}}\n\
+         th{{background:var(--surface-2);font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}}\n\
+         tr:last-child td{{border-bottom:0}}tbody tr:hover{{background:var(--surface-2)}}\n\
+         tr.pass td:nth-child(2){{color:var(--ok);font-weight:700}}tr.warn td:nth-child(2){{color:var(--warn);font-weight:700}}\n\
+         tr.fail td:nth-child(2){{color:var(--fail);font-weight:700}}tr.not_measured td:nth-child(2){{color:var(--muted);font-weight:700}}\n\
+         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}\n\
          </style></head><body>\n<h1>Ali Studio QC — {verdict}</h1>\n\
-         <p>Source: {source}<br>Preset: {preset} · Duration: {dur} ms · \
+         <p class=\"meta\">Source: {source}<br>Preset: {preset} · Duration: {dur} ms · \
          {w}x{h} @ {fps:.2} fps · video {vc} · audio {ac}<br>\n\
          Loudness: {lufs} LUFS · true peak {tp} dBTP · LRA {lra} LU<br>\n\
          Checks: {p} pass · {wn} warn · {f} fail · {nm} not measured</p>\n\
-         <table><tr><th>Check</th><th>Status</th><th>Measured</th><th>Expected</th><th>Detail</th></tr>\n{rows}</table>\n\
-         <p>{notes}</p>\n<p>Measured locally with ffmpeg detectors; safe zones approximate; \
+         <div class=\"table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"QC checks\"><table><thead><tr><th scope=\"col\">Check</th><th scope=\"col\">Status</th><th scope=\"col\">Measured</th><th scope=\"col\">Expected</th><th scope=\"col\">Detail</th></tr></thead><tbody>\n{rows}</tbody></table></div>\n\
+         <p>{notes}</p>\n<p class=\"foot\">Measured locally with ffmpeg detectors; safe zones approximate; \
          reading-speed limits are rules of thumb. No AI, no weights.</p>\n</body></html>\n",
         verdict = html_escape(&r.verdict),
         source = html_escape(&r.source),

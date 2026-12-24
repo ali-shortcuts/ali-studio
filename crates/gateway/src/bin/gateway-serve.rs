@@ -23,8 +23,10 @@
 //!   in the config file) enables hedged execution on the buffered
 //!   and streaming paths (default off; see the gateway crate docs)
 //!
-//! Routes: GET /health, GET /v1/models, POST /v1/chat/completions,
-//! POST /v1/messages. API key from `Authorization: Bearer ..` or
+//! Routes: everything `Gateway::handle_http` serves (health/healthz/
+//! readyz/metrics, models + retrieve, chat, messages, count_tokens,
+//! responses, embeddings, Gemini generateContent, virtual-key and
+//! preset/snapshot admin). API key from `Authorization: Bearer ..` or
 //! `x-api-key: ..`. Request bodies over the gateway limit get 413.
 
 use std::io::{Read, Write};
@@ -36,6 +38,11 @@ use unified_gateway::Gateway;
 
 fn main() {
     let port: u16 = std::env::var("GATEWAY_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(18787);
+    // Container/systemd health probe (deployment bundle): GET
+    // /healthz on loopback, exit 0 only on HTTP 200.
+    if std::env::args().any(|a| a == "--healthcheck") {
+        std::process::exit(if healthcheck(port) { 0 } else { 1 });
+    }
     // Real config when UNIFIED_CONFIG names one (providers, outbound
     // CA, virtual-keys file); built-in echo defaults otherwise.
     let mut gw = Gateway::new(Config::load(None));
@@ -72,12 +79,40 @@ fn main() {
         );
     }
     let gw = Arc::new(gw);
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind gateway port");
-    println!("gateway-serve listening on http://127.0.0.1:{port}");
+    if gw.start_otlp_pusher() {
+        println!("otlp push exporter: enabled");
+    }
+    // Loopback by default; containers/Helm set GATEWAY_BIND=0.0.0.0
+    // (deployment bundle) so published ports reach the process.
+    let bind = std::env::var("GATEWAY_BIND")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let listener = TcpListener::bind((bind.as_str(), port)).expect("bind gateway port");
+    println!("gateway-serve listening on http://{bind}:{port}");
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let gw = Arc::clone(&gw);
         std::thread::spawn(move || handle_conn(&mut stream, &gw));
+    }
+}
+
+fn healthcheck(port: u16) -> bool {
+    use std::io::{Read as _, Write as _};
+    let Ok(mut sock) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    if sock
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    match sock.read(&mut buf) {
+        Ok(n) => String::from_utf8_lossy(&buf[..n]).contains(" 200 "),
+        Err(_) => false,
     }
 }
 
@@ -147,7 +182,7 @@ fn handle_conn(stream: &mut std::net::TcpStream, gw: &Gateway) {
                         }
                     }
                 }
-                if buf.len() > max_body + 65_536 {
+                if buf.len() > 32 * 1024 * 1024 + 65_536 {
                     break; // hard cap; answered 413 below
                 }
                 if let Some(he) = header_end {
@@ -180,7 +215,8 @@ fn handle_conn(stream: &mut std::net::TcpStream, gw: &Gateway) {
     };
     let mut it = head.split_whitespace();
     let method = it.next().unwrap_or("").to_string();
-    let path = it.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
+    let target = it.next().unwrap_or("").to_string();
+    let path = target.split('?').next().unwrap_or("").to_string();
     let api_key = extract_api_key(&head);
     let headers: Vec<(String, String)> = head.lines().skip(1).filter_map(|line| {
         let (n, v) = line.split_once(':')?;
@@ -192,11 +228,12 @@ fn handle_conn(stream: &mut std::net::TcpStream, gw: &Gateway) {
     // Content-Length. Pre-stream errors come back buffered.
     if content_len <= max_body
         && method == "POST"
-        && (path == "/v1/chat/completions" || path == "/v1/messages")
+        && matches!(path.as_str(), "/v1/chat/completions" | "/chat/completions"
+            | "/v1/messages" | "/messages")
     {
         if let Ok(body) = serde_json::from_str::<serde_json::Value>(&body_text) {
             if body["stream"].as_bool() == Some(true) {
-                let protocol = if path == "/v1/messages" { "anthropic" } else { "openai" };
+                let protocol = if path.ends_with("/messages") { "anthropic" } else { "openai" };
                 let resp = {
                     let cell = std::cell::RefCell::new(&mut *stream);
                     let mut head_sink = |code: u16, content_type: &str,
@@ -224,8 +261,9 @@ fn handle_conn(stream: &mut std::net::TcpStream, gw: &Gateway) {
                         s.write_all(frame.as_bytes())?;
                         s.flush()
                     };
-                    gw.handle_streaming(protocol, &body, api_key.as_deref(),
-                                        &mut head_sink, &mut frame_sink)
+                    gw.handle_streaming_with_headers(
+                        protocol, &body, api_key.as_deref(), &headers,
+                        &mut head_sink, &mut frame_sink)
                 };
                 if !resp.streamed {
                     write_buffered(stream, resp.status, &resp.content_type,
@@ -234,6 +272,37 @@ fn handle_conn(stream: &mut std::net::TcpStream, gw: &Gateway) {
                 return;
             }
         }
+    }
+
+    // Wave 18: media paths accept multipart/binary bodies verbatim
+    // (transcription/image uploads) and may return binary audio;
+    // dispatch raw and write exact bytes.
+    let is_media = method == "POST" && matches!(path.as_str(),
+        "/v1/rerank" | "/v1/images/generations" | "/v1/images/edits"
+        | "/v1/images/variations" | "/v1/audio/speech"
+        | "/v1/audio/transcriptions" | "/v1/audio/translations"
+        | "/v1/moderations" | "/v1/completions");
+    if is_media {
+        if content_len > 32 * 1024 * 1024 {
+            let err = unified_gateway::errors::GatewayError::too_large(
+                "body", format!("media body too large: {content_len} bytes"));
+            let (status, v) = err.render("openai");
+            write_buffered(stream, status, "application/json", &[], &v.to_string());
+            return;
+        }
+        let raw_body: Vec<u8> = match header_end {
+            Some(he) => buf[he..buf.len().min(he + content_len)].to_vec(),
+            None => Vec::new(),
+        };
+        let content_type = headers.iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone());
+        let resp = gw.handle_http_raw(
+            &method, &target, &headers, content_type.as_deref(), &raw_body);
+        write_buffered_bytes(
+            stream, resp.status, &resp.content_type, &resp.headers,
+            resp.body_bytes());
+        return;
     }
 
     let (status, content_type, headers, body) = if content_len > max_body {
@@ -245,53 +314,54 @@ fn handle_conn(stream: &mut std::net::TcpStream, gw: &Gateway) {
         let (s, v) = err.render(protocol);
         (s, "application/json".to_string(), Vec::new(), v.to_string())
     } else {
-        match (method.as_str(), path.as_str()) {
-            ("GET", "/health") => (
-                200,
-                "application/json".into(),
-                Vec::new(),
-                "{\"ok\":true,\"tool\":\"unified-gateway\"}".into(),
-            ),
-            ("GET", "/v1/models") | ("POST", "/v1/embeddings")
-            | ("GET", "/admin/virtual-keys") | ("POST", "/admin/virtual-keys")
-            | ("POST", "/admin/virtual-keys/revoke") | ("POST", "/admin/virtual-keys/rotate")
-            | ("GET", "/admin/virtual-keys/teams") | ("POST", "/admin/virtual-keys/teams") => {
-                // Wave 9: embeddings + virtual-key admin via the
-                // gateway HTTP dispatcher (auth inside).
-                let body: serde_json::Value =
-                    serde_json::from_str(&body_text).unwrap_or(serde_json::json!({}));
-                let resp = gw.handle_http(&method, &path, &headers, &body);
-                (resp.status, resp.content_type, resp.headers, resp.body)
-            }
-            ("POST", "/v1/chat/completions") | ("POST", "/v1/messages") => {
-                let protocol = if path == "/v1/messages" { "anthropic" } else { "openai" };
-                match serde_json::from_str::<serde_json::Value>(&body_text) {
-                    Ok(body) => {
-                        let resp = gw.handle(protocol, &body, api_key.as_deref());
-                        (resp.status, resp.content_type, resp.headers, resp.body)
-                    }
-                    Err(e) => {
-                        let err = unified_gateway::errors::GatewayError::invalid(
-                            "body",
-                            format!("request body is not valid JSON: {e}"),
-                        );
-                        let (s, v) = err.render(protocol);
-                        (s, "application/json".into(), Vec::new(), v.to_string())
-                    }
-                }
-            }
-            _ => {
-                let err = unified_gateway::errors::GatewayError::new(
-                    unified_gateway::errors::ErrorKind::ModelNotFound,
-                    format!("no route {method} {path}"),
-                );
-                let (s, v) = err.render("openai");
-                (s, "application/json".into(), Vec::new(), v.to_string())
-            }
-        }
+        // Wave 17: every buffered route delegates to the one HTTP
+        // dispatcher, so gateway-serve can never drift behind the
+        // library again (it previously 404ed /v1/responses,
+        // count_tokens, model retrieve, aliases, /healthz, /metrics
+        // and the Gemini ingress that handle_http already served).
+        // Malformed JSON on a body route is a 400, not an empty body.
+        let raw_body: Vec<u8> = match header_end {
+            Some(he) => buf[he..buf.len().min(he + content_len)].to_vec(),
+            None => Vec::new(),
+        };
+        let content_type = headers.iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone());
+        let resp = gw.handle_http_raw(
+            &method, &target, &headers, content_type.as_deref(), &raw_body);
+        write_buffered_bytes(
+            stream, resp.status, &resp.content_type, &resp.headers,
+            resp.body_bytes());
+        return;
     };
 
     write_buffered(stream, status, &content_type, &headers, &body);
+}
+
+fn write_buffered_bytes(
+    stream: &mut std::net::TcpStream,
+    status: u16,
+    content_type: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) {
+    let mut resp = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reason(status),
+        body.len()
+    );
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+            || !safe_header(k, v) {
+            continue;
+        }
+        resp.push_str(&format!("{k}: {v}\r\n"));
+    }
+    resp.push_str("\r\n");
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
 }
 
 fn write_buffered(

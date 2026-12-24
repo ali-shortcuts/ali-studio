@@ -13,15 +13,19 @@ pub mod export;
 pub mod http;
 pub mod live_matrix;
 pub mod monitor;
+pub mod plugins;
 pub mod portscan;
+pub mod registry;
+pub mod suite;
 mod timeutil;
 pub mod tls;
+pub mod tls_depth;
 pub mod watch;
 
 use serde::Serialize;
 #[cfg(test)]
 use std::io::Write;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
