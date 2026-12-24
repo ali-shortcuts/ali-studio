@@ -10,16 +10,17 @@ use unified_engines::{capability_table, Execution};
 
 #[test]
 fn wave16_capability_counts_are_honest() {
-    // Wave 15: 13 native + 8 ffmpeg + 1 blender (unproven absent).
-    // Wave 16 adds 3 native timeline rows; engine rows unchanged.
+    // Wave 16: 16 native + 8 ffmpeg + 1 blender (unproven absent).
+    // Wave 17 adds 8 native FFmpeg-native rows + 1 explicit
+    // compressed-codec engine row.
     let absent = counts(true, false);
-    assert_eq!(absent.native_rows, 16);
-    assert_eq!(absent.engine_driven_rows, 8);
+    assert_eq!(absent.native_rows, 24);
+    assert_eq!(absent.engine_driven_rows, 9);
     assert_eq!(absent.engine_absent_unproven_rows, 1);
-    assert_eq!(absent.capability_rows, 25);
+    assert_eq!(absent.capability_rows, 34);
     let present = counts(true, true);
-    assert_eq!(present.native_rows, 16);
-    assert_eq!(present.engine_driven_rows, 9);
+    assert_eq!(present.native_rows, 24);
+    assert_eq!(present.engine_driven_rows, 10);
     assert_eq!(present.engine_absent_unproven_rows, 0);
     assert_eq!(absent.engines_used_by_crate, 3);
     assert_eq!(absent.known_engines_inventoried, 10);
@@ -32,7 +33,12 @@ fn wave16_capability_counts_are_honest() {
     // No native row claims transcoding or 3D rendering.
     for row in capability_table(true, false) {
         if row.execution.is_native() {
-            assert!(!row.capability.starts_with("transcode"));
+            assert!(
+                !row.capability.starts_with("transcode")
+                    || row.capability.contains("PNG/PPM sequence"),
+                "unscoped native transcode claim: {}",
+                row.capability
+            );
             assert!(!row.capability.starts_with("3D"));
         }
     }

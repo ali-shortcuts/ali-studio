@@ -11,7 +11,7 @@
 
 use unified_engines::detect::DetectionReport;
 use unified_engines::inventory;
-use unified_engines::{capability_table, license};
+use unified_engines::{capability_table, license, native_graph, native_media};
 
 fn main() {
     let json = std::env::args().any(|a| a == "--json");
@@ -30,6 +30,9 @@ fn main() {
             "counts": inventory::counts(report.ffmpeg.present, report.blender.present),
             "engine_inventory": inventory::engine_inventory(),
             "conversion_roadmap": inventory::conversion_roadmap(),
+            "ffmpeg_capabilities": native_media::ffmpeg_capabilities(Some(&report.ffmpeg)),
+            "native_filter_registry": native_graph::filter_registry(),
+            "licence_map": native_media::licence_map(),
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
     } else {

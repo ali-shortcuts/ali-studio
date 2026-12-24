@@ -84,9 +84,16 @@ fn ffmpeg_tools_available() -> bool {
     })
 }
 
+fn ffmpeg_skill_available(script: &str) -> bool {
+    if std::env::var("UNIFIED_REQUIRE_FFMPEG").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    ffmpeg_skill_dir().join("scripts").join(script).is_file()
+}
+
 #[test]
 fn caption_burn_verifies() {
-    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
+    if !ffmpeg_tools_available() || !ffmpeg_skill_available("caption.py") { eprintln!("skipping: ffmpeg/ffprobe or ffmpeg-skill caption.py not available"); return; }
     let (input, srt) = fixture();
     let out = work_dir().join("test-captioned.mp4");
     let r = run_caption(&CaptionRequest {
@@ -106,7 +113,7 @@ fn caption_burn_verifies() {
 
 #[test]
 fn caption_mux_verifies() {
-    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
+    if !ffmpeg_tools_available() || !ffmpeg_skill_available("caption.py") { eprintln!("skipping: ffmpeg/ffprobe or ffmpeg-skill caption.py not available"); return; }
     let (input, srt) = fixture();
     let out = work_dir().join("test-captioned-mux.mp4");
     let r = run_caption(&CaptionRequest {
@@ -150,7 +157,7 @@ fn overlay_drawtext_verifies() {
 
 #[test]
 fn loudness_two_pass_verifies() {
-    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
+    if !ffmpeg_tools_available() || !ffmpeg_skill_available("loudness.py") { eprintln!("skipping: ffmpeg/ffprobe or ffmpeg-skill loudness.py not available"); return; }
     let (input, _) = fixture();
     let out = work_dir().join("test-loudnorm.mp4");
     let r = run_loudness(&LoudnessRequest {
@@ -172,7 +179,7 @@ fn loudness_two_pass_verifies() {
 
 #[test]
 fn loudness_measure_only_verifies() {
-    if !ffmpeg_tools_available() { eprintln!("skipping: ffmpeg/ffprobe not available"); return; }
+    if !ffmpeg_tools_available() || !ffmpeg_skill_available("loudness.py") { eprintln!("skipping: ffmpeg/ffprobe or ffmpeg-skill loudness.py not available"); return; }
     let (input, _) = fixture();
     let r = run_loudness(&LoudnessRequest {
         input,

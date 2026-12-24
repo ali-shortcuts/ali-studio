@@ -128,8 +128,9 @@ pub fn mlt_xml(title: &str, clips: &[Clip], fps: f64) -> String {
     let mut entries = String::new();
     for (i, c) in clips.iter().enumerate() {
         producers.push_str(&format!(
-            "  <producer id=\"clip{i}\">\n    <property name=\"resource\">{}</property>\n    <property name=\"length\">{}</property>\n  </producer>\n",
+            "  <producer id=\"clip{i}\">\n    <property name=\"resource\">{}</property>\n    <property name=\"name\">{}</property>\n    <property name=\"length\">{}</property>\n  </producer>\n",
             xml_escape(&c.source),
+            xml_escape(&c.name),
             timecode(c.end_s, fps)
         ));
         entries.push_str(&format!(

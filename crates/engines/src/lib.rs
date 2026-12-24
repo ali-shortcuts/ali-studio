@@ -58,10 +58,17 @@ pub mod image;
 pub mod inflate;
 pub mod inventory;
 pub mod license;
+pub mod native_audio;
+pub mod native_frames;
+pub mod native_graph;
+pub mod native_media;
+pub mod native_mp4;
+pub mod native_webm;
 pub mod runner;
 pub mod subtitles;
 pub mod timeline;
 pub mod wav;
+pub mod wave19;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -165,13 +172,31 @@ pub fn capability_table(ffmpeg_present: bool, blender_present: bool) -> Vec<Capa
         row("MP4/MOV container probe subset + PNG/JPEG/GIF header dimensions", Execution::NativeRust,
             "Wave 15 native slice (container.rs): brands, duration, track kind/size/codec fourcc, faststart. Full probing stays ffprobe."),
         row("media-engine inventory, bundling audit, conversion roadmap", Execution::NativeRust,
-            "Wave 15 (inventory.rs): 10 known engines inventoried (incl. licence-gated Remotion, never invoked), only ffmpeg/ffprobe/blender used; a bundle is claimed only when binaries are really present."),
+            "Wave 15/17 (inventory.rs): 10 known engines inventoried (incl. licence-gated Remotion, never invoked), only ffmpeg/ffprobe/blender used; a bundle is claimed only when binaries are really present."),
         row("timeline interchange authoring (EDL/OTIO/MLT/FCPXML/OBS/VSE documents)", Execution::NativeRust,
             "Wave 16 native slice (timeline.rs): documents authored from supplied clip lists; opening/rendering stays with the editor/engine."),
         row("scene/silence detection over supplied scores/levels + loudness gain decision", Execution::NativeRust,
             "Wave 16 native slice (timeline.rs): analysis of caller-supplied measurements; decoding frames/audio to measure stays engine work."),
         row("animation tween sampling, exposure sheets, sprite-sheet layout", Execution::NativeRust,
             "Wave 16 native slice (timeline.rs): keyframe/timing/grid math; drawing and rendering stay with the animation tool/engine."),
+        row("native probe/demux MP4/MOV, WebM/Matroska, WAV, MP3 (+AVI/image headers)", Execution::NativeRust,
+            "Wave 17 (native_media/native_mp4/native_webm): sample tables, EBML tracks/clusters, MP3 frame table + ID3, exact packet offsets/timestamps/keyframes."),
+        row("native mux/remux/trim/concat MP4/MOV + WebM/Matroska + MP3 (packet level)", Execution::NativeRust,
+            "Wave 17: rebuilt faststart MP4 / EBML WebM / frame-exact MP3; codec payloads copied from the user's file, never decoded. Video trim pre-rolls to keyframe."),
+        row("filter-graph model: parse/validate/render + native execution subset", Execution::NativeRust,
+            "Wave 17 (native_graph): FFmpeg-style graph syntax, registry labels every node native vs engine; renders back to ffmpeg syntax for fallback."),
+        row("native video filters on decoded frames (scale/crop/pad/eq/hue/blur/fade/overlay/xfade/stack/drawbox/drawtext)", Execution::NativeRust,
+            "Wave 17 (native_frames). Getting frames out of / into compressed codecs stays engine work."),
+        row("frame interpolation (minterpolate-equivalent: blend + motion-compensated)", Execution::NativeRust,
+            "Wave 17 own block-matching algorithm; equivalent operation, not FFmpeg's code or a quality-parity claim."),
+        row("native subtitle burn-in (plain SRT/WebVTT, bitmap font)", Execution::NativeRust,
+            "Wave 17. Styled ASS rendering stays libass/engine."),
+        row("native transcode to PNG/PPM sequence, raw RGB24, YUV420P, uncompressed AVI, PCM WAV", Execution::NativeRust,
+            "Wave 17: targets needing no compressed codec."),
+        row("native audio filters (amix/ducking/acrossfade/atempo WSOLA/echo/EQ/pan/silence trim)", Execution::NativeRust,
+            "Wave 17 (native_audio) on decoded PCM; LUFS loudnorm stays engine."),
+        row("compressed codec decode/encode (H.264/HEVC/VP9/AV1/AAC/Opus/JPEG...)", ff.clone(),
+            "Not reimplemented; labelled ffmpeg fallback chosen by native_media::route after capability probe (version + minterpolate + encoders/filters)."),
         row("Blender Python script generation + validation", Execution::NativeRust,
             "Scene/text/3D-title scripts are generated and statically validated in Rust; user text is JSON-encoded, never interpolated raw."),
         row("3D scene / 3D title rendering", bl,

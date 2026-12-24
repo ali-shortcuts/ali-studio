@@ -1436,6 +1436,971 @@ pub fn render_metrics_text(
     render_prometheus(&analyze_monitor(text, store, now_ms), snapshot)
 }
 
+
+// ---------------------------------------------------------------------------
+// Wave 19: agent-step timeline schema + no-progress alerts
+// ---------------------------------------------------------------------------
+//
+// One bounded record per agent step, so a run can be replayed as
+// goal -> plan -> observe -> act -> validate -> (retry | handoff |
+// artifact) without storing any prompt, page text, secret, cookie,
+// URL, screenshot, or free-text detail. Every string field is either
+// a bounded vocabulary value (kind / role / outcome), a validated
+// identifier (run / section / tool / skill / artifact kind), or a
+// bounded UPPER_SNAKE code (cause / next step). The parser rejects
+// unknown keys outright, so a caller cannot smuggle page text in
+// under a new field name; rejected lines are counted, never copied.
+
+/// Agent timeline schema version, embedded in every event.
+pub const AGENT_TIMELINE_SCHEMA_VERSION: u32 = 1;
+/// A single step at or above this duration is flagged `long_step`.
+pub const AGENT_LONG_STEP_MS: u64 = 120_000;
+/// Consecutive observe/act/retry steps with an unchanged progress
+/// fingerprint at or above this count are flagged `no_progress`.
+pub const AGENT_NO_PROGRESS_REPEATS: usize = 3;
+/// Retries sharing one fingerprint at or above this count are
+/// flagged `retry_loop`.
+pub const AGENT_RETRY_LOOP_REPEATS: usize = 3;
+
+/// Keys that must never appear in a timeline record. The parser
+/// rejects any line carrying one (and any other unknown key).
+pub const AGENT_TIMELINE_FORBIDDEN_KEYS: &[&str] = &[
+    "prompt", "page_text", "page", "text", "content", "html",
+    "secret", "token", "cookie", "cookies", "password",
+    "authorization", "api_key", "credential", "credentials",
+    "screenshot", "url", "message", "detail", "details", "note",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStepKind {
+    Goal,
+    Plan,
+    Observe,
+    Act,
+    Validate,
+    Handoff,
+    Retry,
+    Artifact,
+}
+
+impl AgentStepKind {
+    pub const ALL: &[AgentStepKind] = &[
+        AgentStepKind::Goal, AgentStepKind::Plan, AgentStepKind::Observe,
+        AgentStepKind::Act, AgentStepKind::Validate, AgentStepKind::Handoff,
+        AgentStepKind::Retry, AgentStepKind::Artifact,
+    ];
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentStepKind::Goal => "goal",
+            AgentStepKind::Plan => "plan",
+            AgentStepKind::Observe => "observe",
+            AgentStepKind::Act => "act",
+            AgentStepKind::Validate => "validate",
+            AgentStepKind::Handoff => "handoff",
+            AgentStepKind::Retry => "retry",
+            AgentStepKind::Artifact => "artifact",
+        }
+    }
+    pub fn parse(raw: &str) -> Option<AgentStepKind> {
+        AgentStepKind::ALL.iter().copied().find(|k| k.as_str() == raw)
+    }
+}
+
+/// Who performed the step. `browser` / `computer` name the surface
+/// being observed or probed; they never imply a live launch or
+/// live input happened (that proof belongs to the owning section).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Planner,
+    Actor,
+    Validator,
+    Browser,
+    Computer,
+    Tool,
+    Human,
+}
+
+impl AgentRole {
+    pub const ALL: &[AgentRole] = &[
+        AgentRole::Planner, AgentRole::Actor, AgentRole::Validator,
+        AgentRole::Browser, AgentRole::Computer, AgentRole::Tool,
+        AgentRole::Human,
+    ];
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentRole::Planner => "planner",
+            AgentRole::Actor => "actor",
+            AgentRole::Validator => "validator",
+            AgentRole::Browser => "browser",
+            AgentRole::Computer => "computer",
+            AgentRole::Tool => "tool",
+            AgentRole::Human => "human",
+        }
+    }
+    pub fn parse(raw: &str) -> Option<AgentRole> {
+        AgentRole::ALL.iter().copied().find(|r| r.as_str() == raw)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentOutcome {
+    Observed,
+    Ok,
+    Failed,
+    Refused,
+    AskFirst,
+    Skipped,
+}
+
+impl AgentOutcome {
+    pub const ALL: &[AgentOutcome] = &[
+        AgentOutcome::Observed, AgentOutcome::Ok, AgentOutcome::Failed,
+        AgentOutcome::Refused, AgentOutcome::AskFirst, AgentOutcome::Skipped,
+    ];
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentOutcome::Observed => "observed",
+            AgentOutcome::Ok => "ok",
+            AgentOutcome::Failed => "failed",
+            AgentOutcome::Refused => "refused",
+            AgentOutcome::AskFirst => "ask_first",
+            AgentOutcome::Skipped => "skipped",
+        }
+    }
+    pub fn parse(raw: &str) -> Option<AgentOutcome> {
+        AgentOutcome::ALL.iter().copied().find(|o| o.as_str() == raw)
+    }
+}
+
+/// Constructor input for [`AgentStepEvent::new`]. All strings are
+/// validated; free text is refused, not redacted-and-kept.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentStepInput<'a> {
+    pub run_id: &'a str,
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub kind: AgentStepKind,
+    pub role: AgentRole,
+    pub section: &'a str,
+    pub tool_id: Option<&'a str>,
+    pub skill_id: Option<&'a str>,
+    pub outcome: AgentOutcome,
+    pub cause_code: Option<&'a str>,
+    pub next_step_code: Option<&'a str>,
+    /// Hash of the observed state (never the state itself), used
+    /// for no-progress detection. Hex, 16..=64 chars, optionally
+    /// prefixed `a1-` / `3-`.
+    pub state_fingerprint: Option<&'a str>,
+    /// Bounded artifact kind id (e.g. `report-json`); only valid on
+    /// `artifact` steps. Paths and content never belong here.
+    pub artifact_kind: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStepEvent {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub seq: u64,
+    pub ts_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub kind: AgentStepKind,
+    pub role: AgentRole,
+    pub section: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    pub outcome: AgentOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_kind: Option<String>,
+    /// `a1-<32 hex>` over kind/role/section/tool/skill/outcome/
+    /// cause. Excludes run id and timestamps, so the same failing
+    /// step fingerprints identically across runs.
+    pub fingerprint: String,
+}
+
+fn validate_agent_id(field: &str, raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    let ok = (1..=96).contains(&value.len())
+        && value.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit()
+                || matches!(c, '.' | '_' | '-')
+        })
+        && !value.contains("..")
+        && sanitize_identifier(value) != "redacted";
+    if ok {
+        Ok(value.to_string())
+    } else {
+        Err(format!(
+            "{field} must be a bounded lowercase identifier, not free text"
+        ))
+    }
+}
+
+fn validate_agent_code(field: &str, raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    let ok = (1..=96).contains(&value.len())
+        && value.chars().all(|c| {
+            c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'
+        })
+        && value.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && sanitize_identifier(value) != "redacted";
+    if !ok {
+        return Err(format!(
+            "{field} must be a bounded UPPER_SNAKE code, not free text"
+        ));
+    }
+    Ok(normalize_cause_code(value))
+}
+
+fn validate_state_fingerprint(raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    let hex = value
+        .strip_prefix("a1-")
+        .or_else(|| value.strip_prefix("3-"))
+        .unwrap_or(value);
+    if (16..=64).contains(&hex.len())
+        && hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        Ok(value.to_string())
+    } else {
+        Err("state_fingerprint must be a lowercase hex hash".to_string())
+    }
+}
+
+impl AgentStepEvent {
+    pub fn new(input: AgentStepInput<'_>) -> Result<AgentStepEvent, String> {
+        if input.seq == 0 {
+            return Err("seq must start at 1".to_string());
+        }
+        if input.artifact_kind.is_some() && input.kind != AgentStepKind::Artifact {
+            return Err("artifact_kind is only valid on artifact steps".to_string());
+        }
+        if input.kind == AgentStepKind::Act
+            && input.tool_id.is_none()
+            && input.skill_id.is_none()
+        {
+            return Err("act steps must name a tool_id or skill_id".to_string());
+        }
+        let run_id = validate_agent_id("run_id", input.run_id)?;
+        let section = validate_agent_id("section", input.section)?;
+        let tool_id = input.tool_id.map(|v| validate_agent_id("tool_id", v)).transpose()?;
+        let skill_id = input.skill_id.map(|v| validate_agent_id("skill_id", v)).transpose()?;
+        let cause_code = input.cause_code.map(|v| validate_agent_code("cause_code", v)).transpose()?;
+        let next_step_code = input
+            .next_step_code
+            .map(|v| validate_agent_code("next_step_code", v))
+            .transpose()?;
+        let state_fingerprint = input
+            .state_fingerprint
+            .map(validate_state_fingerprint)
+            .transpose()?;
+        let artifact_kind = input
+            .artifact_kind
+            .map(|v| validate_agent_id("artifact_kind", v))
+            .transpose()?;
+        let material = format!(
+            "agent-timeline-v{AGENT_TIMELINE_SCHEMA_VERSION}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            input.kind.as_str(),
+            input.role.as_str(),
+            section,
+            tool_id.as_deref().unwrap_or("-"),
+            skill_id.as_deref().unwrap_or("-"),
+            input.outcome.as_str(),
+            cause_code.as_deref().unwrap_or("-"),
+        );
+        Ok(AgentStepEvent {
+            schema_version: AGENT_TIMELINE_SCHEMA_VERSION,
+            run_id,
+            seq: input.seq,
+            ts_ms: input.ts_ms,
+            duration_ms: input.duration_ms,
+            kind: input.kind,
+            role: input.role,
+            section,
+            tool_id,
+            skill_id,
+            outcome: input.outcome,
+            cause_code,
+            next_step_code,
+            state_fingerprint,
+            artifact_kind,
+            fingerprint: format!("a1-{}", &sha256_hex(material.as_bytes())[..32]),
+        })
+    }
+
+    /// Progress identity for no-progress detection: the caller's
+    /// state hash when present, else the step fingerprint.
+    pub fn progress_key(&self) -> &str {
+        self.state_fingerprint.as_deref().unwrap_or(&self.fingerprint)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTimelineParse {
+    pub events: Vec<AgentStepEvent>,
+    pub malformed_lines: usize,
+    /// Well-formed JSON lines refused by the schema (unknown or
+    /// forbidden keys, bad vocabularies, fingerprint mismatch).
+    pub rejected_lines: usize,
+    pub blank_lines: usize,
+}
+
+/// Parse agent-timeline JSONL strictly. A line carrying a prompt,
+/// page text, a secret, or any unknown key is rejected whole and
+/// counted; its values are never copied into the result.
+pub fn parse_agent_timeline_jsonl(text: &str) -> AgentTimelineParse {
+    const ALLOWED: &[&str] = &[
+        "schema_version", "run_id", "seq", "ts_ms", "duration_ms",
+        "kind", "role", "section", "tool_id", "skill_id", "outcome",
+        "cause_code", "next_step_code", "state_fingerprint",
+        "artifact_kind", "fingerprint",
+    ];
+    let mut out = AgentTimelineParse::default();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            out.blank_lines += 1;
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            out.malformed_lines += 1;
+            continue;
+        };
+        let Some(obj) = value.as_object() else {
+            out.rejected_lines += 1;
+            continue;
+        };
+        if obj.keys().any(|k| !ALLOWED.contains(&k.as_str())) {
+            out.rejected_lines += 1;
+            continue;
+        }
+        let get_str = |key: &str| obj.get(key).and_then(serde_json::Value::as_str);
+        let get_u64 = |key: &str| obj.get(key).and_then(serde_json::Value::as_u64);
+        let opt_str = |key: &str| -> Option<Option<&str>> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Some(None),
+                Some(v) => v.as_str().map(Some),
+            }
+        };
+        let parsed = (|| -> Option<AgentStepEvent> {
+            if obj.get("schema_version").and_then(serde_json::Value::as_u64)
+                != Some(AGENT_TIMELINE_SCHEMA_VERSION as u64)
+            {
+                return None;
+            }
+            let duration_ms = match obj.get("duration_ms") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v.as_u64()?),
+            };
+            let event = AgentStepEvent::new(AgentStepInput {
+                run_id: get_str("run_id")?,
+                seq: get_u64("seq")?,
+                ts_ms: get_u64("ts_ms")?,
+                duration_ms,
+                kind: AgentStepKind::parse(get_str("kind")?)?,
+                role: AgentRole::parse(get_str("role")?)?,
+                section: get_str("section")?,
+                tool_id: opt_str("tool_id")?,
+                skill_id: opt_str("skill_id")?,
+                outcome: AgentOutcome::parse(get_str("outcome")?)?,
+                cause_code: opt_str("cause_code")?,
+                next_step_code: opt_str("next_step_code")?,
+                state_fingerprint: opt_str("state_fingerprint")?,
+                artifact_kind: opt_str("artifact_kind")?,
+            })
+            .ok()?;
+            // A stored fingerprint must match the recomputed one;
+            // a mismatch means the record was edited after the fact.
+            match get_str("fingerprint") {
+                Some(stored) if stored == event.fingerprint => {}
+                _ => return None,
+            }
+            Some(event)
+        })();
+        match parsed {
+            Some(event) => out.events.push(event),
+            None => out.rejected_lines += 1,
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTimelineAlert {
+    /// Bounded alert kind, e.g. `no_progress`, `retry_loop`,
+    /// `missing_validate`, `clock_skew`, `long_step`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seq: Option<u64>,
+    pub cause_code: String,
+    pub next_step_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTimelineReport {
+    pub schema_version: u32,
+    pub run_id: Option<String>,
+    pub events: usize,
+    pub first_ts_ms: Option<u64>,
+    pub last_ts_ms: Option<u64>,
+    /// Wall time from first step start to last step end (ms).
+    pub wall_ms: u64,
+    /// Sum of reported step durations (ms); parallel steps can
+    /// make this exceed `wall_ms`, which is not an error.
+    pub total_duration_ms: u64,
+    pub counts_by_kind: BTreeMap<String, usize>,
+    pub counts_by_role: BTreeMap<String, usize>,
+    pub alerts: Vec<AgentTimelineAlert>,
+    pub healthy: bool,
+}
+
+
+fn push_agent_alert(
+    alerts: &mut Vec<AgentTimelineAlert>,
+    kind: &str,
+    fingerprint: Option<String>,
+    count: usize,
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
+    cause_code: &str,
+    next_step_code: &str,
+) {
+    alerts.push(AgentTimelineAlert {
+        kind: kind.to_string(),
+        fingerprint,
+        count,
+        first_seq,
+        last_seq,
+        cause_code: cause_code.to_string(),
+        next_step_code: next_step_code.to_string(),
+    });
+}
+
+/// Analyze one run's timeline: ordering, timing, and the
+/// fingerprint / no-progress alert family. Pure read-side logic;
+/// it never invents a step that was not recorded.
+pub fn analyze_agent_timeline(events: &[AgentStepEvent]) -> AgentTimelineReport {
+    let mut sorted: Vec<&AgentStepEvent> = events.iter().collect();
+    sorted.sort_by_key(|e| (e.seq, e.ts_ms));
+    let mut alerts: Vec<AgentTimelineAlert> = Vec::new();
+
+    let mut counts_by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut counts_by_role: BTreeMap<String, usize> = BTreeMap::new();
+    for e in &sorted {
+        *counts_by_kind.entry(e.kind.as_str().to_string()).or_insert(0) += 1;
+        *counts_by_role.entry(e.role.as_str().to_string()).or_insert(0) += 1;
+    }
+    let first_ts_ms = sorted.iter().map(|e| e.ts_ms).min();
+    let last_end = sorted
+        .iter()
+        .map(|e| e.ts_ms.saturating_add(e.duration_ms.unwrap_or(0)))
+        .max();
+    let last_ts_ms = sorted.iter().map(|e| e.ts_ms).max();
+    let wall_ms = match (first_ts_ms, last_end) {
+        (Some(start), Some(end)) => end.saturating_sub(start),
+        _ => 0,
+    };
+    let total_duration_ms: u64 = sorted
+        .iter()
+        .filter_map(|e| e.duration_ms)
+        .fold(0u64, u64::saturating_add);
+
+    if sorted.is_empty() {
+        push_agent_alert(&mut alerts, "empty_timeline", None, 0, None, None,
+              "NO_AGENT_STEPS_RECORDED", "RECORD_GOAL_AND_PLAN_STEPS");
+    }
+    let run_ids: BTreeSet<&str> = sorted.iter().map(|e| e.run_id.as_str()).collect();
+    if run_ids.len() > 1 {
+        push_agent_alert(&mut alerts, "mixed_run_ids", None, run_ids.len(),
+              sorted.first().map(|e| e.seq), sorted.last().map(|e| e.seq),
+              "TIMELINE_MIXES_RUNS", "SPLIT_TIMELINE_BY_RUN_ID");
+    }
+    // Sequence integrity + clock order, in seq order.
+    let mut seen_seq: BTreeSet<u64> = BTreeSet::new();
+    let mut duplicate_seq = 0usize;
+    let mut clock_skew = 0usize;
+    let mut prev: Option<&AgentStepEvent> = None;
+    for e in &sorted {
+        if !seen_seq.insert(e.seq) {
+            duplicate_seq += 1;
+        }
+        if let Some(p) = prev {
+            if e.ts_ms < p.ts_ms {
+                clock_skew += 1;
+            }
+        }
+        prev = Some(e);
+    }
+    if duplicate_seq > 0 {
+        push_agent_alert(&mut alerts, "duplicate_seq", None, duplicate_seq,
+              sorted.first().map(|e| e.seq), sorted.last().map(|e| e.seq),
+              "DUPLICATE_STEP_SEQUENCE", "ASSIGN_MONOTONIC_SEQ_PER_RUN");
+    }
+    if let (Some(min), Some(max)) = (seen_seq.iter().next(), seen_seq.iter().next_back()) {
+        let expected = (max - min + 1) as usize;
+        if expected > seen_seq.len() {
+            push_agent_alert(&mut alerts, "seq_gap", None, expected - seen_seq.len(),
+                  Some(*min), Some(*max),
+                  "MISSING_STEP_SEQUENCE", "CHECK_MONITOR_WRITE_PATH");
+        }
+    }
+    if clock_skew > 0 {
+        push_agent_alert(&mut alerts, "clock_skew", None, clock_skew,
+              sorted.first().map(|e| e.seq), sorted.last().map(|e| e.seq),
+              "TIMESTAMP_MOVES_BACKWARD", "USE_MONOTONIC_MS_TIMESTAMPS");
+    }
+    for e in &sorted {
+        if e.duration_ms.map(|d| d >= AGENT_LONG_STEP_MS).unwrap_or(false) {
+            push_agent_alert(&mut alerts, "long_step", Some(e.fingerprint.clone()), 1,
+                  Some(e.seq), Some(e.seq),
+                  "STEP_DURATION_OVER_THRESHOLD", "SPLIT_STEP_OR_RAISE_BUDGET_EXPLICITLY");
+        }
+    }
+
+    let has_goal = sorted.iter().any(|e| e.kind == AgentStepKind::Goal);
+    let has_plan = sorted.iter().any(|e| e.kind == AgentStepKind::Plan);
+    if !sorted.is_empty() && !has_goal {
+        push_agent_alert(&mut alerts, "missing_goal", None, 1,
+              sorted.first().map(|e| e.seq), sorted.first().map(|e| e.seq),
+              "RUN_STARTS_WITHOUT_GOAL", "RECORD_GOAL_STEP_FIRST");
+    }
+    if !sorted.is_empty() && !has_plan {
+        push_agent_alert(&mut alerts, "missing_plan", None, 1,
+              sorted.first().map(|e| e.seq), sorted.first().map(|e| e.seq),
+              "RUN_HAS_NO_PLAN_STEP", "RECORD_PLAN_STEP_BEFORE_ACTING");
+    }
+
+    // Flow checks: act-before-plan, unvalidated success, unhandled
+    // failure, handoff without cause, artifact without validation.
+    let mut plan_seen = false;
+    let mut validate_ok_seen = false;
+    let mut pending_act: Vec<&AgentStepEvent> = Vec::new();
+    let mut unhandled_failure: Vec<&AgentStepEvent> = Vec::new();
+    let mut act_before_plan = 0usize;
+    for e in &sorted {
+        match e.kind {
+            AgentStepKind::Plan => plan_seen = true,
+            AgentStepKind::Act => {
+                if !plan_seen {
+                    act_before_plan += 1;
+                }
+                match e.outcome {
+                    AgentOutcome::Ok => pending_act.push(e),
+                    AgentOutcome::Failed | AgentOutcome::Refused => {
+                        unhandled_failure.push(e)
+                    }
+                    _ => {}
+                }
+            }
+            AgentStepKind::Validate => {
+                if e.outcome == AgentOutcome::Ok {
+                    validate_ok_seen = true;
+                    pending_act.clear();
+                    unhandled_failure.clear();
+                } else if matches!(e.outcome, AgentOutcome::Failed | AgentOutcome::Refused) {
+                    // A failed validation is itself a failure that
+                    // needs a retry or handoff after it.
+                    unhandled_failure.push(e);
+                }
+            }
+            AgentStepKind::Retry | AgentStepKind::Handoff => {
+                unhandled_failure.clear();
+                if e.kind == AgentStepKind::Handoff {
+                    if e.cause_code.is_none() || e.next_step_code.is_none() {
+                        push_agent_alert(&mut alerts, "handoff_without_cause", Some(e.fingerprint.clone()), 1,
+                              Some(e.seq), Some(e.seq),
+                              "HANDOFF_MISSING_CAUSE_OR_NEXT_CODE", "RECORD_CAUSE_AND_NEXT_STEP_CODES");
+                    }
+                    if !pending_act.is_empty() {
+                        push_agent_alert(&mut alerts, "missing_validate",
+                              pending_act.first().map(|a| a.fingerprint.clone()),
+                              pending_act.len(),
+                              pending_act.first().map(|a| a.seq),
+                              pending_act.last().map(|a| a.seq),
+                              "ACT_SUCCEEDED_WITHOUT_VALIDATE",
+                              "VALIDATE_BEFORE_HANDOFF");
+                        pending_act.clear();
+                    }
+                }
+            }
+            AgentStepKind::Artifact => {
+                if !validate_ok_seen {
+                    push_agent_alert(&mut alerts, "artifact_without_validate", Some(e.fingerprint.clone()), 1,
+                          Some(e.seq), Some(e.seq),
+                          "ARTIFACT_BEFORE_ANY_VALIDATE_OK",
+                          "VALIDATE_BEFORE_PUBLISHING_ARTIFACT");
+                }
+                if !pending_act.is_empty() {
+                    push_agent_alert(&mut alerts, "missing_validate",
+                          pending_act.first().map(|a| a.fingerprint.clone()),
+                          pending_act.len(),
+                          pending_act.first().map(|a| a.seq),
+                          pending_act.last().map(|a| a.seq),
+                          "ACT_SUCCEEDED_WITHOUT_VALIDATE",
+                          "VALIDATE_BEFORE_ARTIFACT");
+                    pending_act.clear();
+                }
+            }
+            AgentStepKind::Goal | AgentStepKind::Observe => {}
+        }
+    }
+    if act_before_plan > 0 {
+        push_agent_alert(&mut alerts, "act_before_plan", None, act_before_plan,
+              sorted.first().map(|e| e.seq), sorted.last().map(|e| e.seq),
+              "ACT_RECORDED_BEFORE_PLAN", "PLAN_BEFORE_FIRST_ACT");
+    }
+    if !pending_act.is_empty() {
+        push_agent_alert(&mut alerts, "missing_validate",
+              pending_act.first().map(|a| a.fingerprint.clone()),
+              pending_act.len(),
+              pending_act.first().map(|a| a.seq),
+              pending_act.last().map(|a| a.seq),
+              "ACT_SUCCEEDED_WITHOUT_VALIDATE", "ADD_VALIDATE_STEP");
+    }
+    if !unhandled_failure.is_empty() {
+        push_agent_alert(&mut alerts, "unhandled_failure",
+              unhandled_failure.first().map(|a| a.fingerprint.clone()),
+              unhandled_failure.len(),
+              unhandled_failure.first().map(|a| a.seq),
+              unhandled_failure.last().map(|a| a.seq),
+              "FAILED_ACT_WITHOUT_RETRY_HANDOFF_OR_VALIDATE",
+              "RETRY_WITHIN_BOUNDS_OR_HAND_OFF");
+    }
+
+    // No-progress: maximal runs of observe/act/retry sharing one
+    // progress key. A validate-ok or artifact between repeats is
+    // progress by definition and breaks the run (it is not in the
+    // observe/act/retry kind set, so it resets the run below).
+    let mut run: Vec<&AgentStepEvent> = Vec::new();
+    let flush_run = |run: &Vec<&AgentStepEvent>,
+                     alerts: &mut Vec<AgentTimelineAlert>| {
+        if run.len() >= AGENT_NO_PROGRESS_REPEATS {
+            alerts.push(AgentTimelineAlert {
+                kind: "no_progress".to_string(),
+                fingerprint: run.first().map(|e| e.fingerprint.clone()),
+                count: run.len(),
+                first_seq: run.first().map(|e| e.seq),
+                last_seq: run.last().map(|e| e.seq),
+                cause_code: "STATE_FINGERPRINT_UNCHANGED".to_string(),
+                next_step_code: "CHANGE_STRATEGY_OR_HAND_OFF".to_string(),
+            });
+        }
+    };
+    for e in &sorted {
+        let looping_kind = matches!(
+            e.kind,
+            AgentStepKind::Observe | AgentStepKind::Act | AgentStepKind::Retry
+        );
+        if looping_kind
+            && run.first().map(|f| f.progress_key()) == Some(e.progress_key())
+        {
+            run.push(e);
+        } else {
+            flush_run(&run, &mut alerts);
+            run.clear();
+            if looping_kind {
+                run.push(e);
+            }
+        }
+    }
+    flush_run(&run, &mut alerts);
+
+    // Retry loop: same retry fingerprint repeated, even when other
+    // steps interleave.
+    let mut retries: BTreeMap<&str, Vec<&AgentStepEvent>> = BTreeMap::new();
+    for e in sorted.iter().filter(|e| e.kind == AgentStepKind::Retry) {
+        retries.entry(e.fingerprint.as_str()).or_default().push(e);
+    }
+    for (fingerprint, group) in retries {
+        if group.len() >= AGENT_RETRY_LOOP_REPEATS {
+            push_agent_alert(&mut alerts, "retry_loop", Some(fingerprint.to_string()), group.len(),
+                  group.first().map(|e| e.seq), group.last().map(|e| e.seq),
+                  "SAME_RETRY_FINGERPRINT_REPEATED",
+                  "STOP_RETRYING_AND_HAND_OFF_WITH_EVIDENCE");
+        }
+    }
+
+    AgentTimelineReport {
+        schema_version: AGENT_TIMELINE_SCHEMA_VERSION,
+        run_id: sorted.first().map(|e| e.run_id.clone()),
+        events: sorted.len(),
+        first_ts_ms,
+        last_ts_ms,
+        wall_ms,
+        total_duration_ms,
+        counts_by_kind,
+        counts_by_role,
+        healthy: alerts.is_empty(),
+        alerts,
+    }
+}
+
+/// Machine-readable schema descriptor for frontend / coordinator
+/// wiring. Field list and vocabularies only; no example values
+/// that could be mistaken for real run data.
+pub fn agent_timeline_schema_json() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "agent-timeline",
+        "schema_version": AGENT_TIMELINE_SCHEMA_VERSION,
+        "kinds": AgentStepKind::ALL.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+        "roles": AgentRole::ALL.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+        "outcomes": AgentOutcome::ALL.iter().map(|o| o.as_str()).collect::<Vec<_>>(),
+        "fields": [
+            "schema_version", "run_id", "seq", "ts_ms", "duration_ms",
+            "kind", "role", "section", "tool_id", "skill_id", "outcome",
+            "cause_code", "next_step_code", "state_fingerprint",
+            "artifact_kind", "fingerprint"
+        ],
+        "timing": "ts_ms and duration_ms are integer milliseconds",
+        "fingerprint": "a1-<32 hex> over kind/role/section/tool/skill/outcome/cause; excludes run id and timestamps",
+        "forbidden_keys": AGENT_TIMELINE_FORBIDDEN_KEYS,
+        "privacy": "identifiers and bounded codes only; no secrets, prompt text, page text, URLs, or screenshots",
+        "alerts": [
+            "empty_timeline", "mixed_run_ids", "duplicate_seq", "seq_gap",
+            "clock_skew", "long_step", "missing_goal", "missing_plan",
+            "act_before_plan", "missing_validate", "unhandled_failure",
+            "handoff_without_cause", "artifact_without_validate",
+            "no_progress", "retry_loop"
+        ],
+    })
+}
+
+#[cfg(test)]
+mod agent_timeline_tests {
+    use super::*;
+
+    fn step(
+        seq: u64,
+        kind: AgentStepKind,
+        role: AgentRole,
+        outcome: AgentOutcome,
+    ) -> AgentStepEvent {
+        AgentStepEvent::new(AgentStepInput {
+            run_id: "run-1",
+            seq,
+            ts_ms: seq * 100,
+            duration_ms: Some(10),
+            kind,
+            role,
+            section: "orchestration",
+            tool_id: if kind == AgentStepKind::Act {
+                Some("unified_tool_call")
+            } else {
+                None
+            },
+            skill_id: None,
+            outcome,
+            cause_code: None,
+            next_step_code: None,
+            state_fingerprint: None,
+            artifact_kind: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn healthy_timeline_has_no_alerts_and_ms_timing() {
+        let events = vec![
+            step(1, AgentStepKind::Goal, AgentRole::Planner, AgentOutcome::Observed),
+            step(2, AgentStepKind::Plan, AgentRole::Planner, AgentOutcome::Ok),
+            step(3, AgentStepKind::Observe, AgentRole::Browser, AgentOutcome::Observed),
+            step(4, AgentStepKind::Act, AgentRole::Actor, AgentOutcome::Ok),
+            step(5, AgentStepKind::Validate, AgentRole::Validator, AgentOutcome::Ok),
+            step(6, AgentStepKind::Artifact, AgentRole::Tool, AgentOutcome::Ok),
+        ];
+        let report = analyze_agent_timeline(&events);
+        assert!(report.healthy, "{:?}", report.alerts);
+        assert_eq!(report.events, 6);
+        assert_eq!(report.wall_ms, 510);
+        assert_eq!(report.total_duration_ms, 60);
+        assert_eq!(report.counts_by_kind["validate"], 1);
+        assert_eq!(report.counts_by_role["validator"], 1);
+    }
+
+    #[test]
+    fn fingerprint_is_stable_across_runs_and_time() {
+        let mut a = step(4, AgentStepKind::Act, AgentRole::Actor, AgentOutcome::Failed);
+        let b_input = AgentStepInput {
+            run_id: "run-2",
+            seq: 9,
+            ts_ms: 999_000,
+            duration_ms: Some(5),
+            kind: AgentStepKind::Act,
+            role: AgentRole::Actor,
+            section: "orchestration",
+            tool_id: Some("unified_tool_call"),
+            skill_id: None,
+            outcome: AgentOutcome::Failed,
+            cause_code: None,
+            next_step_code: None,
+            state_fingerprint: None,
+            artifact_kind: None,
+        };
+        let b = AgentStepEvent::new(b_input).unwrap();
+        assert_eq!(a.fingerprint, b.fingerprint);
+        assert!(a.fingerprint.starts_with("a1-"));
+        a.cause_code = Some("UPSTREAM_TIMEOUT".into());
+        // A different cause is a different step identity once the
+        // event is rebuilt through the constructor.
+        let c = AgentStepEvent::new(AgentStepInput {
+            cause_code: Some("UPSTREAM_TIMEOUT"),
+            ..b_input
+        })
+        .unwrap();
+        assert_ne!(b.fingerprint, c.fingerprint);
+    }
+
+    #[test]
+    fn no_progress_retry_loop_and_missing_validate_alert() {
+        let state = "0123456789abcdef0123456789abcdef";
+        let mut events = vec![
+            step(1, AgentStepKind::Goal, AgentRole::Planner, AgentOutcome::Observed),
+            step(2, AgentStepKind::Plan, AgentRole::Planner, AgentOutcome::Ok),
+        ];
+        for seq in 3..=5 {
+            let mut e = step(seq, AgentStepKind::Observe, AgentRole::Browser, AgentOutcome::Observed);
+            e.state_fingerprint = Some(state.to_string());
+            events.push(e);
+        }
+        events.push(step(6, AgentStepKind::Act, AgentRole::Actor, AgentOutcome::Ok));
+        let report = analyze_agent_timeline(&events);
+        let kinds: Vec<&str> = report.alerts.iter().map(|a| a.kind.as_str()).collect();
+        assert!(kinds.contains(&"no_progress"), "{kinds:?}");
+        assert!(kinds.contains(&"missing_validate"), "{kinds:?}");
+        let no_progress = report.alerts.iter().find(|a| a.kind == "no_progress").unwrap();
+        assert_eq!(no_progress.count, 3);
+        assert_eq!(no_progress.cause_code, "STATE_FINGERPRINT_UNCHANGED");
+
+        // Three retries with one fingerprint loop even interleaved.
+        let mut retry_events = vec![
+            step(1, AgentStepKind::Goal, AgentRole::Planner, AgentOutcome::Observed),
+            step(2, AgentStepKind::Plan, AgentRole::Planner, AgentOutcome::Ok),
+        ];
+        for (i, seq) in [3u64, 5, 7].iter().enumerate() {
+            let _ = i;
+            retry_events.push(step(*seq, AgentStepKind::Retry, AgentRole::Actor, AgentOutcome::Failed));
+            retry_events.push(step(seq + 1, AgentStepKind::Observe, AgentRole::Tool, AgentOutcome::Observed));
+        }
+        let report = analyze_agent_timeline(&retry_events);
+        assert!(report.alerts.iter().any(|a| a.kind == "retry_loop" && a.count == 3),
+                "{:?}", report.alerts);
+    }
+
+    #[test]
+    fn parser_rejects_secrets_page_text_and_unknown_keys() {
+        let good = step(1, AgentStepKind::Goal, AgentRole::Planner, AgentOutcome::Observed);
+        let good_line = serde_json::to_string(&good).unwrap();
+        let text = format!(
+            "{good_line}\n\
+             {{\"run_id\":\"run-1\",\"seq\":2,\"ts_ms\":200,\"kind\":\"observe\",\"role\":\"browser\",\"section\":\"website\",\"outcome\":\"observed\",\"page_text\":\"canary page body\"}}\n\
+             {{\"run_id\":\"run-1\",\"seq\":3,\"ts_ms\":300,\"kind\":\"act\",\"role\":\"actor\",\"section\":\"core\",\"tool_id\":\"unified_status\",\"outcome\":\"ok\",\"token\":\"canary\"}}\n\
+             {{\"run_id\":\"run-1\",\"seq\":4,\"ts_ms\":400,\"kind\":\"plan\",\"role\":\"planner\",\"section\":\"core\",\"outcome\":\"ok\",\"surprise\":\"canary\"}}\n\
+             not json\n"
+        );
+        let parsed = parse_agent_timeline_jsonl(&text);
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.rejected_lines, 3);
+        assert_eq!(parsed.malformed_lines, 1);
+        let rendered = serde_json::to_string(&parsed).unwrap();
+        assert!(!rendered.contains("canary"), "{rendered}");
+        // Free text in an identifier field is refused at construction.
+        assert!(AgentStepEvent::new(AgentStepInput {
+            run_id: "my secret run",
+            seq: 1,
+            ts_ms: 0,
+            duration_ms: None,
+            kind: AgentStepKind::Goal,
+            role: AgentRole::Planner,
+            section: "core",
+            tool_id: None,
+            skill_id: None,
+            outcome: AgentOutcome::Observed,
+            cause_code: None,
+            next_step_code: None,
+            state_fingerprint: None,
+            artifact_kind: None,
+        })
+        .is_err());
+        let schema = agent_timeline_schema_json();
+        assert_eq!(schema["schema_version"], AGENT_TIMELINE_SCHEMA_VERSION);
+        assert!(schema.to_string().is_ascii());
+    }
+
+    #[test]
+    fn schema_strictness_and_failure_alerts() {
+        // Missing schema_version or fingerprint is rejected whole.
+        let good = step(1, AgentStepKind::Goal, AgentRole::Planner, AgentOutcome::Observed);
+        let mut value = serde_json::to_value(&good).unwrap();
+        value.as_object_mut().unwrap().remove("schema_version");
+        let parsed = parse_agent_timeline_jsonl(&value.to_string());
+        assert_eq!((parsed.events.len(), parsed.rejected_lines), (0, 1));
+        let mut value = serde_json::to_value(&good).unwrap();
+        value.as_object_mut().unwrap().remove("fingerprint");
+        let parsed = parse_agent_timeline_jsonl(&value.to_string());
+        assert_eq!((parsed.events.len(), parsed.rejected_lines), (0, 1));
+        // Lowercase / free-text cause codes and path-shaped ids are
+        // refused at construction, never normalised into a record.
+        let base = AgentStepInput {
+            run_id: "run-1", seq: 1, ts_ms: 0, duration_ms: None,
+            kind: AgentStepKind::Handoff, role: AgentRole::Human,
+            section: "core", tool_id: Some("ask_human"), skill_id: None,
+            outcome: AgentOutcome::AskFirst,
+            cause_code: Some("approval required"), next_step_code: None,
+            state_fingerprint: None, artifact_kind: None,
+        };
+        assert!(AgentStepEvent::new(base).is_err());
+        assert!(AgentStepEvent::new(AgentStepInput {
+            cause_code: Some("APPROVAL_REQUIRED"),
+            next_step_code: Some("ASK_HUMAN_BEFORE_ACTING"),
+            ..base
+        }).is_ok());
+        assert!(AgentStepEvent::new(AgentStepInput {
+            section: "home/user/secret",
+            cause_code: Some("APPROVAL_REQUIRED"),
+            ..base
+        }).is_err());
+        // A failed validation with nothing after it is unhandled;
+        // a handoff without a next-step code alerts.
+        let events = vec![
+            step(1, AgentStepKind::Goal, AgentRole::Planner, AgentOutcome::Observed),
+            step(2, AgentStepKind::Plan, AgentRole::Planner, AgentOutcome::Ok),
+            step(3, AgentStepKind::Act, AgentRole::Actor, AgentOutcome::Ok),
+            step(4, AgentStepKind::Validate, AgentRole::Validator, AgentOutcome::Failed),
+        ];
+        let report = analyze_agent_timeline(&events);
+        assert!(report.alerts.iter().any(|a| a.kind == "unhandled_failure"),
+                "{:?}", report.alerts);
+        let mut handoff = step(3, AgentStepKind::Handoff, AgentRole::Human, AgentOutcome::AskFirst);
+        handoff.cause_code = Some("APPROVAL_REQUIRED".to_string());
+        let events = vec![
+            step(1, AgentStepKind::Goal, AgentRole::Planner, AgentOutcome::Observed),
+            step(2, AgentStepKind::Plan, AgentRole::Planner, AgentOutcome::Ok),
+            handoff,
+        ];
+        let report = analyze_agent_timeline(&events);
+        assert!(report.alerts.iter().any(|a| a.kind == "handoff_without_cause"
+            && a.cause_code == "HANDOFF_MISSING_CAUSE_OR_NEXT_CODE"),
+            "{:?}", report.alerts);
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

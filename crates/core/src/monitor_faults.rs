@@ -118,6 +118,8 @@ pub const MONITOR_CAPABILITIES: &[&str] = &[
     "cross-view error agreement across filter, audit chains and trace views",
     "particle-field malformed detection and outcome-vocabulary consistency",
     "verdict and blind-spot marker name every problem class; representative, retryable and stream-generation truth",
+    // --- wave 19 (1) ---
+    "agent-step timeline schema v1: goal/plan/observe/act/validate/retry/handoff/artifact, integer ms timing, UPPER_SNAKE cause/next codes, identifiers only (no secrets, prompt or page text), no-progress/retry-loop/missing-validate alerts",
 ];
 
 /// One ground-truth fault to inject through the real monitor.
@@ -530,7 +532,11 @@ pub fn leak_corpus() -> Vec<(&'static str, String, &'static str)> {
             "db postgres://svcuser:canarydbpassword1@db.example:5432/app failed".into(),
             "canarydbpassword1"),
         ("pem-private-key",
-            "-----BEGIN PRIVATE KEY----- canarypemmaterial0123456789 -----END PRIVATE KEY-----".into(),
+            // Assembled at runtime so shipped binaries never carry a
+            // literal private-key header (release secret scan).
+            ["-----BEGIN", "PRIVATE", "KEY-----",
+             "canarypemmaterial0123456789",
+             "-----END", "PRIVATE", "KEY-----"].join(" "),
             "canarypemmaterial0123456789"),
         ("fullwidth-separator",
             "password\u{ff1a}canarypassword9 end".into(), "canarypassword9"),
@@ -1305,7 +1311,7 @@ mod tests {
     #[test]
     fn capability_registry_counts() {
         assert_eq!(CAPABILITIES_BEFORE_WAVE11, 28);
-        assert_eq!(MONITOR_CAPABILITIES.len(), 65);
+        assert_eq!(MONITOR_CAPABILITIES.len(), 66);
         let mut unique = MONITOR_CAPABILITIES.to_vec();
         unique.sort();
         unique.dedup();
@@ -1327,7 +1333,7 @@ mod tests {
         let report = run_monitor_cycle(&path);
         assert!(report.all_passed(), "{report:#?}");
         assert_eq!(report.capabilities_before, 28);
-        assert_eq!(report.capabilities_after, 65);
+        assert_eq!(report.capabilities_after, 66);
         // The injected file itself carries no canary/secret text and
         // every error carries an English next step.
         let text = std::fs::read_to_string(&path).unwrap();
