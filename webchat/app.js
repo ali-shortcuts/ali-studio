@@ -40,8 +40,37 @@
     pipeline: '<circle cx="5" cy="6" r="2.4"/><circle cx="12" cy="12" r="2.4"/><circle cx="19" cy="18" r="2.4"/><path d="M7 7.5l3 3M14 13.5l3 3"/>',
     skills: '<path d="M12 3l2.2 4.8L19.5 9l-3.9 3.6 1 5.2L12 15.3 7.4 17.8l1-5.2L4.5 9l5.3-1.2z"/>'
   };
+  // Wave 18: one inline-SVG icon set for every control/state (no emoji,
+  // no text glyphs, no CDN). Paths only; stroke comes from style.css.
+  Object.assign(ICONS, {
+    close: '<path d="M6 6l12 12M18 6L6 18"/>',
+    refresh: '<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3.5v4h-4"/>',
+    key: '<circle cx="8" cy="15.5" r="4.5"/><path d="M11.2 12.3L20 3.5M16.5 7l3 3M13.8 9.7l2.2 2.2"/>',
+    puzzle: '<path d="M10 4a2 2 0 1 1 4 0h4v5a2 2 0 1 0 0 4v7h-5a2 2 0 1 1-4 0H4v-5a2 2 0 1 0 0-4V4z"/>',
+    empty: '<circle cx="12" cy="12" r="8.5" stroke-dasharray="3.5 3.5"/><circle cx="12" cy="12" r="2.6"/>',
+    alert: '<path d="M12 4L2.8 20h18.4z"/><path d="M12 10v4.5M12 17.4h.01"/>',
+    check: '<path d="M4.5 12.5l5 5L19.5 7"/>',
+    spark: '<path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z" class="fill-current"/>',
+    image: '<rect x="3.5" y="5" width="17" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="M4 17l5-4.5 3.5 3L16 12l4 4"/>',
+    file: '<path d="M7 3.5h7L19 8v12.5H7z"/><path d="M14 3.5V8h5M10 13h5M10 16.5h5"/>',
+    copy: '<rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5.5 15h-1a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1H14a1 1 0 0 1 1 1v1"/>'
+  });
   function iconSvg(id) {
-    return '<svg viewBox="0 0 24 24" aria-hidden="true">' + (ICONS[id] || ICONS.chat) + "</svg>";
+    return '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">' + (ICONS[id] || ICONS.chat) + "</svg>";
+  }
+  function iconEl(id, cls) {
+    var n = el("span", "ui-icon" + (cls ? " " + cls : ""));
+    n.setAttribute("aria-hidden", "true");
+    n.innerHTML = iconSvg(id);
+    return n;
+  }
+  // Button with icon + label span, so busy/label swaps keep the icon.
+  function iconBtn(cls, icon, label) {
+    var b = el("button", cls);
+    b.type = "button";
+    b.appendChild(iconEl(icon));
+    b.appendChild(el("span", "btn-label", label));
+    return b;
   }
 
   /* ---------- persistence ---------- */
@@ -113,7 +142,7 @@
     var n = el("div", "toast" + (isError ? " error" : ""));
     n.setAttribute("role", isError ? "alert" : "status");
     n.appendChild(el("span", "toast-text", msg));
-    var close = el("button", "toast-close", "✕");
+    var close = el("button", "toast-close"); close.appendChild(iconEl("close"));
     close.type = "button"; close.setAttribute("aria-label", "Dismiss notification");
     close.addEventListener("click", function () { n.remove(); });
     n.appendChild(close);
@@ -212,7 +241,11 @@
   function busyButton(b, label) {
     if (!b || b.disabled) return false;
     b.disabled = true; b.setAttribute("aria-busy", "true");
-    if (label) b.textContent = label;
+    if (label) {
+      var lab = b.querySelector ? b.querySelector(".btn-label") : null;
+      if (lab) lab.textContent = label.replace(/^\S+\s+(?=\w)/, "");
+      else b.textContent = label;
+    }
     return true;
   }
   // Re-renders replace the focused control; put focus back on its
@@ -236,11 +269,10 @@
     });
   }
   function refreshBtn(onClick) {
-    var b = el("button", "ghost-btn refresh-btn", "↻ Refresh");
-    b.type = "button";
+    var b = iconBtn("ghost-btn refresh-btn", "refresh", "Refresh");
     b.addEventListener("click", function () {
       var panel = b.closest ? b.closest(".panel") : null;
-      if (!busyButton(b, "↻ Refreshing…")) return;
+      if (!busyButton(b, "Refreshing…")) return;
       if (panel) refocusWhenReady(panel.id, ".refresh-btn");
       onClick();
     });
@@ -373,16 +405,17 @@
   }
   // Honest states: 401 -> token form; 404 on assumed route -> not wired yet;
   // anything else -> error with retry. Never a dead/blank screen.
-  function stateIcon(glyph) {
-    var n = el("div", "state-icon", glyph);
+  function stateIcon(icon) {
+    var n = el("div", "state-icon");
     n.setAttribute("aria-hidden", "true");
+    n.innerHTML = iconSvg(icon);
     return n;
   }
   function stateCard(err, retry, context) {
     var wrap = el("div", "state-card" + (err && err.status && err.status !== 401 && err.status !== 404 ? " error" : ""));
     wrap.setAttribute("role", "status");
     if (err && err.status === 401) {
-      wrap.appendChild(stateIcon("🔑"));
+      wrap.appendChild(stateIcon("key"));
       wrap.appendChild(el("h3", null, "Admin token needed"));
       wrap.appendChild(el("p", null,
         (context || "This screen") + " reads the local admin API, which needs the per-install token. " +
@@ -406,7 +439,7 @@
       return wrap;
     }
     if (err && err.status === 404 && err.assumed) {
-      wrap.appendChild(stateIcon("🧩"));
+      wrap.appendChild(stateIcon("puzzle"));
       wrap.appendChild(el("h3", null, "Not wired in this build yet"));
       wrap.appendChild(el("p", null,
         "The screen is ready, but the backend route " + (err.path || "") +
@@ -418,7 +451,7 @@
       return wrap;
     }
     if (!err) { // plain empty state; caller passes message via context
-      wrap.appendChild(stateIcon("○"));
+      wrap.appendChild(stateIcon("empty"));
       wrap.appendChild(el("h3", null, (context && context.title) || "Nothing here yet"));
       wrap.appendChild(el("p", null, (context && context.body) || ""));
       if (retry) {
@@ -428,7 +461,7 @@
       }
       return wrap;
     }
-    wrap.appendChild(stateIcon("⚠"));
+    wrap.appendChild(stateIcon("alert"));
     wrap.appendChild(el("h3", null, "Could not load"));
     wrap.appendChild(el("p", null, err.message || "Something went wrong."));
     var a3 = el("div", "state-actions");
@@ -573,7 +606,7 @@
         btn.title = m.id;
         btn.appendChild(el("span", "m-name", m.name));
         if (m.owner) btn.appendChild(el("span", "m-owner", m.owner));
-        if (m.id === state.model) btn.appendChild(el("span", "m-check", "✓"));
+        if (m.id === state.model) btn.appendChild(iconEl("check", "m-check"));
         btn.addEventListener("click", function () { pickModel(m.id); });
         box.appendChild(btn);
       });
@@ -627,7 +660,7 @@
       title.type = "button";
       title.title = title.textContent;
       if (c.id === state.activeId) title.setAttribute("aria-current", "true");
-      var del = el("button", "h-del", "✕");
+      var del = el("button", "h-del"); del.appendChild(iconEl("close"));
       del.type = "button"; del.title = t().deleteChat;
       del.setAttribute("aria-label", t().deleteChat + ": " + (c.title || t().untitled));
       del.addEventListener("click", function (ev) {
@@ -681,7 +714,8 @@
     }) : [];
     if (!visible.length) {
       var empty = el("div", "empty-state");
-      empty.appendChild(el("div", "hero-mark", "✦"));
+      var hero = el("div", "hero-mark"); hero.setAttribute("aria-hidden", "true");
+      hero.innerHTML = iconSvg("spark"); empty.appendChild(hero);
       empty.appendChild(el("h2", null, t().emptyTitle));
       empty.appendChild(el("p", null, t().emptyHint));
       var sug = el("div", "suggestions");
@@ -705,7 +739,8 @@
   }
   function messageEl(m, streaming) {
     var row = el("div", "msg-row " + m.role);
-    var avatar = el("div", "avatar", m.role === "user" ? "You".charAt(0) : "✦");
+    var avatar = el("div", "avatar", m.role === "user" ? "Y" : null);
+    if (m.role !== "user") avatar.innerHTML = iconSvg("spark");
     avatar.setAttribute("aria-hidden", "true");
     if (m.role === "user") avatar.textContent = "Y";
     row.appendChild(avatar);
@@ -731,18 +766,24 @@
     }
     if (Array.isArray(m.content)) m.content.forEach(function (p) {
       if (p.type === "image_url")
-        bubble.appendChild(el("div", "att-note", "🖼 " + t().attachmentImage));
+        { var note = el("div", "att-note"); note.appendChild(iconEl("image"));
+          note.appendChild(el("span", null, t().attachmentImage)); bubble.appendChild(note); }
     });
     wrap.appendChild(bubble);
     if (!streaming && m.role === "assistant" && messageText(m)) {
       var foot = el("div", "msg-foot");
-      var copy = el("button", "copy-btn", "⧉ " + t().copy);
-      copy.type = "button";
+      var copy = iconBtn("copy-btn", "copy", t().copy);
       copy.addEventListener("click", function () {
         function done(ok) {
-          copy.textContent = ok ? "✓ " + t().copied : "Copy failed";
+          copy.innerHTML = "";
+          copy.appendChild(iconEl(ok ? "check" : "alert"));
+          copy.appendChild(el("span", "btn-label", ok ? t().copied : "Copy failed"));
           if (!ok) toast("Copy failed — select the text and copy it manually.", true);
-          setTimeout(function () { copy.textContent = "⧉ " + t().copy; }, 1800);
+          setTimeout(function () {
+            copy.innerHTML = "";
+            copy.appendChild(iconEl("copy"));
+            copy.appendChild(el("span", "btn-label", t().copy));
+          }, 1800);
         }
         if (navigator.clipboard && navigator.clipboard.writeText)
           navigator.clipboard.writeText(messageText(m)).then(
@@ -775,6 +816,9 @@
     while (list.children.length > 120) list.removeChild(list.firstChild);
     li.scrollIntoView({ block: "nearest" });
     $("activity-empty").hidden = list.children.length > 0;
+    var clr = $("activity-clear");
+    clr.disabled = list.children.length === 0;
+    clr.title = clr.disabled ? "Nothing to clear yet" : "Clear the activity timeline";
   }
 
   /* attachments */
@@ -783,10 +827,11 @@
     box.innerHTML = "";
     state.attachments.forEach(function (att, i) {
       var chip = el("span", "chip");
-      var name = el("span", "chip-name",
-        (L.isImageType(att.mime) ? "🖼 " : "📄 ") + att.name + " · " + L.fmtBytes(att.size));
+      var name = el("span", "chip-name");
+      name.appendChild(iconEl(L.isImageType(att.mime) ? "image" : "file"));
+      name.appendChild(el("span", null, att.name + " · " + L.fmtBytes(att.size)));
       name.title = att.name;
-      var rm = el("button", null, "✕");
+      var rm = el("button", null); rm.appendChild(iconEl("close"));
       rm.type = "button"; rm.title = t().removeAttachment;
       rm.setAttribute("aria-label", t().removeAttachment + " " + att.name);
       rm.addEventListener("click", function () {
@@ -952,17 +997,17 @@
         renderMessages();
         if (state.agentMode && toolCalls.length && rounds < 8) {
           toolCalls.forEach(function (tc) {
-            activity("tool", "⚙ " + t().activityToolCall + ": " + tc.function.name, tc.function.arguments);
+            activity("tool", t().activityToolCall + ": " + tc.function.name, tc.function.arguments);
             var result = L.runTool(tc.function.name, tc.function.arguments);
             activity(result.ok ? "tool" : "error",
-              (result.ok ? "✓ " : "✕ ") + t().activityToolResult + ": " + tc.function.name, result.content);
+              t().activityToolResult + (result.ok ? " (ok): " : " (failed): ") + tc.function.name, result.content);
             conv.messages.push({ role: "tool", tool_call_id: tc.id,
                                  name: tc.function.name, content: result.content });
           });
           touchConv(conv);
           return round();
         }
-        activity("done", "✓ " + t().activityDone,
+        activity("done", t().activityDone,
           acc.finishReason ? "finish_reason: " + acc.finishReason : "");
         state.busyConvId = null;
         setBusy(false);
@@ -1185,7 +1230,7 @@
                     String(L.pick(p, ["kind", "type"], "")),
                     badge(p.enabled === false ? "disabled" : "enabled"),
                     L.pickArray(p, ["models"]).map(String).join(", ") || "—",
-                    p.api_key_env ? String(p.api_key_env) + (p.api_key_env_set ? " ✓" : " (not set)") : "—"];
+                    p.api_key_env ? String(p.api_key_env) + (p.api_key_env_set ? " (set)" : " (not set)") : "—"];
           })));
         else modCard.appendChild(el("p", "muted", "No providers configured yet. The built-in echo model still answers in Chat."));
       } else modCard.appendChild(stateCard(data.models.error, PAGE_RENDERERS.console, "Providers"));
@@ -2619,6 +2664,577 @@
       });
   }
 
+  /* ================= agent behavior (wave 19) =================
+   * Skydive-style controls over the same backend store as CLI/MCP:
+   * voice/text toggle, guide/do, overlay annotation cards, stop +
+   * Esc-twice, cursor/action speed, custom instructions, shortcut,
+   * sensitive review, usage budget pause/continue, live timeline,
+   * goal plan/run/status/resume/cancel/schedule/takeover, and
+   * browser-use / computer-use probe/plan/actions. Guide mode never
+   * dispatches; browser actions go only into the one already-open
+   * tab; live desktop execution fails closed on the backend and the
+   * exact refusal is shown here — never a simulated success. */
+  var agent = {
+    settings: L.normalizeBehaviorSettings(null),
+    status: null, goal: null, payload: null, connected: false,
+    objective: "", actionsJson: "[{\"type\":\"screenshot\"}]",
+    port: "", esc: L.createEscTwice(900), recognition: null,
+    listening: false, loading: false, timer: null
+  };
+  function agentNote(text) { return el("p", "agent-note", text); }
+  function agentBtn(cls, label, focusKey, onClick) {
+    var b = el("button", cls, label);
+    b.type = "button";
+    if (focusKey) b.dataset.agentFocus = focusKey;
+    b.addEventListener("click", function () { onClick(b); });
+    return b;
+  }
+  function renderAgentPanel() {
+    var panel = $("agent-panel");
+    if (!panel) return;
+    var active = document.activeElement;
+    var focusKey = active && panel.contains(active) && active.dataset
+      ? active.dataset.agentFocus : null;
+    var s = agent.settings;
+    panel.innerHTML = "";
+    var c = el("section", "agent-card");
+    c.setAttribute("aria-label", "Agent behavior controls");
+    var h = el("h3", null, "Agent");
+    h.appendChild(badge(s.execution_mode === "do" ? "Do" : "Guide",
+      s.execution_mode === "do" ? "warn" : "ok"));
+    c.appendChild(h);
+    c.appendChild(agentNote(agent.connected
+      ? "Connected to the local behavior store (same settings as CLI/MCP). " +
+        "Guide annotates only; live browser/desktop proof is still pending."
+      : "Local controls only — add the admin token in Settings to sync " +
+        "with CLI/MCP. Nothing here simulates a live browser or desktop."));
+
+    function seg(label, values, current, key, onPick) {
+      c.appendChild(el("div", "agent-note", label));
+      var row = el("div", "agent-seg");
+      row.setAttribute("role", "group");
+      row.setAttribute("aria-label", label);
+      values.forEach(function (v) {
+        var b = agentBtn("", v.label, key + "-" + v.value, function () {
+          onPick(v.value);
+        });
+        b.setAttribute("aria-pressed", String(current === v.value));
+        row.appendChild(b);
+      });
+      c.appendChild(row);
+    }
+    seg("Input", [{ value: "text", label: "Text" },
+                  { value: "voice", label: "Voice" }],
+      s.input_mode, "input", setInputMode);
+    seg("Mode", [{ value: "guide", label: "Guide — annotate" },
+                 { value: "do", label: "Do — execute" }],
+      s.execution_mode, "mode", function (v) {
+        saveBehavior({ execution_mode: v });
+      });
+
+    [["overlay_annotations", "Overlay annotation cards"],
+     ["watch_cards", "Watch cards"],
+     ["sensitive_review", "Sensitive review pause"],
+     ["esc_twice_stop", "Esc twice to stop"]].forEach(function (pair) {
+      var row = el("div", "agent-row");
+      var lab = el("label", null, pair[1]);
+      lab.htmlFor = "agent-" + pair[0];
+      var box = el("input");
+      box.type = "checkbox"; box.id = "agent-" + pair[0];
+      box.checked = s[pair[0]] === true;
+      box.dataset.agentFocus = pair[0];
+      box.addEventListener("change", function () {
+        var patch = {}; patch[pair[0]] = box.checked;
+        saveBehavior(patch);
+      });
+      row.appendChild(lab); row.appendChild(box);
+      c.appendChild(row);
+    });
+
+    [["cursor_speed", "Cursor speed"], ["action_speed", "Action speed"]]
+      .forEach(function (pair) {
+        var row = el("div", "agent-row");
+        var lab = el("label", null, pair[1]);
+        lab.htmlFor = "agent-" + pair[0];
+        var range = el("input");
+        range.type = "range"; range.id = "agent-" + pair[0];
+        range.min = "0.25"; range.max = "4"; range.step = "0.25";
+        range.value = String(s[pair[0]]);
+        range.dataset.agentFocus = pair[0];
+        var out = el("output", null, Number(s[pair[0]]).toFixed(2) + "×");
+        out.htmlFor = range.id;
+        range.addEventListener("input", function () {
+          out.textContent = Number(range.value).toFixed(2) + "×";
+        });
+        range.addEventListener("change", function () {
+          var patch = {}; patch[pair[0]] = Number(range.value);
+          saveBehavior(patch);
+        });
+        row.appendChild(lab); row.appendChild(range); row.appendChild(out);
+        c.appendChild(row);
+      });
+
+    var instr = el("textarea");
+    instr.rows = 2; instr.maxLength = 2000;
+    instr.placeholder = "Custom instructions — how you like to work " +
+      "(never overrides safety gates)";
+    instr.setAttribute("aria-label", "Custom instructions");
+    instr.dataset.agentFocus = "instructions";
+    instr.value = s.custom_instructions || "";
+    c.appendChild(instr);
+    var shortcutRow = el("div", "agent-row");
+    var shortcut = el("input");
+    shortcut.type = "text"; shortcut.value = s.shortcut;
+    shortcut.setAttribute("aria-label", "Agent shortcut chord");
+    shortcut.dataset.agentFocus = "shortcut";
+    shortcutRow.appendChild(el("label", null, "Shortcut"));
+    shortcutRow.appendChild(shortcut);
+    c.appendChild(shortcutRow);
+    var saveRow = el("div", "agent-actions");
+    saveRow.appendChild(agentBtn("ghost-btn", "Save instructions",
+      "save-instructions", function () {
+        saveBehavior({ custom_instructions: instr.value });
+      }));
+    saveRow.appendChild(agentBtn("ghost-btn", "Apply shortcut",
+      "apply-shortcut", function () {
+        var normalized = L.validateShortcut(shortcut.value);
+        if (!normalized) {
+          toast("Shortcut needs a modifier + key, e.g. ctrl+shift+space.", true);
+          shortcut.focus(); return;
+        }
+        saveBehavior({ shortcut: normalized });
+      }));
+    c.appendChild(saveRow);
+    c.appendChild(agentNote("Shortcut works inside web chat (focuses the " +
+      "message box / starts voice). No OS-global hotkey is registered."));
+
+    // Usage budget: meter, pause state, explicit continue.
+    var budget = L.budgetState(s, agent.status && agent.status.usage);
+    var meter = el("div", "budget-meter" + (budget.paused ? " paused" : ""));
+    meter.setAttribute("role", "progressbar");
+    meter.setAttribute("aria-label", "Usage budget");
+    meter.setAttribute("aria-valuemin", "0");
+    meter.setAttribute("aria-valuemax", "100");
+    meter.setAttribute("aria-valuenow",
+      String(Math.round(budget.fraction * 100)));
+    var fill = el("span");
+    fill.style.width = Math.round(budget.fraction * 100) + "%";
+    meter.appendChild(fill);
+    c.appendChild(meter);
+    c.appendChild(agentNote("Usage: " + budget.actionsUsed + " / " +
+      (budget.maxActions || "∞") + " actions · " + budget.tokensUsed +
+      " / " + (budget.maxTokens || "∞") + " tokens" +
+      (budget.paused ? " — paused (" +
+        (budget.pausedReason || "budget reached") + ")" : "")));
+    if (budget.paused) {
+      var cont = el("div", "agent-actions");
+      cont.appendChild(agentBtn("primary-btn", "Continue past pause",
+        "continue", function (b) {
+          if (!busyButton(b, "Continuing…")) return;
+          apiFetch(L.ENDPOINTS.behaviorContinue, { body: {} })
+            .then(function () {
+              toast("Usage pause cleared; counters reset.");
+              return loadBehavior(true);
+            })
+            .catch(function (e) { toast(e.message, true); renderAgentPanel(); });
+        }));
+      c.appendChild(cont);
+    }
+
+    // Goal: plan, then run/resume/cancel/schedule/takeover/status.
+    var objective = el("input");
+    objective.type = "text"; objective.value = agent.objective;
+    objective.placeholder = "Goal — e.g. research the report totals";
+    objective.setAttribute("aria-label", "Goal objective");
+    objective.dataset.agentFocus = "objective";
+    objective.addEventListener("input", function () {
+      agent.objective = objective.value;
+    });
+    c.appendChild(objective);
+    var goalRow = el("div", "agent-actions");
+    goalRow.appendChild(agentBtn("primary-btn", "Plan goal", "plan-goal",
+      function (b) {
+        var text = objective.value.trim();
+        if (!text) { objective.focus(); return; }
+        if (!busyButton(b, "Planning…")) return;
+        apiFetch(L.ENDPOINTS.goalPlan, { body: { objective: text } })
+          .then(function (data) {
+            agent.payload = data;
+            agent.goal = data.goal || null;
+            activity("", "Goal planned",
+              (agent.goal && agent.goal.id) || "");
+            renderAgentPanel(); loadBehavior(true);
+          })
+          .catch(function (e) { toast(e.message, true); renderAgentPanel(); });
+      }));
+    c.appendChild(goalRow);
+    if (agent.goal) {
+      var g = agent.goal;
+      c.appendChild(agentNote("Goal " + g.id + " — " + g.status +
+        " · " + (g.nodes || 0) + " nodes" +
+        ((g.pending_approvals || []).length
+          ? " · awaiting review: " + g.pending_approvals.join(", ") : "")));
+      var actions = el("div", "agent-actions");
+      function goalAction(label, action, extra, focus) {
+        actions.appendChild(agentBtn("ghost-btn", label, focus,
+          function (b) {
+            if (!busyButton(b, label + "…")) return;
+            var body = { action: action, id: g.id };
+            Object.keys(extra || {}).forEach(function (k) {
+              body[k] = extra[k];
+            });
+            apiFetch(L.ENDPOINTS.goalAction, { body: body })
+              .then(function (data) {
+                agent.payload = data;
+                if (data.goal) agent.goal = data.goal;
+                activity("", "Goal " + action,
+                  (agent.goal && agent.goal.status) || "");
+                renderAgentPanel(); loadBehavior(true);
+              })
+              .catch(function (e) {
+                toast(e.message, true); renderAgentPanel();
+              });
+          }));
+      }
+      goalAction(s.execution_mode === "guide" ? "Guide me" : "Run",
+        "run", { execution_mode: s.execution_mode }, "goal-run");
+      if ((g.pending_approvals || []).length) {
+        goalAction("Approve & resume", "resume",
+          { execution_mode: "do", approved: g.pending_approvals },
+          "goal-approve");
+      }
+      goalAction("Status", "status", {}, "goal-status");
+      goalAction("Take over", "takeover", {}, "goal-takeover");
+      goalAction("Schedule +1h", "schedule", { delay_secs: 3600 },
+        "goal-schedule");
+      goalAction("Cancel", "cancel", {}, "goal-cancel");
+      c.appendChild(actions);
+    }
+
+    // Browser-use / computer-use: probe, plan, actions (fail closed).
+    var probe = agent.status || {};
+    var bu = probe.browser_use || {}, cu = probe.computer_use || {};
+    c.appendChild(agentNote("Browser-use: " +
+      (bu.browser_reachable === true ? "already-open browser reachable"
+        : bu.browser_reachable === false ? "browser not reachable"
+        : "not probed (pass a debug port)") +
+      " · live_proven=false. Computer-use: live desktop unproven, " +
+      "execution fails closed."));
+    var portRow = el("div", "agent-row");
+    var port = el("input");
+    port.type = "text"; port.inputMode = "numeric"; port.value = agent.port;
+    port.placeholder = "CDP port";
+    port.setAttribute("aria-label", "Already-open browser debug port");
+    port.dataset.agentFocus = "port";
+    port.addEventListener("input", function () { agent.port = port.value; });
+    portRow.appendChild(el("label", null, "Browser port"));
+    portRow.appendChild(port);
+    c.appendChild(portRow);
+    var details = el("details", "agent-details");
+    details.appendChild(el("summary", null, "Typed actions JSON"));
+    var actionsBox = el("textarea");
+    actionsBox.rows = 3; actionsBox.value = agent.actionsJson;
+    actionsBox.setAttribute("aria-label", "Typed browser or computer actions JSON");
+    actionsBox.dataset.agentFocus = "actions-json";
+    actionsBox.addEventListener("input", function () {
+      agent.actionsJson = actionsBox.value;
+    });
+    details.appendChild(actionsBox);
+    details.appendChild(agentNote("Browser: navigate/click/type/scroll/" +
+      "drag/key/wait/screenshot. Computer: click/move/drag/type/key/" +
+      "scroll/wait/screenshot. Sign-in, CAPTCHA and passwords stay " +
+      "human-only; unknown actions are rejected by the backend."));
+    c.appendChild(details);
+    function surfaceCall(endpoint, body, label, b) {
+      if (!busyButton(b, label + "…")) return;
+      apiFetch(endpoint, { body: body })
+        .then(function (data) {
+          agent.payload = data;
+          activity("", label, data.status ||
+            (data.executed ? "executed" : "planned / guided"));
+          renderAgentPanel(); loadBehavior(true);
+        })
+        .catch(function (e) {
+          // Fail-closed refusals (no browser, desktop unavailable)
+          // are the honest result — show them verbatim.
+          activity("error", label + " refused", e.message);
+          toast(e.message, true);
+          renderAgentPanel();
+        });
+    }
+    function typedActions() {
+      try {
+        var parsed = JSON.parse(agent.actionsJson);
+        if (!Array.isArray(parsed) || !parsed.length) throw new Error("empty");
+        return parsed;
+      } catch (e) {
+        toast("Actions must be a non-empty JSON array.", true);
+        return null;
+      }
+    }
+    var surfaceRow = el("div", "agent-actions");
+    surfaceRow.appendChild(agentBtn("ghost-btn", "Probe", "probe",
+      function (b) {
+        if (!busyButton(b, "Probing…")) return;
+        var p = parseInt(agent.port, 10);
+        var path = L.ENDPOINTS.browserProbe.path +
+          (p > 0 && p <= 65535 ? "?port=" + p : "");
+        Promise.all([
+          settle(apiFetch({ method: "GET", path: path, admin: true })),
+          settle(apiFetch(L.ENDPOINTS.computerProbe))
+        ]).then(function (res) {
+          agent.status = agent.status || {};
+          if (res[0].ok) agent.status.browser_use = res[0].value;
+          if (res[1].ok) agent.status.computer_use = res[1].value;
+          var err = (!res[0].ok && res[0].error) ||
+            (!res[1].ok && res[1].error);
+          if (err) toast(err.message, true);
+          else activity("", "Probe", "browser + computer state refreshed");
+          renderAgentPanel();
+        });
+      }));
+    surfaceRow.appendChild(agentBtn("ghost-btn", "Browser plan",
+      "browser-plan", function (b) {
+        var acts = typedActions(); if (!acts) return;
+        surfaceCall(L.ENDPOINTS.browserPlan,
+          { objective: agent.objective.trim() || "Browser actions",
+            actions: acts }, "Browser plan", b);
+      }));
+    surfaceRow.appendChild(agentBtn("ghost-btn", "Browser actions",
+      "browser-actions", function (b) {
+        var acts = typedActions(); if (!acts) return;
+        var body = { objective: agent.objective.trim() || "Browser actions",
+          actions: acts, execution_mode: s.execution_mode };
+        var p = parseInt(agent.port, 10);
+        if (p > 0 && p <= 65535) body.debug_port = p;
+        surfaceCall(L.ENDPOINTS.browserActions, body, "Browser actions", b);
+      }));
+    surfaceRow.appendChild(agentBtn("ghost-btn", "Computer plan",
+      "computer-plan", function (b) {
+        var acts = typedActions(); if (!acts) return;
+        surfaceCall(L.ENDPOINTS.computerPlan,
+          { objective: agent.objective.trim() || "Computer actions",
+            actions: acts }, "Computer plan", b);
+      }));
+    surfaceRow.appendChild(agentBtn("ghost-btn", "Computer actions",
+      "computer-actions", function (b) {
+        var acts = typedActions(); if (!acts) return;
+        surfaceCall(L.ENDPOINTS.computerActions,
+          { objective: agent.objective.trim() || "Computer actions",
+            actions: acts, execution_mode: s.execution_mode },
+          "Computer actions", b);
+      }));
+    c.appendChild(surfaceRow);
+
+    // Overlay annotation + watch/approval/budget/takeover cards.
+    var payload = agent.payload || {};
+    if (payload.watch) {
+      var watch = el("div", "watch-card");
+      watch.appendChild(el("div", "ov-title",
+        payload.watch.title || "Watch"));
+      watch.appendChild(el("div", "ov-meta",
+        (payload.watch.status || "") + " — " +
+        (payload.watch.detail || "")));
+      c.appendChild(watch);
+    }
+    (payload.cards || []).forEach(function (cardData) {
+      var cardEl = el("div", "overlay-card sensitive");
+      cardEl.appendChild(el("div", "ov-title",
+        L.titleCase(cardData.kind || "card") + " — " +
+        (cardData.status || "")));
+      if (cardData.detail)
+        cardEl.appendChild(el("div", "ov-meta", cardData.detail));
+      if ((cardData.pending_approvals || []).length)
+        cardEl.appendChild(el("div", "ov-meta",
+          "Awaiting review: " + cardData.pending_approvals.join(", ")));
+      c.appendChild(cardEl);
+    });
+    L.overlayCards(payload).forEach(function (cardData) {
+      var cardEl = el("div", "overlay-card " + cardData.risk);
+      cardEl.appendChild(el("div", "ov-step", "STEP " + cardData.step));
+      cardEl.appendChild(el("div", "ov-title",
+        cardData.annotation || cardData.title));
+      cardEl.appendChild(el("div", "ov-meta",
+        cardData.actionKind + " · " + cardData.risk +
+        (cardData.requiresApproval ? " · needs approval" : "")));
+      c.appendChild(cardEl);
+    });
+
+    var stopRow = el("div", "agent-actions");
+    var stop = agentBtn("agent-stop", "Stop agent", "stop", function () {
+      stopAgent("Stop button");
+    });
+    stopRow.appendChild(stop);
+    c.appendChild(stopRow);
+    c.appendChild(agentNote("Stop cancels live goals and pauses usage " +
+      "until Continue. Esc twice does the same when enabled."));
+
+    // Live timeline (persisted cross-surface, newest first).
+    var timeline = (agent.status && agent.status.timeline) || [];
+    if (timeline.length) {
+      c.appendChild(el("div", "agent-note", "Live timeline"));
+      var list = el("ol", "agent-timeline");
+      timeline.slice(0, 8).forEach(function (ev) {
+        var li = el("li", null,
+          (ev.kind || "") + (ev.detail ? " — " + ev.detail : ""));
+        li.title = ev.surface || "";
+        list.appendChild(li);
+      });
+      c.appendChild(list);
+    }
+    panel.appendChild(c);
+    if (focusKey) {
+      var next = panel.querySelector(
+        "[data-agent-focus=\"" + focusKey + "\"]");
+      if (next && document.activeElement === document.body) next.focus();
+    }
+    syncVoiceButton();
+  }
+  function saveBehavior(patch) {
+    agent.settings = L.normalizeBehaviorSettings(
+      Object.assign({}, agent.settings, patch));
+    renderAgentPanel();
+    apiFetch(L.ENDPOINTS.behaviorSettings, { body: { patch: patch } })
+      .then(function (data) {
+        agent.connected = true;
+        if (data.settings)
+          agent.settings = L.normalizeBehaviorSettings(data.settings);
+        renderAgentPanel();
+      })
+      .catch(function (e) {
+        agent.connected = false;
+        toast("Behavior setting kept locally only: " + e.message, true);
+        renderAgentPanel();
+      });
+  }
+  function loadBehavior(force) {
+    if (agent.loading && !force) return Promise.resolve();
+    agent.loading = true;
+    return apiFetch(L.ENDPOINTS.behaviorStatus)
+      .then(function (data) {
+        agent.connected = true;
+        agent.status = data;
+        if (data.settings)
+          agent.settings = L.normalizeBehaviorSettings(data.settings);
+        if (!agent.goal && (data.goals || []).length)
+          agent.goal = data.goals[data.goals.length - 1];
+        else if (agent.goal) {
+          var fresh = (data.goals || []).filter(function (g) {
+            return g.id === agent.goal.id;
+          })[0];
+          if (fresh) agent.goal = fresh;
+        }
+      })
+      .catch(function () { agent.connected = false; })
+      .then(function () {
+        agent.loading = false;
+        // Never yank the card away while the user is typing in it.
+        var panel = $("agent-panel");
+        var active = document.activeElement;
+        var editing = panel && active && panel.contains(active) &&
+          /^(TEXTAREA|INPUT)$/.test(active.tagName);
+        if (!editing) renderAgentPanel();
+      });
+  }
+  function stopAgent(source) {
+    if (state.abort) state.abort.abort();
+    stopVoice();
+    activity("", "Agent stopped", source);
+    apiFetch(L.ENDPOINTS.behaviorStop, { body: {} })
+      .then(function (data) {
+        toast("Stopped " + ((data.stopped_goals || []).length) +
+          " goal(s); usage paused until Continue.");
+        return loadBehavior(true);
+      })
+      .catch(function (e) {
+        toast("Chat stopped locally; backend stop failed: " +
+          e.message, true);
+        renderAgentPanel();
+      });
+  }
+  function speechCtor() {
+    return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  }
+  function syncVoiceButton() {
+    var btn = $("voice-btn");
+    if (!btn) return;
+    var available = !!speechCtor();
+    btn.hidden = !available;
+    btn.setAttribute("aria-pressed", String(agent.listening));
+    btn.title = available
+      ? "Voice input (browser speech recognition)"
+      : "Voice input unavailable in this browser — text stays on";
+  }
+  function setInputMode(mode) {
+    if (mode === "voice" && !speechCtor()) {
+      toast("Voice input is unavailable in this browser; staying on text. " +
+        "No transcript is faked.", true);
+      saveBehavior({ input_mode: "text" });
+      return;
+    }
+    saveBehavior({ input_mode: mode });
+    if (mode === "voice") startVoice();
+    else stopVoice();
+  }
+  function startVoice() {
+    var Ctor = speechCtor();
+    if (!Ctor) { setInputMode("text"); return; }
+    if (agent.listening) { stopVoice(); return; }
+    var rec = new Ctor();
+    rec.lang = navigator.language || "en-US";
+    rec.interimResults = true;
+    rec.continuous = false;
+    var base = $("input").value;
+    rec.onresult = function (ev) {
+      var text = "";
+      for (var i = 0; i < ev.results.length; i++)
+        text += ev.results[i][0].transcript;
+      $("input").value = (base ? base.replace(/\s+$/, "") + " " : "") + text;
+      autoGrow(); refreshSendState();
+    };
+    rec.onerror = function (ev) {
+      agent.listening = false;
+      toast("Voice input stopped (" + (ev.error || "error") +
+        "); text input is still on.", true);
+      syncVoiceButton();
+    };
+    rec.onend = function () {
+      agent.listening = false;
+      agent.recognition = null;
+      syncVoiceButton();
+    };
+    try {
+      rec.start();
+      agent.recognition = rec;
+      agent.listening = true;
+      activity("", "Listening", "voice input — speak, then review before sending");
+    } catch (e) {
+      toast("Voice input could not start; staying on text.", true);
+    }
+    syncVoiceButton();
+  }
+  function stopVoice() {
+    if (agent.recognition) {
+      try { agent.recognition.stop(); } catch (e) { /* already stopped */ }
+    }
+    agent.listening = false;
+    syncVoiceButton();
+  }
+  function initAgentPanel() {
+    renderAgentPanel();
+    loadBehavior(true);
+    $("voice-btn").addEventListener("click", function () {
+      if (agent.settings.input_mode !== "voice") setInputMode("voice");
+      else if (agent.listening) stopVoice();
+      else startVoice();
+    });
+    if (agent.timer) clearInterval(agent.timer);
+    agent.timer = setInterval(function () {
+      if (document.hidden || state.section !== "chat") return;
+      loadBehavior(false);
+    }, 5000);
+  }
+
   /* ================= settings / shortcuts / init ================= */
   var lastFocus = null;
   function openDialog(backdropId, focusId) {
@@ -2670,16 +3286,19 @@
     closeDialog("settings-backdrop");
     toast("Settings saved.");
     loadModels();
+    loadBehavior(true);
     if (state.section !== "chat") PAGE_RENDERERS[state.section](true);
   }
   var SHORTCUTS = [
     ["Alt+1 … Alt+8", "Switch section (Chat, Console, Studio, Telegram, News, Scanner, Pipeline, Skills)"],
-    ["← → ↑ ↓ on tabs", "Move between section tabs"],
+    ["Arrow keys on tabs", "Move between section tabs"],
     ["Ctrl+Shift+N", "New chat"],
     ["Enter", "Send message (Shift+Enter for a new line)"],
     ["/", "Jump to the message box (in Chat)"],
     ["Ctrl+/", "This shortcuts list"],
-    ["Esc", "Close menu or dialog"]
+    ["Esc", "Close menu or dialog"],
+    ["Esc Esc", "Stop agent work (when Esc-twice stop is enabled)"],
+    ["Ctrl+Shift+Space", "Agent shortcut — focus message box / start voice (rebindable in the Agent card)"]
   ];
   function applyTheme() {
     document.documentElement.setAttribute("data-theme", state.theme);
@@ -2713,6 +3332,7 @@
     var start = sectionFromHash() || state.section || "chat";
     showSection(start, false);
     loadModels();
+    initAgentPanel();
 
     $("new-chat").addEventListener("click", newChat);
     $("sidebar-toggle").addEventListener("click", function () {
@@ -2726,6 +3346,8 @@
     $("activity-clear").addEventListener("click", function () {
       $("activity-list").innerHTML = "";
       $("activity-empty").hidden = false;
+      this.disabled = true; this.title = "Nothing to clear yet";
+      $("input").focus();
     });
     $("scroll-bottom").addEventListener("click", function () {
       var box = $("messages");
@@ -2911,6 +3533,20 @@
         if (!$("settings-backdrop").hidden) closeDialog("settings-backdrop");
         if (!$("shortcuts-backdrop").hidden) closeDialog("shortcuts-backdrop");
         closeOverlays();
+        if (agent.settings.esc_twice_stop && agent.esc.press()) {
+          ev.preventDefault();
+          stopAgent("Esc twice");
+        }
+        return;
+      }
+      if (L.shortcutMatches(agent.settings.shortcut, ev) &&
+          !(document.activeElement &&
+            document.activeElement.dataset &&
+            document.activeElement.dataset.agentFocus === "shortcut")) {
+        ev.preventDefault();
+        showSection("chat", true);
+        if (agent.settings.input_mode === "voice") startVoice();
+        else $("input").focus();
         return;
       }
       if (ev.altKey && /^[1-8]$/.test(ev.key)) {
