@@ -157,28 +157,13 @@ pub fn classify_scanner_error(err: &str) -> ScannerFailure {
         }
         return classified("SCANNER_DNS_FAILED", C::Network, true, Outcome::Failed, detail);
     }
-    // Platform-independent network cause (Windows phrasings and
-    // (os error N) codes included): a closed port is refused on
-    // every OS, never a timeout/filtered particle.
-    match unified_core::net::classify_error_text(err) {
-        Some(unified_core::net::NetErrorClass::Refused) => {
-            return classified("SCANNER_CONNECTION_REFUSED", C::Network, false, Outcome::Refused, detail);
-        }
-        Some(class) if class.is_timeout_like() => {
-            // TLS no-response within the deadline is a timeout particle,
-            // not a generic TLS failure.
-            let code = if lower.contains("tls:") { "SCANNER_TLS_TIMEOUT" } else { "SCANNER_CONNECT_TIMEOUT" };
-            return classified(code, C::Timeout, true, Outcome::Timeout, detail);
-        }
-        Some(unified_core::net::NetErrorClass::Unreachable)
-        | Some(unified_core::net::NetErrorClass::Reset)
-        | Some(unified_core::net::NetErrorClass::Aborted)
-        | Some(unified_core::net::NetErrorClass::BrokenPipe) => {
-            return classified("SCANNER_CONNECT_NETWORK_ERROR", C::Network, true, Outcome::Failed, detail);
-        }
-        _ => {}
+    if lower.contains("connection refused") {
+        return classified("SCANNER_CONNECTION_REFUSED", C::Network, false, Outcome::Refused, detail);
     }
-    if lower.contains("timeout") {
+    if lower.contains("timed out") || lower.contains("timeout")
+        || lower.contains("resource temporarily unavailable")
+        || lower.contains("would block")
+    {
         // TLS no-response within the deadline is a timeout particle,
         // not a generic TLS failure.
         let code = if lower.contains("tls:") { "SCANNER_TLS_TIMEOUT" } else { "SCANNER_CONNECT_TIMEOUT" };
@@ -240,27 +225,6 @@ pub fn classify_connect_kind(kind: std::io::ErrorKind, detail: String) -> Scanne
             Outcome::Refused, Some(detail),
         ),
         K::TimedOut | K::WouldBlock => classified(
-            "SCANNER_CONNECT_TIMEOUT", CauseCategory::Timeout, true,
-            Outcome::Timeout, Some(detail),
-        ),
-        _ => classified(
-            "SCANNER_CONNECT_NETWORK_ERROR", CauseCategory::Network, true,
-            Outcome::Failed, Some(detail),
-        ),
-    }
-}
-
-/// Exact cause from a connect `io::Error` (kind + raw OS code via
-/// `unified_core::net`): closed vs filtered/timeout vs unreachable
-/// are different particles on every platform, Windows included.
-pub fn classify_connect_error(err: &std::io::Error, detail: String) -> ScannerFailure {
-    use unified_core::net::NetErrorClass as N;
-    match unified_core::net::classify_io_error(err) {
-        N::Refused => classified(
-            "SCANNER_CONNECTION_REFUSED", CauseCategory::Network, false,
-            Outcome::Refused, Some(detail),
-        ),
-        class if class.is_timeout_like() => classified(
             "SCANNER_CONNECT_TIMEOUT", CauseCategory::Timeout, true,
             Outcome::Timeout, Some(detail),
         ),
@@ -409,10 +373,6 @@ mod tests {
             ("dns example.af: no addresses", "SCANNER_DNS_NO_ADDRESSES", false),
             ("connect 127.0.0.1:9: Connection refused", "SCANNER_CONNECTION_REFUSED", false),
             ("connect 203.0.113.7:443: Connection timed out", "SCANNER_CONNECT_TIMEOUT", true),
-            ("connect 127.0.0.1:9: No connection could be made because the target machine actively refused it. (os error 10061)",
-             "SCANNER_CONNECTION_REFUSED", false),
-            ("connect 203.0.113.7:443: A connection attempt failed because the connected party did not properly respond after a period of time (os error 10060)",
-             "SCANNER_CONNECT_TIMEOUT", true),
             ("tls: no response (Resource temporarily unavailable (os error 11))",
              "SCANNER_TLS_TIMEOUT", true),
             ("server sent alert level 2 description 40 to TLS 1.2 ClientHello",

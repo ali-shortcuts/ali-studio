@@ -103,7 +103,7 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
             }
         }
     };
-    match unified_core::net::connect_timeout(&addr, timeout) {
+    match TcpStream::connect_timeout(&addr, timeout) {
         Ok(mut stream) => {
             let banner = if options.grab_banner {
                 grab_banner(&mut stream, port, Duration::from_millis(600))
@@ -122,12 +122,7 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
             }
         }
         Err(e) => {
-            // Closed = actively refused (kind + raw OS code, so
-            // Windows WSAECONNREFUSED counts); anything else is
-            // filtered/timeout, never guessed closed.
-            let state = if unified_core::net::classify_io_error(&e)
-                == unified_core::net::NetErrorClass::Refused
-            {
+            let state = if e.kind() == ErrorKind::ConnectionRefused {
                 PortState::Closed
             } else {
                 PortState::FilteredOrTimeout

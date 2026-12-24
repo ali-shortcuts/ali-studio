@@ -715,7 +715,7 @@ fn check_http_once(
         Err(e) => return fail(format!("dns {host}: {e}"), None),
     };
     let timeout = target.timeout();
-    let mut stream = match unified_core::net::connect_timeout(&addr, timeout) {
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
         Ok(s) => s,
         Err(e) => return fail(format!("connect {addr}: {e}"), None),
     };
@@ -794,7 +794,7 @@ fn check_tcp_once(target: &UptimeTarget, host: &str, port: u16, now: i64, attemp
             return heartbeat(target, now, false, started, None, format!("dns {host}: {e}"), attempts)
         }
     };
-    match unified_core::net::connect_timeout(&addr, target.timeout()) {
+    match TcpStream::connect_timeout(&addr, target.timeout()) {
         Ok(_) => heartbeat(
             target, now, true, started, None,
             format!("tcp {addr} open"), attempts,

@@ -424,7 +424,7 @@ pub(crate) fn audit_http_monitored(
     let mut last_err = String::new();
     for addr in &addrs {
         let Some(left) = remaining(deadline) else { break };
-        match unified_core::net::connect_timeout(addr, left) {
+        match TcpStream::connect_timeout(addr, left) {
             Ok(s) => {
                 stream = Some(s);
                 break;
