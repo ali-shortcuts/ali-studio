@@ -6239,12 +6239,11 @@ impl Gateway {
     /// generic upstream error. The message is sanitized by
     /// `GatewayError::timeout` / kept short for upstream.
     fn transport_error(&self, message: String) -> AttemptError {
-        let lower = message.to_ascii_lowercase();
-        let timed_out = lower.contains("timed out")
-            || lower.contains("timeout")
-            || lower.contains("would block")
-            || lower.contains("deadline")
-            || lower.contains("temporarily unavailable");
+        // Core classifier, not phrase matching: the Windows
+        // WSAETIMEDOUT (os error 10060) sentence contains neither
+        // "timed out" nor "timeout".
+        let timed_out = unified_core::net::is_timeout_error_text(&message)
+            || message.to_ascii_lowercase().contains("deadline");
         let error = if timed_out {
             GatewayError::timeout(format!("upstream timeout: {message}"))
         } else {

@@ -2954,12 +2954,11 @@ where
                 // An idle-read timeout is a stall (or a first-chunk
                 // timeout before anything was written), not a
                 // generic upstream error — the monitor must say so.
-                let lower = message.to_ascii_lowercase();
-                let timed_out = lower.contains("timed out")
-                    || lower.contains("timeout")
-                    || lower.contains("would block")
-                    || lower.contains("deadline")
-                    || lower.contains("temporarily unavailable");
+                // Core classifier, not phrase matching: the Windows
+                // WSAETIMEDOUT (os error 10060) sentence contains
+                // neither "timed out" nor "timeout".
+                let timed_out = unified_core::net::is_timeout_error_text(&message)
+                    || message.to_ascii_lowercase().contains("deadline");
                 let fault = if timed_out && frames_sent == 0 {
                     StreamFaultKind::FirstChunkTimeout
                 } else if timed_out {

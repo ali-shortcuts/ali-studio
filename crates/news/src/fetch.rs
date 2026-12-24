@@ -1152,7 +1152,7 @@ pub fn is_retryable_error(err: &str) -> bool {
     match error_status(err) {
         Some(408) | Some(429) => true,
         Some(status) => status >= 500,
-        None => err.contains("timeout")
+        None => unified_core::net::is_timeout_error_text(err)
             || err.contains("truncated")
             || err.contains("malformed chunked")
             || err.contains("corrupt")
