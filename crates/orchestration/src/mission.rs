@@ -32,6 +32,11 @@
 //!    [`MissionOutcome::memory_error`] and the monitor, while the
 //!    verified work itself still reports `Completed`.
 //!
+//! 6. **Episodes** (wave 18, optional) — terminal runs are recorded
+//!    as episodes; a completed verified result is consolidated
+//!    into provenance facts under the contradiction/secret gate.
+//!    Paused/interrupted runs record nothing (they resume).
+//!
 //! One monitor sink drives planner, DAG, verifier, memory, and the
 //! `mission-run` operation, so the timeline is a single auditable
 //! story (see [`crate::monitor::audit_timeline_file`]). Request,
@@ -54,6 +59,10 @@ use crate::assurance::{
     AssuranceReport,
 };
 use crate::checkpoint::{MemoryUpsert, ProvenanceMemory, RankedMemoryRecord};
+use crate::episodic::{
+    consolidate, CandidateFact, ConsolidationPolicy, ConsolidationReport,
+    ContradictionVerifier, Episode, EpisodeOutcome, EpisodicMemory,
+};
 use crate::hitl::{BudgetHeadroom, BudgetLimits};
 use crate::monitor::{point, MonitorOp, MonitorSink};
 use crate::planner::{plan_request, PlannerConfig, RequestPlan};
@@ -87,6 +96,35 @@ impl MissionMemoryConfig {
     }
 }
 
+/// Episodic-memory wiring for a mission (wave 18): terminal runs
+/// are recorded as episodes and, when provenance memory is also
+/// configured, verified results are consolidated into semantic
+/// facts under the contradiction/secret verifier gate.
+#[derive(Debug, Clone)]
+pub struct MissionEpisodicConfig {
+    /// Episodic JSONL file (created on the first recorded run; a
+    /// malformed file fails the mission before any model call).
+    pub path: PathBuf,
+    /// Section stamped on recorded episodes.
+    pub section: String,
+    /// Consolidation policy (confidence floor, success-only,
+    /// per-run cap). Default: only successful episodes yield facts.
+    pub policy: ConsolidationPolicy,
+}
+
+impl MissionEpisodicConfig {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            section: "mission".to_string(),
+            policy: ConsolidationPolicy {
+                only_successful: true,
+                ..ConsolidationPolicy::default()
+            },
+        }
+    }
+}
+
 /// Everything a mission run needs. The DAG config carries budget,
 /// checkpoints, parallelism, and human answers; its monitor sink
 /// is overridden by `bug_monitor` so the whole mission lands in
@@ -101,6 +139,7 @@ pub struct MissionConfig {
     /// verifier gate (with repair) and re-checked afterwards.
     pub final_criteria: Vec<String>,
     pub memory: Option<MissionMemoryConfig>,
+    pub episodic: Option<MissionEpisodicConfig>,
     pub bug_monitor: MonitorSink,
 }
 
@@ -148,6 +187,16 @@ pub struct MissionOutcome {
     pub memory_upsert: Option<MemoryUpsert>,
     /// Memory load/record failure, surfaced instead of hidden.
     pub memory_error: Option<String>,
+    /// Episode id recorded for this terminal run, when episodic
+    /// memory is configured. A repeat of the same request/status
+    /// reuses the id and records nothing twice.
+    pub episode_id: Option<String>,
+    /// Consolidation report when episodic + provenance memory are
+    /// both configured and consolidation ran.
+    pub consolidation: Option<ConsolidationReport>,
+    /// Episodic record/consolidation failure, surfaced instead of
+    /// hidden; never downgrades verified work silently.
+    pub episodic_error: Option<String>,
     /// Headroom per budget dimension; the calls cap is the DAG
     /// pattern's `max_model_calls` when no explicit call budget
     /// was set, matching what actually bound the run.
@@ -182,7 +231,7 @@ impl MissionOutcome {
             "mission status={} nodes={}/{} model_calls={} tool_dispatches={} \
              cache_hits={} node_retries={} peak_parallel={} tokens={} \
              cost_micro_usd={} binding_budget={} recalled={} memory={} \
-             verified={}",
+             verified={} episode={} consolidated_facts={}",
             self.status.as_str(),
             completed,
             self.run.nodes.len(),
@@ -202,6 +251,11 @@ impl MissionOutcome {
             self.final_verification
                 .as_ref()
                 .map(|r| r.passed.to_string())
+                .unwrap_or_else(|| "n/a".to_string()),
+            self.episode_id.as_deref().unwrap_or("none"),
+            self.consolidation
+                .as_ref()
+                .map(|c| c.facts_written.len().to_string())
                 .unwrap_or_else(|| "n/a".to_string()),
         )
     }
@@ -294,6 +348,37 @@ pub fn run_mission(
                 Err(msg) => {
                     op.fail(
                         Cause::new("MISSION_MEMORY_LOAD_INTERNAL"),
+                        Outcome::Failed,
+                        |e| e.detail_fingerprint("error_fingerprint", &msg),
+                    );
+                    return Err(format!("mission: {msg}"));
+                }
+            }
+        }
+    }
+
+    // Episodic file is validated before execution too: a corrupt
+    // episode store must fail closed, not after the budget is spent.
+    if let Some(episodic) = &config.episodic {
+        if episodic.path.exists() {
+            match EpisodicMemory::load_from(&episodic.path) {
+                Ok(load) if load.malformed_total == 0 => {}
+                Ok(load) => {
+                    let msg = format!(
+                        "episodic memory: {} malformed line(s), first at line {}",
+                        load.malformed_total,
+                        load.malformed_lines.first().copied().unwrap_or(0)
+                    );
+                    op.fail(
+                        Cause::new("MISSION_EPISODIC_LOAD_INTERNAL"),
+                        Outcome::Failed,
+                        |e| e.detail_fingerprint("error_fingerprint", &msg),
+                    );
+                    return Err(format!("mission: {msg}"));
+                }
+                Err(msg) => {
+                    op.fail(
+                        Cause::new("MISSION_EPISODIC_LOAD_INTERNAL"),
                         Outcome::Failed,
                         |e| e.detail_fingerprint("error_fingerprint", &msg),
                     );
@@ -464,6 +549,140 @@ pub fn run_mission(
         LoopStatus::Interrupted => MissionStatus::Interrupted,
     };
 
+    // Wave 18: record terminal runs as episodes and consolidate
+    // verified results into provenance facts. Paused/interrupted
+    // runs record nothing (they resume; an episode now would
+    // double-count). Failures surface in `episodic_error` and the
+    // monitor, never hidden, never downgrading verified work.
+    let mut episode_id: Option<String> = None;
+    let mut consolidation: Option<ConsolidationReport> = None;
+    let mut episodic_error: Option<String> = None;
+    if let Some(episodic) = &config.episodic {
+        let outcome = match status {
+            MissionStatus::Completed => Some(EpisodeOutcome::Success),
+            MissionStatus::VerificationFailed | MissionStatus::Failed
+            | MissionStatus::Cancelled => Some(EpisodeOutcome::Failure),
+            MissionStatus::BudgetExhausted => Some(EpisodeOutcome::Partial),
+            MissionStatus::Paused | MissionStatus::Interrupted => None,
+        };
+        if let Some(outcome) = outcome {
+            let id = format!("{mission_source}:{}", status.as_str());
+            let recorded = (|| -> Result<ConsolidationReport, String> {
+                // One locked section over both stores when both are
+                // configured, so concurrent missions cannot lose
+                // episodes or facts.
+                let ep_lock = crate::checkpoint::path_lock(&episodic.path);
+                let _ep_guard = ep_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let mem_lock = config
+                    .memory
+                    .as_ref()
+                    .map(|memory| crate::checkpoint::path_lock(&memory.path));
+                let _mem_guard = mem_lock
+                    .as_ref()
+                    .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+                let load = EpisodicMemory::load_from(&episodic.path)?;
+                if load.malformed_total > 0 {
+                    return Err(format!(
+                        "episodic memory: {} malformed line(s)",
+                        load.malformed_total
+                    ));
+                }
+                let mut store = load.memory;
+                if store.get(&id).is_none() {
+                    let mut episode = Episode::new(
+                        &id,
+                        unified_core::now_ms() as u64,
+                        &episodic.section,
+                        &truncate_chars(request, MAX_MEMORY_TEXT_CHARS),
+                        outcome,
+                    );
+                    episode.trajectory_ref = mission_source.clone();
+                    // Only a completed, independently verified
+                    // result becomes a candidate fact; failures
+                    // record the episode with no fact and no
+                    // invented lesson.
+                    if status == MissionStatus::Completed {
+                        if let Some(final_text) = &run.final_text {
+                            episode = episode.with_fact(
+                                CandidateFact::new(
+                                    &format!("mission-result:{}", plan.request_fingerprint),
+                                    &truncate_chars(final_text, MAX_MEMORY_TEXT_CHARS),
+                                )
+                                .with_confidence(
+                                    config
+                                        .memory
+                                        .as_ref()
+                                        .map(|m| m.confidence)
+                                        .unwrap_or(0.9),
+                                ),
+                            );
+                        }
+                    }
+                    store.add(episode)?;
+                }
+                let mut report = ConsolidationReport::default();
+                if let Some(memory) = &config.memory {
+                    let mut semantic = if memory.path.exists() {
+                        ProvenanceMemory::load_from_with_monitor(&memory.path, &sink)?
+                    } else {
+                        ProvenanceMemory::new()
+                    };
+                    report = consolidate(
+                        &mut store,
+                        &mut semantic,
+                        &ContradictionVerifier,
+                        &episodic.policy,
+                        unified_core::now_ms() as u64,
+                    );
+                    if !report.facts_written.is_empty() {
+                        semantic.save_to_with_monitor(&memory.path, &sink)?;
+                    }
+                }
+                store.save_to(&episodic.path)?;
+                Ok(report)
+            })();
+            match recorded {
+                Ok(report) => {
+                    point(
+                        &sink,
+                        EventKind::Storage,
+                        "mission-episode",
+                        Outcome::Ok,
+                        None,
+                        Some(&corr),
+                        |e| {
+                            e.detail_text("status", status.as_str())
+                                .detail_int(
+                                    "facts_written",
+                                    report.facts_written.len() as i64,
+                                )
+                                .detail_int(
+                                    "facts_rejected",
+                                    report.facts_rejected.len() as i64,
+                                )
+                        },
+                    );
+                    episode_id = Some(id);
+                    if config.memory.is_some() {
+                        consolidation = Some(report);
+                    }
+                }
+                Err(msg) => {
+                    point(
+                        &sink,
+                        EventKind::Storage,
+                        "mission-episode",
+                        Outcome::Failed,
+                        Some(Cause::new("EPISODIC_SAVE_FILE_IO")),
+                        Some(&corr),
+                        |e| e.detail_fingerprint("error_fingerprint", &msg),
+                    );
+                    episodic_error = Some(msg);
+                }
+            }
+        }
+    }
+
     let counts = |e: unified_core::bug_monitor::BugEvent| {
         e.detail_text("status", status.as_str())
             .detail_int("model_calls", run.model_calls as i64)
@@ -513,6 +732,9 @@ pub fn run_mission(
         recalled,
         memory_upsert,
         memory_error,
+        episode_id,
+        consolidation,
+        episodic_error,
         budget_headroom,
     })
 }

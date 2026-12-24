@@ -1171,6 +1171,43 @@ fn ingest_url_tracked_monitored(
             }
         }
         Err(e) => {
+            // HTML instead of a feed: tracked ingest gets the same
+            // one-shot autodiscovery fallback as ingest_url (wave 17;
+            // wave 16 left tracked ingest without it). Success is
+            // recorded on the tracked state like any healthy run,
+            // with the feed_autodiscovered warning preserved so the
+            // operator can fix the configured URL.
+            if e.contains("unexpected content type") && !opts.allow_html {
+                if let Some(mut result) =
+                    try_autodiscovery(db, url, &meta, opts, monitor, parent.as_deref())
+                {
+                    breaker.record_success(&host);
+                    state.total_inserted += result.report.inserted;
+                    state.record_success(
+                        result.status,
+                        result.etag.clone(),
+                        result.last_modified.clone(),
+                        result.report.seen,
+                        None,
+                        tier,
+                        now_ms,
+                        jitter01,
+                    );
+                    result.attempts = outcome.attempts + result.attempts.saturating_sub(1);
+                    result.next_poll_ms = Some(state.next_poll_ms);
+                    if let Some(op) = op {
+                        let health = state.health.clone();
+                        op.finish_with(Outcome::Ok, |ev| {
+                            ev.detail_int("http_status", result.status as i64)
+                                .detail_bool("autodiscovered", true)
+                                .detail_int("inserted", result.report.inserted as i64)
+                                .detail_text("health", &health)
+                                .detail_fingerprint("feed_url", url)
+                        });
+                    }
+                    return result;
+                }
+            }
             let was_open = breaker.is_open(&host, now_ms);
             // Only transient failures (and SSRF/rebinding signals)
             // count toward the domain breaker: one dead feed's 404
@@ -1900,5 +1937,59 @@ mod tests {
         assert_eq!(detailed.format, "sitemap");
         assert_eq!(detailed.report.inserted, 1);
         assert!(detailed.newest_published_ms.is_some());
+    }
+
+    #[test]
+    fn wave17_tracked_autodiscovery_records_health() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (ctype, body) = if path == "/feed.xml" {
+                    ("application/rss+xml",
+                     "<rss><channel><title>Fixture Wire</title>\
+                      <item><title>Floods hit Herat city center</title>\
+                      <link>https://e.af/story/1</link>\
+                      <description>Rescue under way</description></item>\
+                      </channel></rss>".to_string())
+                } else {
+                    ("text/html",
+                     "<html><head><link rel=\"alternate\" \
+                      type=\"application/rss+xml\" title=\"Fixture Wire\" \
+                      href=\"/feed.xml\"></head><body>home</body></html>"
+                        .to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let home_url = format!("http://{addr}/");
+        let opts = FetchOptions { allow_private: true, env_proxy: false, ..Default::default() };
+        let meta = FeedMeta { feed_url: home_url.clone(), ..Default::default() };
+        let mut db = NewsDb::new();
+        let mut state = FeedState::new(&home_url);
+        let mut breaker = CircuitBreaker::new(3, 60_000);
+        let mut limiter = DomainRateLimiter::new(30);
+        let retry = RetryPolicy { max_attempts: 1, ..Default::default() };
+        let result = ingest_url_tracked(
+            &mut db, &home_url, &meta, &opts, &mut state, PollTier::Normal,
+            &retry, &mut breaker, &mut limiter, 1_700_000_000_000,
+        );
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.report.inserted, 1);
+        assert!(result.warning.as_deref().is_some_and(|w| w.starts_with("feed_autodiscovered:")));
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(state.total_inserted, 1);
+        assert!(result.next_poll_ms.is_some());
     }
 }

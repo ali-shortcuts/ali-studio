@@ -890,6 +890,214 @@ fn plan_inner(request: &str, config: &PlannerConfig) -> Result<RequestPlan, Stri
     Ok(plan)
 }
 
+
+/// Help text for the `plan` command surface (wave 17). The binary
+/// lane owns argv dispatch; this crate owns parsing, bounds, output
+/// shape and exit codes so the wiring is one call and cannot drift
+/// from the planner's own limits.
+pub const PLAN_COMMAND_HELP: &str = "\
+plan - turn a multi-step request into a task DAG (no model call)\n\
+\n\
+Usage: plan [--json] [--max-steps N] [--max-substeps N] [--retries N] [--] <request...>\n\
+\n\
+  --json            print the plan as JSON instead of text\n\
+  --max-steps N     expanded leaf bound, 1..=256 (default 16)\n\
+  --max-substeps N  sub-steps per group bound, 2..=64 (default 8)\n\
+  --retries N       node retries stamped on each step, 0..=8 (default 1)\n\
+  --help            show this help\n\
+\n\
+Structure the planner understands: ';' / newline / sentence splits,\n\
+'then' / 'finally' sequencing, 'in parallel' / 'meanwhile' markers,\n\
+and '(sub-step, sub-step)' groups. Exit codes: 0 planned, 1 request\n\
+could not be planned, 2 usage error.";
+
+/// Result of one `plan` command invocation: the binary prints
+/// `stdout`/`stderr` verbatim and exits with `exit_code`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanCommandOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn plan_usage_error(message: &str) -> PlanCommandOutput {
+    PlanCommandOutput {
+        exit_code: 2,
+        stdout: String::new(),
+        stderr: format!("plan: {message}\nRun 'plan --help' for usage."),
+    }
+}
+
+fn parse_bounded(
+    flag: &str,
+    value: Option<&str>,
+    lo: usize,
+    hi: usize,
+) -> Result<usize, PlanCommandOutput> {
+    let raw = value.ok_or_else(|| plan_usage_error(&format!("{flag} needs a value")))?;
+    let n: usize = raw
+        .parse()
+        .map_err(|_| plan_usage_error(&format!("{flag} value '{raw}' is not a number")))?;
+    if !(lo..=hi).contains(&n) {
+        return Err(plan_usage_error(&format!(
+            "{flag} must be between {lo} and {hi}"
+        )));
+    }
+    Ok(n)
+}
+
+/// Machine-readable plan: expanded leaves in run order with kind,
+/// dependencies and verifier criteria. Titles echo the caller's own
+/// request words back to the caller; nothing here is written to the
+/// bug monitor (which keeps fingerprints and counts only).
+pub fn plan_to_json(plan: &RequestPlan) -> Result<String, String> {
+    let leaves = plan.expanded()?;
+    let steps: Vec<serde_json::Value> = leaves
+        .iter()
+        .map(|node| {
+            let kind = plan
+                .kinds
+                .get(node.id())
+                .copied()
+                .unwrap_or(StepKind::Generic);
+            serde_json::json!({
+                "id": node.id(),
+                "kind": kind.as_str(),
+                "marker": kind.marker(),
+                "title": node.step.title,
+                "depends_on": node.step.depends_on,
+                "criteria": node.step.criteria,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "request_fingerprint": plan.request_fingerprint,
+        "clauses": plan.clause_count,
+        "subworkflows": plan.subworkflow_count,
+        "expanded_steps": steps.len(),
+        "steps": steps,
+    }))
+    .map_err(|e| format!("plan: cannot render JSON: {e}"))
+}
+
+/// Run the `plan` command over arguments after the subcommand name.
+/// Pure apart from the planner's monitor sink: no model call, no
+/// file writes, unknown flags fail closed instead of being planned
+/// as request text (a mistyped flag must never become a task).
+pub fn run_plan_command(args: &[String], bug_monitor: MonitorSink) -> PlanCommandOutput {
+    let mut config = PlannerConfig {
+        bug_monitor,
+        ..PlannerConfig::default()
+    };
+    let mut json = false;
+    let mut request_words: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !request_words.is_empty() {
+            request_words.push(arg);
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--help" | "-h" => {
+                return PlanCommandOutput {
+                    exit_code: 0,
+                    stdout: PLAN_COMMAND_HELP.to_string(),
+                    stderr: String::new(),
+                };
+            }
+            "--json" => json = true,
+            "--" => {
+                request_words.extend(args[i + 1..].iter().map(String::as_str));
+                break;
+            }
+            "--max-steps" | "--max-substeps" | "--retries" => {
+                let (lo, hi) = match arg {
+                    "--max-steps" => (1, 256),
+                    "--max-substeps" => (2, 64),
+                    _ => (0, 8),
+                };
+                match parse_bounded(arg, args.get(i + 1).map(String::as_str), lo, hi) {
+                    Ok(n) => {
+                        match arg {
+                            "--max-steps" => config.max_steps = n,
+                            "--max-substeps" => config.max_substeps = n,
+                            _ => config.node_retries = n,
+                        }
+                        i += 1;
+                    }
+                    Err(out) => return out,
+                }
+            }
+            _ if arg.starts_with("--max-steps=")
+                || arg.starts_with("--max-substeps=")
+                || arg.starts_with("--retries=") =>
+            {
+                let (flag, value) = arg.split_once('=').unwrap();
+                let (lo, hi) = match flag {
+                    "--max-steps" => (1, 256),
+                    "--max-substeps" => (2, 64),
+                    _ => (0, 8),
+                };
+                match parse_bounded(flag, Some(value), lo, hi) {
+                    Ok(n) => match flag {
+                        "--max-steps" => config.max_steps = n,
+                        "--max-substeps" => config.max_substeps = n,
+                        _ => config.node_retries = n,
+                    },
+                    Err(out) => return out,
+                }
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return plan_usage_error(&format!("unknown flag '{arg}'"));
+            }
+            _ => request_words.push(arg),
+        }
+        i += 1;
+    }
+    let request = request_words.join(" ");
+    if request.trim().is_empty() {
+        return plan_usage_error("a request is required");
+    }
+    match plan_request(&request, &config) {
+        Ok(plan) => {
+            let stdout = if json {
+                match plan_to_json(&plan) {
+                    Ok(text) => text,
+                    Err(message) => {
+                        return PlanCommandOutput {
+                            exit_code: 1,
+                            stdout: String::new(),
+                            stderr: message,
+                        };
+                    }
+                }
+            } else {
+                let expanded = plan.expanded().map(|v| v.len()).unwrap_or(0);
+                format!(
+                    "plan: {} clause(s), {} sub-workflow(s), {} step(s), fingerprint {}\n{}",
+                    plan.clause_count,
+                    plan.subworkflow_count,
+                    expanded,
+                    plan.request_fingerprint,
+                    plan.describe()
+                )
+            };
+            PlanCommandOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            }
+        }
+        Err(message) => PlanCommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: message,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,4 +1354,82 @@ mod tests {
         assert_eq!(leaves.len(), 3, "{}", ordinals.describe());
         assert!(leaves[0].id().starts_with("research-prices"));
     }
+    fn plan_cmd(args: &[&str]) -> PlanCommandOutput {
+        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        run_plan_command(&owned, MonitorSink::disabled())
+    }
+
+    #[test]
+    fn wave17_plan_command_text_and_json() {
+        let out = plan_cmd(&[
+            "Research", "the", "depot", "figures;", "then", "verify", "the", "totals",
+        ]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert!(out.stdout.contains("2 step(s)"), "{}", out.stdout);
+        assert!(out.stdout.contains("research-depot-figures [research]"));
+        assert!(out.stdout.contains("deps=[research-depot-figures]"));
+        assert!(out.stderr.is_empty());
+
+        let out = plan_cmd(&[
+            "--json",
+            "--max-steps=4",
+            "Research the figures; then verify the totals",
+        ]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let value: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(value["expanded_steps"], 2);
+        assert_eq!(value["steps"][1]["kind"], "verify");
+        assert_eq!(value["steps"][1]["marker"], "VERIFIED");
+        assert_eq!(
+            value["steps"][1]["depends_on"][0],
+            value["steps"][0]["id"]
+        );
+        assert!(value["request_fingerprint"].as_str().unwrap().len() == 16);
+    }
+
+    #[test]
+    fn wave17_plan_command_usage_errors_fail_closed() {
+        for args in [
+            vec![],
+            vec!["--bogus", "Research the figures; then verify them"],
+            vec!["--max-steps"],
+            vec!["--max-steps", "0", "Research figures; then verify them"],
+            vec!["--max-steps=999", "Research figures; then verify them"],
+            vec!["--retries", "many", "Research figures; then verify them"],
+            vec!["--max-substeps", "1", "Research figures; then verify them"],
+        ] {
+            let out = plan_cmd(&args);
+            assert_eq!(out.exit_code, 2, "{args:?} -> {out:?}");
+            assert!(out.stdout.is_empty(), "{args:?}");
+            assert!(out.stderr.contains("plan --help"), "{args:?} {}", out.stderr);
+        }
+        let help = plan_cmd(&["--help"]);
+        assert_eq!(help.exit_code, 0);
+        assert!(help.stdout.contains("Usage: plan"));
+    }
+
+    #[test]
+    fn wave17_plan_command_unplannable_and_separator() {
+        // One word cannot be structured: exit 1, nothing planned.
+        let out = plan_cmd(&["hello"]);
+        assert_eq!(out.exit_code, 1, "{out:?}");
+        assert!(out.stdout.is_empty());
+        // After `--`, flag-like words are request text, and the
+        // bound flags before it still apply.
+        let out = plan_cmd(&[
+            "--max-steps",
+            "2",
+            "--",
+            "Research the --json figures; then verify the totals",
+        ]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert!(out.stdout.contains("2 step(s)"), "{}", out.stdout);
+        // The bound is real: 2 steps under --max-steps 1 fails.
+        let out = plan_cmd(&[
+            "--max-steps=1",
+            "Research the figures; then verify the totals",
+        ]);
+        assert_eq!(out.exit_code, 1, "{out:?}");
+    }
+
 }
