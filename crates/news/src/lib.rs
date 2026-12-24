@@ -8,18 +8,25 @@
 //! The Android reader and Postgres/FCM delivery stay separate clients/
 //! services of this section's API shapes (see evidence/news.txt).
 
+pub mod admin;
 pub mod api;
 pub mod bundled;
+pub mod console;
 pub mod classify;
 pub mod extract;
+pub mod fcm;
 pub mod fetch;
 pub mod monitor;
 pub mod normalize;
 pub mod opml;
+pub mod options;
 pub mod pipeline;
+pub mod platform;
+pub mod pwa;
 pub mod simhash;
 pub mod store;
 pub mod wire;
+pub mod worker;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

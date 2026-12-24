@@ -470,37 +470,129 @@ fn take_json(db: &NewsDb, mut items: Vec<&Article>, max: usize) -> Value {
     json!(items.iter().map(|a| article_json(db, a)).collect::<Vec<_>>())
 }
 
+/// Non-editorial categories (Go `nonEditorialCategories`): instrument
+/// readings / reference tables never drive a curated digest alone.
+const NON_EDITORIAL: &[&str] = &[
+    "science",
+    "science-space-climate",
+    "science-climate-disasters-expanded",
+    "reference",
+];
+
+fn digest_eligible(a: &Article) -> bool {
+    // Dropped only when its whole category set is non-editorial; a
+    // real disaster story also tagged science stays (Go digest rule).
+    a.category_ids.is_empty()
+        || a.category_ids.iter().any(|c| !NON_EDITORIAL.contains(&c.as_str()))
+}
+
+/// Source diversity (Go `ApplySourceDiversity`, max 1 consecutive):
+/// reorder so no two adjacent cards share a source when an
+/// alternative exists; relative order otherwise preserved.
+pub fn apply_source_diversity<'a>(items: Vec<&'a Article>) -> Vec<&'a Article> {
+    if items.len() < 3 {
+        return items;
+    }
+    let mut pending = items;
+    let mut out: Vec<&Article> = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let last_source = out.last().map(|a| a.source_id.as_str());
+        let picked = pending
+            .iter()
+            .position(|a| Some(a.source_id.as_str()) != last_source)
+            .unwrap_or(0);
+        out.push(pending.remove(picked));
+    }
+    out
+}
+
 /// GET /v1/home — preassembled payload (contract section sizes).
 pub fn home(db: &NewsDb, province_id: Option<&str>, language: Option<&str>) -> Value {
+    home_with_topics(db, province_id, language, &[])
+}
+
+/// [`home`] with personal topic sections (Go `HomePayload` topics):
+/// one digest section per requested category with content, source
+/// diversity applied, expired opportunities dropped from jobs.
+pub fn home_with_topics(
+    db: &NewsDb,
+    province_id: Option<&str>,
+    language: Option<&str>,
+    topics: &[String],
+) -> Value {
+    let now_ms = unified_core::now_ms();
     let in_lang = |a: &Article| language.map(|l| a.language == l).unwrap_or(true);
     let pick = |pred: &dyn Fn(&Article) -> bool| -> Vec<&Article> {
         db.articles.iter().filter(|a| a.is_public() && in_lang(a) && pred(a)).collect()
     };
     let has_cat = |a: &Article, cat: &str| a.category_ids.iter().any(|c| c == cat);
+    // Curated digest section: digest-eligible, newest first, source
+    // diversity, then trim to display size (Go section()).
+    let section = |mut items: Vec<&Article>, max: usize| -> Value {
+        items.retain(|a| digest_eligible(a));
+        sort_newest(&mut items);
+        items.truncate(max.saturating_mul(6).min(60));
+        let mut diverse = apply_source_diversity(items);
+        diverse.truncate(max);
+        json!(diverse.iter().map(|a| article_json(db, a)).collect::<Vec<_>>())
+    };
     let followed: Vec<&Article> = match province_id {
         Some(p) => pick(&|a| a.province_id.as_deref() == Some(p)),
         None => Vec::new(),
     };
+    let personalized: Vec<Value> = topics
+        .iter()
+        .take(8)
+        .filter(|t| !t.trim().is_empty())
+        .filter_map(|topic| {
+            let items = pick(&|a| has_cat(a, topic));
+            if items.iter().all(|a| !digest_eligible(a)) {
+                return None;
+            }
+            let title = topic
+                .split('-')
+                .map(|w| {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(json!({ "key": topic, "title": title, "articles": section(items, 5) }))
+        })
+        .collect();
     json!({
-        "generatedAt": format_rfc3339_ms(unified_core::now_ms() as i64),
-        "breaking": take_json(db, pick(&|a| a.is_breaking), 3),
+        "generatedAt": format_rfc3339_ms(now_ms as i64),
+        "breaking": section(pick(&|a| a.is_breaking), 3),
         "topStories": ({
-            let mut all = pick(&|_| true);
+            let mut all: Vec<&Article> = pick(&|_| true)
+                .into_iter().filter(|a| digest_eligible(a)).collect();
             all.sort_by(|a, b| b.featured.cmp(&a.featured)
                 .then(b.is_breaking.cmp(&a.is_breaking))
                 .then(b.discovered_ms.cmp(&a.discovered_ms)));
-            all.truncate(5);
-            json!(all.iter().map(|a| article_json(db, a)).collect::<Vec<_>>())
+            all.truncate(30);
+            let mut diverse = apply_source_diversity(all);
+            diverse.truncate(5);
+            json!(diverse.iter().map(|a| article_json(db, a)).collect::<Vec<_>>())
         }),
         "latestAfghanistan": take_json(db, pick(&|a| {
             a.province_id.is_some() || has_cat(a, "afghanistan") || has_cat(a, "provincial")
         }), 8),
         "followedProvincePreview": take_json(db, followed, 5),
         "followedProvinceName": province_id.and_then(province_ref).map(|n| n.0),
-        "economy": take_json(db, pick(&|a| has_cat(a, "economy")), 5),
-        "jobs": take_json(db, pick(&|a| has_cat(a, "jobs")), 5),
-        "world": take_json(db, pick(&|a| has_cat(a, "world")), 5),
-        "personalizedSections": []
+        "economy": section(pick(&|a| has_cat(a, "economy")), 5),
+        // Jobs never show expired opportunities when a deadline is
+        // known (Go HomePayload jobs filter).
+        "jobs": section(pick(&|a| {
+            has_cat(a, "jobs")
+                && a.opportunity.as_ref().is_none_or(|o| {
+                    o.deadline_ms.is_none_or(|d| d >= now_ms as i64)
+                })
+        }), 5),
+        "world": section(pick(&|a| has_cat(a, "world")), 5),
+        "personalizedSections": personalized
     })
 }
 
@@ -1740,6 +1832,45 @@ mod tests {
         assert!(rss.starts_with("<?xml"));
         assert!(rss.contains("<item>"));
         assert_eq!(rss.matches("<item>").count(), 4);
+    }
+
+
+    #[test]
+    fn wave17_home_diversity_personalized_and_digest() {
+        let mut db = NewsDb::new();
+        let mk = |title: &str, link: &str, source: &str, ms: u128| NewsItem {
+            title: title.into(), link: link.into(), summary: "summary text".into(),
+            source: source.into(), category: "general".into(), fetched_ms: ms,
+            guid: None, published_ms: Some(1_767_225_600_000), author: None,
+            image_url: None, full_text: None, extraction_method: None,
+        };
+        // Three newest economy stories share one source; diversity
+        // must interleave the older second-source story.
+        db.ingest_items(vec![
+            mk("Economy trade markets grow one", "https://a.af/e1", "A", 50_000),
+            mk("Economy trade markets grow two", "https://a.af/e2", "A", 49_000),
+            mk("Economy trade markets grow three", "https://a.af/e3", "A", 48_000),
+            mk("Economy trade markets grow four", "https://b.af/e4", "B", 47_000),
+        ], &FeedMeta::default());
+        for a in db.articles.iter_mut() {
+            a.category_ids = vec!["economy".into()];
+        }
+        let home = home_with_topics(&db, None, None, &["economy".to_string(), "nope".to_string()]);
+        let economy = home["economy"].as_array().unwrap();
+        let sources: Vec<&str> = economy.iter().map(|i| i["source"]["name"].as_str().unwrap()).collect();
+        assert_eq!(sources[0], "A");
+        assert_eq!(sources[1], "B", "diversity interleaves: {sources:?}");
+        let sections = home["personalizedSections"].as_array().unwrap();
+        assert_eq!(sections.len(), 1, "empty topic section omitted");
+        assert_eq!(sections[0]["key"], "economy");
+        assert_eq!(sections[0]["title"], "Economy");
+        // Non-editorial-only items are dropped from digest sections.
+        for a in db.articles.iter_mut() {
+            a.category_ids = vec!["science".into()];
+        }
+        let home = home_with_topics(&db, None, None, &["science".to_string()]);
+        assert!(home["topStories"].as_array().unwrap().is_empty());
+        assert!(home["personalizedSections"].as_array().unwrap().is_empty());
     }
 
     #[test]

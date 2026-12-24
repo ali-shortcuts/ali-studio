@@ -183,12 +183,7 @@ pub fn classify_fetch_error(err: &str) -> NewsFailure {
         f.http_status = Some(status);
         return f;
     }
-    if unified_core::net::classify_error_text(err)
-        .map(|c| c.is_timeout_like())
-        .unwrap_or(false)
-        || lower.contains("timeout")
-        || lower.contains("timed out")
-    {
+    if lower.contains("timeout") || lower.contains("timed out") {
         return failure(
             "feed_fetch",
             "NEWS_FEED_TIMEOUT",
