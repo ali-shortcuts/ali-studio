@@ -3,7 +3,7 @@
 //!
 //! Honest label: model weights are NOT fine-tuned here. This crate
 //! builds the agent's trained brain natively: a curated, versioned
-//! system instruction pack, 490 worked skill-routing examples
+//! system instruction pack, 690 worked skill-routing examples
 //! (wave 12 modes, wave-13 round-3 modes and wave-16 round-6
 //! modes: paraphrase/multi-step/recovery/ambiguity/tool-args/
 //! refusal v2-v4; curriculum + reward/trajectory weighting),
@@ -23,15 +23,15 @@ pub mod policy;
 pub mod retrieval;
 pub mod routing;
 
-pub use eval::{run_eval, EvalReport, Scores};
+pub use eval::{run_eval, EvalReport, Scores, EVAL_SCOPE};
 pub use memory::{DistilledSkill, RunRecord, SkillStore, StepRecord};
 pub use pack::{pack_sections, render_system_prompt, render_system_prompt_with_examples, HONEST_LABEL, PACK_VERSION};
 pub use policy::{planner_policy, should_ask, verifier_policy};
 pub use retrieval::retrieve;
 pub use routing::{
-    eval_tasks, eval_tasks_v2, eval_tasks_v3, eval_tasks_v4, eval_tasks_v5, mode_counts,
+    eval_tasks, eval_tasks_v2, eval_tasks_v3, eval_tasks_v4, eval_tasks_v5, eval_tasks_v6, mode_counts,
     routing_examples, routing_examples_wave11, routing_examples_wave12, routing_examples_wave13,
-    routing_examples_wave15, validate_examples, RoutingExample,
+    routing_examples_wave15, routing_examples_pre_wide, validate_examples, RoutingExample,
 };
 
 /// One-call entry for integrators: system prompt for a request, with
@@ -57,10 +57,14 @@ pub fn pack_summary() -> serde_json::Value {
         "eval_tasks_v3": eval_tasks_v3().len(),
         "eval_tasks_v4": eval_tasks_v4().len(),
         "eval_tasks_v5": eval_tasks_v5().len(),
+        "eval_tasks_v6": eval_tasks_v6().len(),
         "curriculum_stages": modes::curriculum_stages()
             .iter().map(|(d, label)| serde_json::json!({"max_difficulty": d, "modes": label}))
             .collect::<Vec<_>>(),
         "validation_problems": validate_examples(&examples),
+        "known_tools": routing::KNOWN_TOOLS.len(),
+        "eval_scope": EVAL_SCOPE,
+        "live_model_proven": false,
     })
 }
 
@@ -92,13 +96,13 @@ mod tests {
     #[test]
     fn routing_set_valid_and_large() {
         let examples = routing_examples();
-        // Wave 16: 490 examples, 49 per section, nineteen modes
-        // (430 / 43 / no fa rows in the English-only build).
+        // Wave 19 wide: 690 examples, 69 per section, 29 modes
+        // (630 / 63 / no fa rows in the English-only build).
         let fa = cfg!(feature = "fa-training-data");
-        assert_eq!(examples.len(), if fa { 490 } else { 430 }, "got {}", examples.len());
+        assert_eq!(examples.len(), if fa { 690 } else { 630 }, "got {}", examples.len());
         assert_eq!(validate_examples(&examples), Vec::<String>::new());
         for (section, count) in routing::section_counts(&examples) {
-            assert_eq!(count, if fa { 49 } else { 43 }, "{section}");
+            assert_eq!(count, if fa { 69 } else { 63 }, "{section}");
         }
         assert_eq!(mode_counts(&examples), vec![
             ("positive".to_string(), 120),
@@ -120,6 +124,16 @@ mod tests {
             ("tool_args_v2".to_string(), 20),
             ("refusal_safety_v4".to_string(), 20),
             ("natural_scenario_v2_fa".to_string(), if fa { 20 } else { 0 }),
+            ("wide_specialist".to_string(), 20),
+            ("wide_protocol".to_string(), 20),
+            ("wide_recovery".to_string(), 20),
+            ("wide_trajectory".to_string(), 20),
+            ("wide_lawful".to_string(), 20),
+            ("wide_args".to_string(), 20),
+            ("wide_hard_negative".to_string(), 20),
+            ("wide_safety".to_string(), 20),
+            ("wide_clarify".to_string(), 20),
+            ("wide_tool_route".to_string(), 20),
         ]);
         assert_eq!(routing_examples_wave11().len(), 120);
         assert_eq!(routing_examples_wave12().len(), if fa { 240 } else { 210 });
@@ -181,6 +195,26 @@ mod tests {
             let want = if cfg!(feature = "fa-training-data") { 7 } else { 6 };
             assert_eq!(v5.iter().filter(|t| t.expected_section == *section).count(), want, "{section}");
         }
+        // Wave-19 wide held-out v6: 70 tasks, frozen before wide
+        // rows, normalised-disjoint from training and eval v1-v5.
+        let v6 = eval_tasks_v6();
+        assert_eq!(v6.len(), 70);
+        let v6_requests: Vec<String> = v6.iter().map(|t| t.request.clone()).collect();
+        assert_eq!(modes::leakage(&examples, &v6_requests), Vec::<String>::new());
+        let prior_norm: std::collections::BTreeSet<String> = eval_tasks().iter()
+            .chain(v2.iter()).chain(v3.iter()).chain(v4.iter()).chain(v5.iter())
+            .map(|t| routing::normalize_request(&t.request)).collect();
+        assert!(v6.iter().all(|t| !prior_norm.contains(&routing::normalize_request(&t.request))));
+        for section in routing::SECTIONS {
+            assert_eq!(v6.iter().filter(|t| t.expected_section == *section).count(), 7, "{section}");
+        }
+        // Wide rows carry signal on frozen v6 (pre-wide route
+        // 0.9143 measured before wide rows existed).
+        let before = run_eval(&v6, &routing_examples_pre_wide());
+        let after = run_eval(&v6, &examples);
+        assert!(after.after.route_accuracy > before.after.route_accuracy,
+            "v6 route {} -> {}", before.after.route_accuracy, after.after.route_accuracy);
+        assert!(after.after.overall >= 0.90, "v6 overall {}", after.after.overall);
     }
 
     #[test]
@@ -282,9 +316,9 @@ mod tests {
         assert!(ordered.windows(2).all(|w| w[0].difficulty <= w[1].difficulty));
         let fa = cfg!(feature = "fa-training-data");
         assert_eq!(modes::stage_examples(&examples, 1).len(), 120);
-        assert_eq!(modes::stage_examples(&examples, 2).len(), if fa { 250 } else { 220 });
-        assert_eq!(modes::stage_examples(&examples, 3).len(), if fa { 410 } else { 350 });
-        assert_eq!(modes::stage_examples(&examples, 4).len(), if fa { 490 } else { 430 });
+        assert_eq!(modes::stage_examples(&examples, 2).len(), if fa { 310 } else { 280 });
+        assert_eq!(modes::stage_examples(&examples, 3).len(), if fa { 530 } else { 470 });
+        assert_eq!(modes::stage_examples(&examples, 4).len(), if fa { 690 } else { 630 });
         // Reward weights: corrected failure > verified success > neutral.
         assert!(modes::reward_weight(false, -1.0) > modes::reward_weight(true, 1.0));
         assert!(modes::reward_weight(true, 1.0) > modes::reward_weight(true, 0.0));
@@ -431,5 +465,48 @@ mod tests {
         let prompt = render_system_prompt();
         assert!(prompt.contains("Sequences, arguments, recovery, ambiguity, refusal"));
         assert!(prompt.is_ascii());
+    }
+    #[test]
+    fn wave19_real_registry_and_honest_eval() {
+        // The pack teaches only real registry tools: no stale alias
+        // appears anywhere in the rendered prompt, and the behavior
+        // spine names the six registry behavior skills.
+        let prompt = render_system_prompt();
+        for (old, _) in routing::TOOL_ALIASES {
+            assert!(!prompt.contains(old), "pack still teaches dead tool {old}");
+        }
+        for id in ["agent.behavior.planner", "agent.behavior.actor",
+                   "agent.behavior.validator", "agent.behavior.browser",
+                   "agent.behavior.computer", "agent.behavior.tool-router"] {
+            assert!(prompt.contains(id), "pack missing {id}");
+        }
+        assert!(prompt.contains("cause_code/next_step_code"));
+        // Every loaded routing example names only canonical tools.
+        let examples = routing_examples();
+        assert!(examples.iter().all(|e| e.tools.iter()
+            .all(|t| routing::KNOWN_TOOLS.contains(&t.as_str()))));
+        assert_eq!(routing::KNOWN_TOOLS.len(), 37);
+        // A stale name in a new example is refused with the
+        // canonical replacement; canonicalisation maps it.
+        let mut stale = examples[0].clone();
+        stale.tools = vec!["news_classify".to_string()];
+        let problems = validate_examples(&[stale.clone()]);
+        assert!(problems.iter().any(|p| p.contains("stale tool news_classify")
+            && p.contains("news_parse")), "{problems:?}");
+        routing::canonicalize_tools(&mut stale);
+        assert_eq!(stale.tools, ["news_parse"]);
+        // Eval honesty: scope is stated, live model never claimed,
+        // misses carry no request text, and a plan naming a stale
+        // tool scores tool_validity 0 (never certified).
+        let report = run_eval(&eval_tasks(), &examples);
+        assert_eq!(report.scope, eval::EVAL_SCOPE);
+        assert!(!report.live_model_proven);
+        for miss in &report.misses_after {
+            assert!(!miss.contains('('), "miss copies request text: {miss}");
+        }
+        let mut dead = examples[0].clone();
+        dead.tools = vec!["unified_models".to_string()];
+        let dead_report = run_eval(&eval_tasks()[..1], &[dead]);
+        assert_eq!(dead_report.after.tool_validity, 0.0);
     }
 }

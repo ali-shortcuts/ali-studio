@@ -8,7 +8,7 @@
 
 ![Version](https://img.shields.io/badge/version-v0.1-blue)
 ![Language](https://img.shields.io/badge/product-English--only-green)
-![Tests](https://img.shields.io/badge/tests-1%2C588%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-4%2C229%20passing%20%2F%200%20failures-brightgreen)
 ![Status](https://img.shields.io/badge/status-in%20preparation-orange)
 
 **[User guide](docs/USER-GUIDE-EN.md)** ·
@@ -55,21 +55,21 @@ flowchart LR
 | 📰 **News** | RSS/Atom and OPML parsing, deduplication, language classification, province detection, feed discovery. News content is external data; the product itself is English-only |
 | 📡 **Scanner** | **99 checks** across DNS, TCP, HTTP headers/cookies, TLS, email authentication and ports, each with labelled positive and negative fixtures |
 | ✈️ **Telegram** | Lawful Bot-API-only management for your own groups/channels: analytics, automation dry-run, anti-scam review queue, evidence-based Reporting Center. No spam, forced adding, or mass/fake reporting; a ban is always Telegram's decision |
-| 🧩 **Skills** | **12,227 skills** in the registry, of which **12,194 are native** Rust and run standalone; the remaining 33 are honestly labelled engine-driven and refuse until an adapter is bound |
+| 🧩 **Skills** | **12,233 skills** in the registry, **all 12,233 native** Rust and descriptor-only **0** (462 hand-written incl. 202 converted + 11,771 templated variants). Live engine steps behind a skill (network, models, rendering, browser, Bot API) remain owning-section work and are not claimed by the skill itself |
 | 🤖 **Agent brain** | The project's own native parametric router/planner — hand-written training in pure Rust, **no external model embedded**. It selects sections, skills, tools and plans; it is not a language model |
-| 🩺 **Bug monitor** | One append-only `bugs.jsonl` for every section, with **65 monitor capabilities**: redaction, issue grouping, audit verdicts, metrics and alerts. Send the file back whole for diagnosis |
+| 🩺 **Bug monitor** | One append-only `bugs.jsonl` for every section, with **66 monitor capabilities**: redaction, issue grouping, audit verdicts, metrics and alerts. Send the file back whole for diagnosis |
 
 ---
 
-## 📊 v0.1 at a glance (wave 16 snapshot)
+## 📊 v0.1 at a glance (wave 19 snapshot)
 
 | Measure | Value | How to read it |
 |---|---:|---|
-| Workspace tests | **1,588 passing** | Local test suite at the wave 16 snapshot |
-| Skills | **12,227 total · 12,194 native** | Registry count; 33 engine-driven, labelled as such |
-| Agent brain held-out accuracy | **0.9767** | Section accuracy on a frozen synthetic held-out set (n = 600), disjoint from training. Synthetic data — not real user language |
+| Workspace tests | **4,437 passing, 0 failures, 14 ignored** | Wave-19 integration run, whole workspace (15 packages incl. kernel-bridge), nothing excluded, sequential package-by-package capped at `-j1` offline |
+| Skills | **12,233 total · 12,233 native · 0 descriptor-only** | Registry count, live-verified with `unified skills count`; 11,771 templated variants + 462 hand-written (incl. 202 converted) — never quote the headline without this split |
+| Agent brain | **405,098 native parameters**; held-out **v10 section accuracy 0.9766** (n = 640, wide trainer; shipped-sim 0.9875) | Own parametric router/planner, no external model. Frozen synthetic held-out sets disjoint from training — not real user language; distant-vocabulary v9 routing stays weak (0.5833) |
 | Scanner checks | **99** | Each wired into production collectors with fixtures |
-| Monitor capabilities | **65** | Registry count, uniqueness test-enforced |
+| Monitor capabilities | **66** | Registry count, uniqueness test-enforced |
 
 > Counts are measured from the code, not estimated. A green test run is
 > never, by itself, called "complete" — see the proven/unproven split below.
@@ -136,21 +136,29 @@ A second browser triggers security verification on real machines, so:
 
 ## ✅ Proven vs ⚠️ unproven
 
-Honest state at the wave 16 snapshot. "Proven" means actually run;
+Honest state at the wave 19 snapshot. Per-section traceability: **[docs/traceability-index.md](docs/traceability-index.md)** — verdict **not complete**; the original tools must not be deleted yet. "Proven" means actually run;
 anything covered only by tests or fixtures is labelled that way.
 
 ### ✅ Proven
 
 | Area | Evidence |
 |---|---|
-| Test suite | **1,588 workspace tests passing** locally |
-| Skills | **12,194 of 12,227** skills native and executed by the crate suite with canonical inputs; 33 engine-driven, labelled |
-| Agent brain | **0.9767** section accuracy on the frozen synthetic held-out set (n = 600); leakage between training and held-out data is test-enforced |
+| Test suite | **4,437 workspace tests passing, 0 failures, 14 ignored** locally (wave-19 integration, whole workspace, 15 packages, sequential `-j1`) |
+| Skills | **12,233 of 12,233** skills native, descriptor-only 0, executed by the crate suite with canonical inputs; live engine steps remain owning-section work |
+| Agent brain | **405,098 parameters**, held-out v10 section accuracy **0.9766** (n = 640; shipped-sim 0.9875), frozen synthetic sets; leakage between training and held-out data is test-enforced; v9 distant-vocabulary routing is weak and tool F1 on older sets dropped — reported, not hidden |
 | Scanner | **99 checks**, each with labelled fixtures and live localhost bad-vs-hardened cases |
-| Monitor | **65 capabilities**; adversarial suite wired into the monitor cycle so it cannot fail silently |
+| Monitor | **66 capabilities**; adversarial suite wired into the monitor cycle so it cannot fail silently |
 | Gateway | Localhost endpoints, incremental streaming, failover, admin-token gate and HTTPS exercised locally |
 | Website chat (guest) | Gemma guest chat proven end to end in an earlier wave over native CDP |
-| Telegram (mock) | Mock Bot API end to end: analytics, automation, evidence/reporting and scam-review flow |
+| Telegram (mock) | Mock Bot API end to end: analytics, automation, media send, dashboard data, evidence/reporting and scam-review flow (96% of traced capabilities; real Telegram 0%) |
+| Media real output | **177/179** tools have a real-output path proven live in wave 18 (equivalents labelled); filter registry 62/64 native; 2 transcribe tools need a user-installed whisper engine + model |
+| Agent core | Live e2e goal run: intake → cited research → plan DAG → parallel subagent writes → real `rustc --test` → acceptance verify → schedule/memory, approval-gated; browser/computer/GitHub connectors fail closed |
+| Frontend design | Premium redesign with before/after screenshots; design audit **136/136** (`evidence/wave18-design/`) |
+| News (live) | **7/7 bundled sources HEALTHY** live (2026-12-23); read-only news handlers wired at `GET /api/v1/news/*` behind the admin token |
+| Orchestration CLI | `unified plan` (request → task DAG, no model call) and `unified control` (37-capability catalog, 8 binary-reachable) wired into the binary |
+| Section options | Typed option registries, test-pinned counts: core 144, media 144, website 75 (54 implemented / 21 registry-only), news 84 (65/19), telegram 83 (72/11), gateway inventory 157, scanner suite 22. Registry-only means validated/stored with no runtime consumer yet — never claimed as a working switch |
+| Specialist agents + agent video | 24-specialist roster over agent core (tool-access matrix, handoffs, verification; live team run on a fixture workspace); agent-alone video pipeline produced a real 27.25 s MP4 with voice, captions, music and QC 100 in `evidence/wave19-agent-video/` (engine-labelled voice/render) |
+| Browser/computer/engines probe | `unified browser-use probe [--port=N]`, `unified computer-use probe`, `unified engines probe\|ffmpeg-native` (all `--json`) plus MCP `browser_use_probe` / `computer_use_probe` / `ffmpeg_native_status`; read-only, honest unproven labels, 40 top-level CLI commands |
 | English-only gate | Shipped source surfaces pass `scripts/english-gate.py --source` with no findings |
 | Linux package | Linux install/uninstall flow with manifest, exercised locally |
 
@@ -165,6 +173,7 @@ anything covered only by tests or fixtures is labelled that way.
 | 🎞️ **Blender** | Not installed in the build environment; not used and not claimed. Blender-driven work stays labelled and unproven |
 | 📈 **Live 2x / 10x claims** | No live 2x or 10x parity/performance claim is proven; such multipliers are goals, not results |
 | 🔐 Signing | The Windows setup is unsigned, so SmartScreen may warn |
+| 🧩 Section parity | Not complete: gateway 90/90 mapped (0% real-key L2), website code parity 88.4% (0 sites live-verified), media real-output 177/179 (transcribe/Blender/editor-interop unproven), news 67/72 whole-product (no native APK, FCM partial), scanner 37/46 traced plugins (37/37 in-scope, loopback proof), Telegram 24/25 mock-only (0% real), Matrix denominator unknown. Deletion verdict: **NO**. See the traceability index |
 
 ---
 
@@ -174,6 +183,14 @@ anything covered only by tests or fixtures is labelled that way.
 |---|---|
 | 🐧 **Linux** | `unified-v0.1-linux-x86_64.tar.gz`; `./install.sh` (no root, default `~/.local`) |
 | 🪟 **Windows** | `unified-v0.1-windows-x86_64-setup.exe` (per-user, no admin) — built, **not yet proven on real Windows**, unsigned |
+
+Wave-19 local packages (`dist-wave19/`, not yet published):
+Linux tarball **22,782,857 bytes** (SHA256
+`a823fdef21ce4abd67167393a8f740034302adddfb008cb629bf74f2ad381a82`),
+Windows setup **18,814,285 bytes** (SHA256
+`656dcb034265abc38d038010d936000474fdcf6472c6530afba7949f0327073a`),
+SBOM **77,724 bytes** / 124 components. `verify-release` PASS
+(0 failures, 0 warnings); install/uninstall audit PASS.
 
 **Uninstall removes everything the tool created** — binary, config, data,
 logs, memory, certificates, shortcuts, and its own registry entries.
@@ -193,7 +210,8 @@ crates/
   news/            feeds, dedup, classification
   scanner/         99 security checks
   telegram/        Bot-API-only Telegram section
-  skills/          12,227-skill registry (12,194 native)
+  skills/          12,233-skill registry (12,233 native, 0 descriptor-only)
+  kernel-bridge/   embeddable Living Kernel bridge API (traits, manifests, MCP types)
   engines/         engine inventory and honest labelling
   agent-brain/     native parametric router/planner
   agent-training/  training/eval data pack

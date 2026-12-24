@@ -26,6 +26,7 @@ version = "0.1.0"
 name = "agent-training"
 version = "0.1.0"
 dependencies = [
+ "agent-brain",
  "serde",
  "serde_json",
 ]
@@ -296,6 +297,15 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kernel-bridge"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unified-core",
 ]
 
 [[package]]
@@ -821,6 +831,7 @@ dependencies = [
  "ali-studio",
  "serde",
  "serde_json",
+ "unified-engines",
 ]
 
 [[package]]
@@ -847,9 +858,11 @@ dependencies = [
 name = "unified-scanner"
 version = "0.1.0"
 dependencies = [
+ "rustls",
  "serde",
  "serde_json",
  "unified-core",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

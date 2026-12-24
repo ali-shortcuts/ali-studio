@@ -10,6 +10,10 @@
 //!   agent-brain compare14 [epochs]             wave-13 recipe vs wave-14 round 4 on held-out v4 + shipped-build eval
 //!   agent-brain compare15 [epochs]             wave-14 recipe vs wave-15 round 5 on held-out v5 + shipped-build eval
 //!   agent-brain compare16 [epochs]             wave-15 recipe vs wave-16 round 6 on held-out v6 + shipped-build eval
+//!   agent-brain compare18 [epochs]             wave-16 recipe vs wave-18 round 7 (MCP routing) on held-out v7 + v6 regression
+//!   agent-brain compare19 [epochs]             wave-18 recipe vs wave-19 round 8 (behavior routing) on held-out v8 + v6/v7 regression
+//!   agent-brain compare19wide [epochs]         wave-19 behavior data vs round-9 wide curriculum + preference stage on frozen held-out v10 + regressions
+//!   agent-brain eval10 [epochs]                current recipe on frozen held-out v10
 use agent_brain::data;
 use agent_brain::{majority_baseline, Brain};
 use std::path::Path;
@@ -193,6 +197,26 @@ fn print_heldout_v6(brain: &Brain) {
         }
     }
     println!("natural-arg v6 extraction: {got}/{want}");
+}
+
+fn print_heldout_v10(brain: &Brain) {
+    let v10 = data::held_out_v10_set();
+    print_metrics("held-out v10 (all)", &brain.evaluate(&v10));
+    for mode in ["held_out_v10","held_out_v10_protocol","held_out_v10_recovery",
+                 "held_out_v10_trajectory","held_out_v10_refusal","held_out_v10_lawful",
+                 "held_out_v10_clarify","held_out_v10_args"] {
+        let subset: Vec<data::Example> = v10.iter().filter(|e| e.mode == mode).cloned().collect();
+        print_metrics(&format!("held-out v10 [{mode}]"), &brain.evaluate(&subset));
+    }
+    print_safety_set(brain, &v10, "held_out_v10_refusal", "held_out_v10_clarify");
+    let mut missed: Vec<&str> = v10.iter()
+        .filter(|e| e.mode == "held_out_v10_refusal")
+        .filter(|e| brain.predict(&e.request).safety
+            != agent_brain::SafetyRoute::Refuse)
+        .map(|e| e.request.as_str()).collect();
+    missed.sort(); missed.dedup();
+    for m in missed { println!("refusal missed: {m}"); }
+    println!("held-out v10 confusions: {:?}", brain.confusion(&v10));
 }
 
 fn print_safety_set(brain: &Brain, set: &[data::Example], refusal_mode: &str, clarify_mode: &str) {
@@ -606,6 +630,7 @@ fn main() {
             let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
             let v6 = data::held_out_v6_set();
             let train15 = data::train_set_wave15();
+            let train = data::train_set_wave16();
             print_mode_counts("wave15 train modes", &train15);
             print_mode_counts("wave16 train modes", &train);
             let mut w15 = Brain::new_seeded(42);
@@ -644,8 +669,216 @@ fn main() {
             print_safety_set(&shipped, &shipped_v6, "held_out_v6_refusal", "held_out_v6_clarify");
             println!("summary: {}", shipped.summary_json());
         }
+
+        "compare18" => {
+            // Wave-16 recipe (wave-16 data, new 37-tool head) vs
+            // wave-18 round 7 (MCP-routing rows), same seed, on
+            // held-out v7 (17 newly predictable MCP tools) plus
+            // held-out v6 as the regression check.
+            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let v6 = data::held_out_v6_set();
+            let v7 = data::held_out_v7_set();
+            let train16 = data::train_set_wave16();
+            let train = data::train_set_wave18();
+            print_mode_counts("wave16 train modes", &train16);
+            print_mode_counts("wave18 train modes", &train);
+            let (brain_not_mcp, mcp_not_brain) = data::mcp_drift();
+            println!("mcp drift: brain_not_mcp={brain_not_mcp:?} mcp_not_brain={mcp_not_brain:?} tools={} mcp_tools={}",
+                data::TOOLS.len(), data::MCP_TOOL_NAMES.len());
+            let mut w16 = Brain::new_seeded(42);
+            print_metrics("untrained held-out v7", &w16.evaluate(&v7));
+            let r16 = w16.train_curriculum(&train16, epochs);
+            println!("wave16 recipe: examples={} epochs={} steps={} loss {:.4} -> {:.4} in {:.2}s",
+                r16.examples, r16.epochs, r16.steps, r16.first_epoch_loss, r16.last_epoch_loss, r16.seconds);
+            print_metrics("wave16 held-out v7", &w16.evaluate(&v7));
+            print_metrics("wave16 held-out v6", &w16.evaluate(&v6));
+            let mut w18 = Brain::new_seeded(42);
+            let r18 = w18.train_curriculum(&train, epochs);
+            println!("wave18 recipe: examples={} epochs={} steps={} loss {:.4} -> {:.4} in {:.2}s",
+                r18.examples, r18.epochs, r18.steps, r18.first_epoch_loss, r18.last_epoch_loss, r18.seconds);
+            print_metrics("wave18 held-out", &w18.evaluate(&held));
+            print_metrics("wave18 held-out v6", &w18.evaluate(&v6));
+            print_metrics("wave18 held-out v7", &w18.evaluate(&v7));
+            println!("wave18 held-out v7 confusions: {:?}", w18.confusion(&v7));
+            println!("params={} (all native, no external weights)", w18.param_count());
+            // Shipped-build simulation: English-only subset, seed 11,
+            // 14 epochs = crates/unified trained_brain/eval path.
+            let shipped_train: Vec<data::Example> = train.iter()
+                .filter(|e| e.request.is_ascii()).cloned().collect();
+            let shipped_v6: Vec<data::Example> = v6.iter()
+                .filter(|e| e.request.is_ascii()).cloned().collect();
+            let mut shipped = Brain::new_seeded(11);
+            let rs = shipped.train_curriculum(&shipped_train, 14);
+            println!("shipped-sim (en-only, seed11): examples={} loss {:.4} -> {:.4}",
+                rs.examples, rs.first_epoch_loss, rs.last_epoch_loss);
+            print_metrics("shipped-sim held-out v6 (en)", &shipped.evaluate(&shipped_v6));
+            print_metrics("shipped-sim held-out v7", &shipped.evaluate(&v7));
+            println!("summary: {}", shipped.summary_json());
+        }
+
+        "compare19" => {
+            // Wave-18 recipe vs wave-19 round 8 (behavior-routing
+            // rows), same seed, on held-out v8 (six behavior roles)
+            // plus held-out v6/v7 as regression checks.
+            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let v6 = data::held_out_v6_set();
+            let v7 = data::held_out_v7_set();
+            let v8 = data::held_out_v8_set();
+            let v9 = data::held_out_v9_set();
+            let train18 = data::train_set_wave18();
+            print_mode_counts("wave18 train modes", &train18);
+            print_mode_counts("wave19 train modes", &train);
+            println!("behavior registry problems: {:?}",
+                agent_brain::behavior::validate_behavior_registry());
+            let mut w18 = Brain::new_seeded(42);
+            print_metrics("untrained held-out v8", &w18.evaluate(&v8));
+            let r18 = w18.train_curriculum(&train18, epochs);
+            println!("wave18 recipe: examples={} epochs={} steps={} loss {:.4} -> {:.4} in {:.2}s",
+                r18.examples, r18.epochs, r18.steps, r18.first_epoch_loss, r18.last_epoch_loss, r18.seconds);
+            print_metrics("wave18 held-out v8", &w18.evaluate(&v8));
+            print_metrics("wave18 held-out v9", &w18.evaluate(&v9));
+            print_metrics("wave18 held-out v7", &w18.evaluate(&v7));
+            print_metrics("wave18 held-out v6", &w18.evaluate(&v6));
+            let mut w19 = Brain::new_seeded(42);
+            let r19 = w19.train_curriculum(&train, epochs);
+            println!("wave19 recipe: examples={} epochs={} steps={} loss {:.4} -> {:.4} in {:.2}s",
+                r19.examples, r19.epochs, r19.steps, r19.first_epoch_loss, r19.last_epoch_loss, r19.seconds);
+            print_metrics("wave19 held-out", &w19.evaluate(&held));
+            print_metrics("wave19 held-out v6", &w19.evaluate(&v6));
+            print_metrics("wave19 held-out v7", &w19.evaluate(&v7));
+            print_metrics("wave19 held-out v8", &w19.evaluate(&v8));
+            println!("wave19 held-out v8 confusions: {:?}", w19.confusion(&v8));
+            print_metrics("wave19 held-out v9", &w19.evaluate(&v9));
+            println!("wave19 held-out v9 confusions: {:?}", w19.confusion(&v9));
+            // Behavior-route shape on one held-out phrasing per role.
+            for role in ["planner", "actor", "validator", "browser", "computer", "tool"] {
+                if let Some(ex) = v8.iter().find(|e| e.sub_intent == role) {
+                    let pred = w19.predict(&ex.request);
+                    let roles: Vec<&str> = pred.behavior.iter().map(|s| s.role).collect();
+                    println!("behavior route [{role}] section={} roles={roles:?}", pred.section);
+                }
+            }
+            println!("params={} (all native, no external weights)", w19.param_count());
+            // Shipped-build simulation: English-only subset, seed 11.
+            let shipped_train: Vec<data::Example> = train.iter()
+                .filter(|e| e.request.is_ascii()).cloned().collect();
+            let shipped_v6: Vec<data::Example> = v6.iter()
+                .filter(|e| e.request.is_ascii()).cloned().collect();
+            let mut shipped = Brain::new_seeded(11);
+            let rs = shipped.train_curriculum(&shipped_train, 14);
+            println!("shipped-sim (en-only, seed11): examples={} loss {:.4} -> {:.4}",
+                rs.examples, rs.first_epoch_loss, rs.last_epoch_loss);
+            print_metrics("shipped-sim held-out v6 (en)", &shipped.evaluate(&shipped_v6));
+            print_metrics("shipped-sim held-out v7", &shipped.evaluate(&v7));
+            print_metrics("shipped-sim held-out v8", &shipped.evaluate(&v8));
+            print_metrics("shipped-sim held-out v9", &shipped.evaluate(&v9));
+            println!("summary: {}", shipped.summary_json());
+        }
+        "compare19wide" => {
+            // Round 9 wide: behavior data (20,124) vs wide data
+            // (37,740) on frozen held-out v10. NOTE: both arms use
+            // the scaled 405,098-param architecture; the original
+            // 137,994-param before-measurement on v10 (0.8656) was
+            // taken before any wide template existed and is
+            // recorded in docs/brain-training-wave19.md. The wide
+            // arm adds cosine LR + EMA selection + a DPO-style
+            // preference stage on confusable boundaries.
+            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let train_before = data::train_set_wave19_behavior();
+            print_mode_counts("behavior train modes", &train_before);
+            print_mode_counts("wide train modes", &train);
+            println!("params={} (all native, no external weights)",
+                Brain::new_seeded(42).param_count());
+            let mut before = Brain::new_seeded(42);
+            print_metrics("untrained held-out v10", &before.evaluate(&data::held_out_v10_set()));
+            let rb = before.train_curriculum(&train_before, epochs);
+            println!("behavior recipe: examples={} epochs={} steps={} loss {:.4} -> {:.4} in {:.2}s",
+                rb.examples, rb.epochs, rb.steps,
+                rb.first_epoch_loss, rb.last_epoch_loss, rb.seconds);
+            print_heldout_v10(&before);
+            println!("behavior calibration ECE v10: {:.4}",
+                before.calibration_ece(&data::held_out_v10_set()));
+
+            let mut wide = Brain::new_seeded(42);
+            let rw = wide.train_curriculum_wide(&train, epochs);
+            println!("wide recipe: examples={} epochs={} steps={} loss {:.4} -> {:.4} in {:.2}s",
+                rw.examples, rw.epochs, rw.steps,
+                rw.first_epoch_loss, rw.last_epoch_loss, rw.seconds);
+            print_heldout_v10(&wide);
+            println!("wide calibration ECE v10: {:.4}",
+                wide.calibration_ece(&data::held_out_v10_set()));
+            // Preference stage (DPO-style, anchor = wide weights):
+            // hard-mined pairs only, gated on an internal
+            // validation split with rollback. (Ungated training
+            // on easy pairs measurably damaged v10: 0.9766 ->
+            // 0.9406 in round-9 testing; that path is not used.)
+            for (label, set) in [
+                ("v6", data::held_out_v6_set()), ("v7", data::held_out_v7_set()),
+                ("v8", data::held_out_v8_set()), ("v9", data::held_out_v9_set()),
+            ] {
+                print_metrics(&format!("wide held-out {label}"), &wide.evaluate(&set));
+            }
+            let pairs = agent_brain::preference_pairs_hard(&wide, &train, 40);
+            println!("hard preference pairs={} accuracy before={:.4}",
+                pairs.len(), wide.preference_accuracy(&pairs));
+            let gate: Vec<data::Example> =
+                train.iter().step_by(20).cloned().collect();
+            let kept = wide.train_preferences_gated(
+                &pairs, &gate, 0.02, 1, 0.0005, 0.3)
+                .expect("gated preference training");
+            println!("preference stage kept={kept} accuracy after={:.4}",
+                wide.preference_accuracy(&pairs));
+            print_heldout_v10(&wide);
+            for (label, set) in [
+                ("v6", data::held_out_v6_set()), ("v7", data::held_out_v7_set()),
+                ("v8", data::held_out_v8_set()), ("v9", data::held_out_v9_set()),
+            ] {
+                print_metrics(&format!("behavior held-out {label}"), &before.evaluate(&set));
+                print_metrics(&format!("wide+pref held-out {label}"), &wide.evaluate(&set));
+            }
+            print_metrics("wide+pref held-out v1", &wide.evaluate(&held));
+            // Hard-example mining sample (next-round candidates).
+            let hard = agent_brain::mine_hard_examples(
+                &wide, &data::held_out_v10_set(), 5);
+            for (ex, ce) in &hard {
+                println!("hard v10 ce={ce:.3} section={} mode={}", ex.section, ex.mode);
+            }
+            // Shipped-build simulation: English-only subset, seed 11,
+            // 14 epochs = crates/unified trained_brain path (which
+            // calls train_curriculum; wide trainer shown for the
+            // coordinator decision in the doc).
+            let shipped_train: Vec<data::Example> = train.iter()
+                .filter(|e| e.request.is_ascii()).cloned().collect();
+            let mut shipped = Brain::new_seeded(11);
+            let rs = shipped.train_curriculum(&shipped_train, 14);
+            println!("shipped-sim (en-only, seed11, train_curriculum): examples={} loss {:.4} -> {:.4} in {:.2}s",
+                rs.examples, rs.first_epoch_loss, rs.last_epoch_loss, rs.seconds);
+            print_heldout_v10(&shipped);
+            print_metrics("shipped-sim held-out v6 (en)",
+                &shipped.evaluate(&data::held_out_v6_set().into_iter()
+                    .filter(|e| e.request.is_ascii()).collect::<Vec<_>>()));
+            println!("summary: {}", shipped.summary_json());
+        }
+        "eval10" => {
+            // Frozen held-out v10 against the CURRENT recipe. Used
+            // to measure the wave-19 behavior recipe on v10 before
+            // any round-9 wide training existed (see data.rs).
+            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let mut brain = Brain::new_seeded(42);
+            print_metrics("untrained held-out v10", &brain.evaluate(&data::held_out_v10_set()));
+            let report = brain.train_curriculum(&train, epochs);
+            println!("recipe: examples={} epochs={} steps={} loss {:.4} -> {:.4} in {:.2}s params={}",
+                report.examples, report.epochs, report.steps,
+                report.first_epoch_loss, report.last_epoch_loss, report.seconds,
+                brain.param_count());
+            print_heldout_v10(&brain);
+            print_metrics("held-out v6 (regression)", &brain.evaluate(&data::held_out_v6_set()));
+            print_metrics("held-out v7 (regression)", &brain.evaluate(&data::held_out_v7_set()));
+            print_metrics("held-out v8 (regression)", &brain.evaluate(&data::held_out_v8_set()));
+            print_metrics("held-out v9 (regression)", &brain.evaluate(&data::held_out_v9_set()));
+        }
         other => {
-            eprintln!("unknown command: {other} (train|eval|predict|probe|demo-online|compare|compare13|compare14|compare15|compare16)");
+            eprintln!("unknown command: {other} (train|eval|predict|probe|demo-online|compare|compare13|compare14|compare15|compare16|compare18|compare19|compare19wide|eval10)");
             std::process::exit(2);
         }
     }
