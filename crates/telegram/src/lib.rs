@@ -78,9 +78,12 @@
 //! group through a secure route (token via environment, never in chat).
 
 pub mod analytics;
+pub mod dashboard;
+pub mod media;
 pub mod antispam;
 pub mod mock_depth;
 pub mod mock_live;
+pub mod options;
 pub mod automation;
 pub mod bot_api;
 pub mod evidence;
@@ -104,8 +107,13 @@ pub use automation::{
 };
 pub use bot_api::{
     ApiError, BackoffPolicy, BotApi, HttpTransport, InvalidUpdateElement, MockTransport,
-    SendRateLimiter, Transport, UpdatesBatch, WebhookInfo, ALLOWED_UPDATES,
+    MultipartCall, SendRateLimiter, Transport, UpdatesBatch, WebhookInfo, ALLOWED_UPDATES,
 };
+pub use dashboard::{
+    dashboard_snapshot, mock_dashboard, mock_media_completeness, render_dashboard_html,
+    DashboardInputs,
+};
+pub use media::{sanitize_filename, MediaKind, MediaSource, SendMediaOptions};
 pub use schedule::{
     ExecuteOutcome, Occurrence, OccurrenceStatus, Recurrence, Schedule, ScheduleRule,
     ScheduleState, ScheduledAction,
@@ -302,6 +310,21 @@ pub fn register_chat<T: Transport>(
     result
 }
 
+/// Register a **public** chat by `@username` (TMA parity), then run
+/// the same bot-admin verification as [`register_chat`]. Private
+/// chats have no username; register those by numeric id.
+pub fn register_chat_by_username<T: Transport>(
+    api: &BotApi<T>,
+    bot_user_id: i64,
+    username: &str,
+    now: i64,
+) -> Result<ManagedChat, String> {
+    let chat = api
+        .get_chat_by_username(username)
+        .map_err(|e| e.to_string())?;
+    register_chat(api, bot_user_id, chat.id, now)
+}
+
 fn register_chat_inner<T: Transport>(
     api: &BotApi<T>,
     bot_user_id: i64,
@@ -360,6 +383,24 @@ mod tests {
         assert_eq!(chat.member_count, 128);
         assert!(!chat.automation_enabled && chat.dry_run, "safe defaults");
         assert!(chat.capability_notes()[0].contains("permissions needed"));
+    }
+
+    #[test]
+    fn register_chat_by_username_resolves_then_verifies_admin() {
+        let mock = MockTransport::new();
+        // Resolution by @username, then the normal registration path.
+        mock.expect_ok("getChat", json!({"id": -1001, "type": "channel", "title": "News"}));
+        mock.expect_ok("getChat", json!({"id": -1001, "type": "channel", "title": "News"}));
+        mock.expect_ok("getChatMemberCount", json!(55));
+        mock.expect_ok("getChatMember", json!({
+            "user": {"id": 777, "is_bot": true, "first_name": "Guard"},
+            "status": "administrator",
+            "can_delete_messages": true
+        }));
+        let api = BotApi::new(token(), mock);
+        let chat = register_chat_by_username(&api, 777, "@ali_news", 100).unwrap();
+        assert_eq!(chat.member_count, 55);
+        assert!(!chat.automation_enabled && chat.dry_run, "safe defaults");
     }
 
     #[test]

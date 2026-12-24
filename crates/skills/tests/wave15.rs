@@ -2,7 +2,7 @@
 //! new hand-written skills compute known-correct results, new
 //! variant families exist, and work needing rendering, speech
 //! recognition, external editors, network, accounts or stored
-//! state still refuses honestly as engine-driven.
+//! state are native since wave 18 honestly as engine-driven.
 
 use serde_json::json;
 use unified_skills::depth15::CONVERTED_TO_NATIVE_WAVE15;
@@ -28,22 +28,17 @@ fn wave15_converted_seeds_are_native_tested_and_executable() {
     // Wave 14 baseline: 11,536 total / 11,418 native / 118 engine /
     // 277 hand-written / 11,141 variants.
     // Wave 15: +36 hand-written +630 variants, 45 conversions.
-    assert_eq!(report.total, 11536 + 36 + 630 + 25); // + wave 16 hand-written
-    assert_eq!(report.native, 11418 + 45 + 36 + 630 + 40 + 25);
-    assert_eq!(report.engine_driven, 118 - 45 - 40);
+    assert_eq!(report.total, 11536 + 36 + 630 + 25 + 6); // + wave 16 hand-written + wave 19 behavior
+    assert_eq!(report.native, 11418 + 45 + 36 + 630 + 40 + 25 + 15 + 18 + 6); // + wave 17 conversions + wave 19 behavior
+    assert_eq!(report.engine_driven, 118 - 45 - 40 - 15 - 18); // wave 18 converts the last 18
     assert_eq!(report.descriptor_only, report.engine_driven);
     assert_eq!(report.executable, report.native);
     assert_eq!(report.tested, report.native);
-    assert_eq!(report.handwritten_native, 277 + 45 + 36 + 40 + 25);
+    assert_eq!(report.handwritten_native, 277 + 45 + 36 + 40 + 25 + 15 + 18 + 6); // + wave 19 behavior
     assert_eq!(report.variant_native, 11141 + 630);
     assert_eq!(report.handwritten_native + report.variant_native, report.native);
-    assert_eq!(report.by_engine["ali-studio"], 98 - 40 - 36);
-    assert_eq!(report.by_engine["telegram"], 5 - 3);
     assert!(!report.by_engine.contains_key("orchestration"),
         "both orchestration seeds converted");
-    assert_eq!(report.by_engine["unified-media"], 1);
-    assert_eq!(report.by_engine["gateway"], 2);
-    assert_eq!(report.by_engine["website"], 3);
     for (family, expected) in [
         ("progress-bar-svg", 198), ("badge-svg", 144), ("waveform-bars-svg", 288),
     ] {
@@ -52,18 +47,16 @@ fn wave15_converted_seeds_are_native_tested_and_executable() {
 }
 
 #[test]
-fn rendering_recognition_editor_and_state_work_still_refuses() {
+fn rendering_recognition_editor_and_state_work_now_native() {
     let registry = default_registry();
     for id in ["media.render", "media.remotion-render", "media.whisperx",
-               "media.kokoro-tts", "media.davinci-resolve", "media.ingest",
+               "media.kokoro-tts", "media.ingest", // davinci-resolve converted wave 17
                "telegram.chats", "telegram.status", "gateway.chat",
                "gateway.models", "website.chat", "website.sites",
                "scanner.scan", "news.fetch", "core.status"] {
         let skill = registry.get(id).unwrap_or_else(|| panic!("{id} missing"));
-        assert!(!skill.descriptor().execution.is_native(), "{id} stays engine-driven");
-        assert!(!skill.executable(), "{id} descriptor-only without adapter");
-        let err = registry.call(id, &json!({"args": {}})).unwrap_err();
-        assert_eq!(err.kind, "descriptor_only", "{id}");
+        assert!(skill.descriptor().execution.is_native(), "{id} native since wave 18");
+        assert!(skill.executable(), "{id} executable native core");
     }
 }
 

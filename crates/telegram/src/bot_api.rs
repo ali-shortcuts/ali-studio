@@ -179,6 +179,65 @@ impl BackoffPolicy {
 /// every error they produce.
 pub trait Transport: Send + Sync {
     fn call(&self, token: &BotToken, method: &str, params: &Value) -> Result<Value, ApiError>;
+
+    /// Multipart upload call (wave-18 media send): text `fields` plus
+    /// one file part. Default: unsupported, nothing sent. The real
+    /// HTTP transport and the mock override it. Implementations must
+    /// never log the token, the file bytes or the caption.
+    fn call_multipart(
+        &self,
+        _token: &BotToken,
+        method: &str,
+        _fields: &[(String, String)],
+        _file_field: &str,
+        _filename: &str,
+        _content_type: &str,
+        _bytes: &[u8],
+    ) -> Result<Value, ApiError> {
+        Err(ApiError::InvalidRequest(format!(
+            "transport does not support multipart upload for {method}"
+        )))
+    }
+}
+
+/// Build a `multipart/form-data` body. Field names/values and the
+/// filename must already be validated (no quotes/CRLF) by the caller;
+/// this is re-checked here so a future caller cannot inject headers.
+pub(crate) fn multipart_body(
+    boundary: &str,
+    fields: &[(String, String)],
+    file_field: &str,
+    filename: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> Result<Vec<u8>, ApiError> {
+    let clean = |v: &str| !v.chars().any(|c| c == '"' || c == '\r' || c == '\n');
+    if !clean(boundary) || !clean(file_field) || !clean(filename) || !clean(content_type)
+        || fields.iter().any(|(k, _)| !clean(k))
+    {
+        return Err(ApiError::InvalidRequest(
+            "multipart field/filename contains a quote or line break".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 1024);
+    for (name, value) in fields {
+        out.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; \
+             filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Ok(out)
 }
 
 /// Parse the standard `{"ok":bool,"result":...}` envelope.
@@ -263,6 +322,17 @@ impl HttpTransport {
         method: &str,
         params: &Value,
     ) -> Result<(u16, Option<i64>, String), ApiError> {
+        let body = serde_json::to_string(params).unwrap_or_else(|_| "{}".to_string());
+        self.round_trip_raw(token, method, "application/json", body.as_bytes())
+    }
+
+    fn round_trip_raw(
+        &self,
+        token: &BotToken,
+        method: &str,
+        content_type: &str,
+        body_bytes: &[u8],
+    ) -> Result<(u16, Option<i64>, String), ApiError> {
         let (scheme, rest) = self.base.split_once("://").unwrap();
         let (authority, prefix) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
@@ -275,22 +345,21 @@ impl HttpTransport {
             }
             _ => (host.trim_matches(['[', ']']).to_string(), if scheme == "https" { 443 } else { 80 }),
         };
-        let body = serde_json::to_string(params).unwrap_or_else(|_| "{}".to_string());
         // The token appears only in this request line, sent over TLS
         // (or loopback in tests); it is never stored or logged.
         let request = format!(
             "POST {prefix}/bot{}/{method} HTTP/1.1\r\nHost: {authority}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{body}",
+             Content-Type: {content_type}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
             token.expose(),
-            body.len()
+            body_bytes.len()
         );
         let addr = (hostname.as_str(), port)
             .to_socket_addrs()
             .map_err(|e| ApiError::Transport(token.redact(&format!("DNS lookup failed: {e}"))))?
             .next()
             .ok_or_else(|| ApiError::Transport("DNS lookup returned no address".to_string()))?;
-        let tcp = unified_core::net::connect_timeout(&addr, self.timeout)
+        let tcp = TcpStream::connect_timeout(&addr, self.timeout)
             .map_err(|e| ApiError::Transport(token.redact(&format!("connect failed: {e}"))))?;
         tcp.set_read_timeout(Some(self.timeout)).ok();
         tcp.set_write_timeout(Some(self.timeout)).ok();
@@ -315,6 +384,9 @@ impl HttpTransport {
         };
         stream
             .write_all(request.as_bytes())
+            .map_err(|e| ApiError::Transport(token.redact(&format!("write failed: {e}"))))?;
+        stream
+            .write_all(body_bytes)
             .map_err(|e| ApiError::Transport(token.redact(&format!("write failed: {e}"))))?;
         // Bounded read: a getUpdates batch is far below this cap; an
         // unbounded read would let a broken/hostile endpoint exhaust
@@ -431,6 +503,31 @@ impl Transport for HttpTransport {
             }
         }
     }
+
+    fn call_multipart(
+        &self,
+        token: &BotToken,
+        method: &str,
+        fields: &[(String, String)],
+        file_field: &str,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<Value, ApiError> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let boundary = format!("----unified-telegram-{:x}-{:x}", nanos, bytes.len());
+        let body = multipart_body(&boundary, fields, file_field, filename, content_type, bytes)?;
+        let (_status, _retry, text) = self.round_trip_raw(
+            token,
+            method,
+            &format!("multipart/form-data; boundary={boundary}"),
+            &body,
+        )?;
+        parse_envelope(&text, token)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -440,10 +537,23 @@ impl Transport for HttpTransport {
 /// Scripted transport: queue `(method, result-or-error)` responses and
 /// inspect every call afterwards. Records method + params only — the
 /// token is never recorded.
+/// One recorded mock multipart call: shape only, never file bytes
+/// or caption text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultipartCall {
+    pub method: String,
+    pub field_names: Vec<String>,
+    pub file_field: String,
+    pub filename: String,
+    pub content_type: String,
+    pub byte_len: usize,
+}
+
 #[derive(Default)]
 pub struct MockTransport {
     script: Mutex<VecDeque<(String, Result<Value, ApiError>)>>,
     pub calls: Mutex<Vec<(String, Value)>>,
+    pub multipart_calls: Mutex<Vec<MultipartCall>>,
 }
 
 impl MockTransport {
@@ -475,6 +585,38 @@ impl MockTransport {
 impl Transport for MockTransport {
     fn call(&self, _token: &BotToken, method: &str, params: &Value) -> Result<Value, ApiError> {
         self.calls.lock().unwrap().push((method.to_string(), params.clone()));
+        let (expected, result) = self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| ApiError::Transport(format!("mock: no scripted response for {method}")))?;
+        if expected != method {
+            return Err(ApiError::Transport(format!(
+                "mock: expected {expected}, got {method}"
+            )));
+        }
+        result
+    }
+
+    fn call_multipart(
+        &self,
+        _token: &BotToken,
+        method: &str,
+        fields: &[(String, String)],
+        file_field: &str,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<Value, ApiError> {
+        self.multipart_calls.lock().unwrap().push(MultipartCall {
+            method: method.to_string(),
+            field_names: fields.iter().map(|(k, _)| k.clone()).collect(),
+            file_field: file_field.to_string(),
+            filename: filename.to_string(),
+            content_type: content_type.to_string(),
+            byte_len: bytes.len(),
+        });
         let (expected, result) = self
             .script
             .lock()
@@ -620,6 +762,27 @@ impl SendRateLimiter {
     }
 }
 
+/// Local guards shared by every outgoing-text path (send + edit):
+/// non-empty, within the Bot API 4096-character limit, and never
+/// containing a bot token (wave 14 — a token must never be posted
+/// into a chat, where every member could read it).
+fn validate_outgoing_text(text: &str) -> Result<(), ApiError> {
+    if text.trim().is_empty() {
+        return Err(ApiError::InvalidRequest("message text is empty".into()));
+    }
+    if text.chars().count() > 4096 {
+        return Err(ApiError::InvalidRequest(
+            "message text exceeds the Bot API 4096-character limit".into(),
+        ));
+    }
+    if redact_token_like(text) != text {
+        return Err(ApiError::InvalidRequest(
+            "message text must not contain a bot token".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Bot API client over any [`Transport`].
 pub struct BotApi<T: Transport> {
     token: BotToken,
@@ -640,6 +803,30 @@ impl<T: Transport> BotApi<T> {
             .map_err(|e| ApiError::Malformed(self.token.redact(&format!("{method}: {e}"))))
     }
 
+    pub(crate) fn call_json<R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<R, ApiError> {
+        self.call(method, params)
+    }
+
+    pub(crate) fn call_upload<R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        fields: &[(String, String)],
+        file_field: &str,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<R, ApiError> {
+        let result = self.transport.call_multipart(
+            &self.token, method, fields, file_field, filename, content_type, bytes,
+        )?;
+        serde_json::from_value(result)
+            .map_err(|e| ApiError::Malformed(self.token.redact(&format!("{method}: {e}"))))
+    }
+
     /// Validate the token and identify the bot.
     pub fn get_me(&self) -> Result<User, ApiError> {
         self.call("getMe", json!({}))
@@ -647,6 +834,28 @@ impl<T: Transport> BotApi<T> {
 
     pub fn get_chat(&self, chat_id: i64) -> Result<Chat, ApiError> {
         self.call("getChat", json!({ "chat_id": chat_id }))
+    }
+
+    /// Resolve a **public** chat by `@username` (TMA registration
+    /// parity: register by id or @username). Private chats have no
+    /// username and must be registered by numeric id. The name is
+    /// validated locally (5–32 chars, starts with a letter, then
+    /// letters/digits/underscore) so a malformed or token-shaped
+    /// value is never sent; nothing is sent on a validation error.
+    pub fn get_chat_by_username(&self, username: &str) -> Result<Chat, ApiError> {
+        let name = username.trim().strip_prefix('@').unwrap_or(username.trim());
+        let valid = (5..=32).contains(&name.chars().count())
+            && name.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(ApiError::InvalidRequest(
+                "public chat username must be 5-32 letters/digits/underscore, starting with a letter"
+                    .into(),
+            ));
+        }
+        self.call("getChat", json!({ "chat_id": format!("@{name}") }))
     }
 
     pub fn get_chat_member_count(&self, chat_id: i64) -> Result<i64, ApiError> {
@@ -668,23 +877,30 @@ impl<T: Transport> BotApi<T> {
         if chat_id == 0 {
             return Err(ApiError::InvalidRequest("chat_id must not be 0".into()));
         }
-        if text.trim().is_empty() {
-            return Err(ApiError::InvalidRequest("message text is empty".into()));
-        }
-        if text.chars().count() > 4096 {
-            return Err(ApiError::InvalidRequest(
-                "message text exceeds the Bot API 4096-character limit".into(),
-            ));
-        }
-        // Wave 14: never send a bot token into a chat. Same rule the
-        // scheduler already applied to announcements, now at the one
-        // send path every caller shares; nothing is sent.
-        if redact_token_like(text) != text {
-            return Err(ApiError::InvalidRequest(
-                "message text must not contain a bot token".into(),
-            ));
-        }
+        validate_outgoing_text(text)?;
         self.call("sendMessage", json!({ "chat_id": chat_id, "text": text }))
+    }
+
+    /// Edit a message the bot itself sent in the owner's own chat
+    /// (announcement correction). Same local guards as
+    /// [`BotApi::send_message`]: empty/overlong/token-bearing text
+    /// is refused and nothing is sent.
+    pub fn edit_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+    ) -> Result<Message, ApiError> {
+        if chat_id == 0 || message_id <= 0 {
+            return Err(ApiError::InvalidRequest(
+                "edit needs a chat and a positive message_id".into(),
+            ));
+        }
+        validate_outgoing_text(text)?;
+        self.call(
+            "editMessageText",
+            json!({ "chat_id": chat_id, "message_id": message_id, "text": text }),
+        )
     }
 
     /// Pin a message in the owner's own chat (scheduled-announcement
@@ -745,6 +961,153 @@ impl<T: Transport> BotApi<T> {
 
     pub fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<bool, ApiError> {
         self.call("deleteMessage", json!({ "chat_id": chat_id, "message_id": message_id }))
+    }
+
+    /// Wave-19: set the title of the owner's own chat (bot must be
+    /// administrator with the change-info right; Telegram enforces
+    /// it). Local guards: 1..=128 characters, no bot token, nothing
+    /// sent on refusal.
+    pub fn set_chat_title(&self, chat_id: i64, title: &str) -> Result<bool, ApiError> {
+        let title = title.trim();
+        if chat_id == 0 || title.is_empty() || title.chars().count() > 128 {
+            return Err(ApiError::InvalidRequest(
+                "chat title must be 1-128 characters for a named chat".into(),
+            ));
+        }
+        if redact_token_like(title) != title {
+            return Err(ApiError::InvalidRequest(
+                "chat title must not contain a bot token".into(),
+            ));
+        }
+        self.call("setChatTitle", json!({ "chat_id": chat_id, "title": title }))
+    }
+
+    /// Wave-19: set (or clear, with `None`/empty) the description
+    /// of the owner's own chat. Bot API cap is 255 characters.
+    pub fn set_chat_description(
+        &self,
+        chat_id: i64,
+        description: Option<&str>,
+    ) -> Result<bool, ApiError> {
+        let description = description.map(str::trim).filter(|d| !d.is_empty());
+        if chat_id == 0 {
+            return Err(ApiError::InvalidRequest("chat_id must not be 0".into()));
+        }
+        if let Some(text) = description {
+            if text.chars().count() > 255 {
+                return Err(ApiError::InvalidRequest(
+                    "chat description exceeds the Bot API 255-character limit".into(),
+                ));
+            }
+            if redact_token_like(text) != text {
+                return Err(ApiError::InvalidRequest(
+                    "chat description must not contain a bot token".into(),
+                ));
+            }
+        }
+        let mut params = json!({ "chat_id": chat_id });
+        if let Some(text) = description {
+            params["description"] = json!(text);
+        }
+        self.call("setChatDescription", params)
+    }
+
+    /// Wave-19: forward one message between the owner's own chats
+    /// (announcement mirroring). One call, one message; there is
+    /// no bulk-forward path.
+    pub fn forward_message(
+        &self,
+        to_chat_id: i64,
+        from_chat_id: i64,
+        message_id: i64,
+    ) -> Result<Message, ApiError> {
+        if to_chat_id == 0 || from_chat_id == 0 || message_id <= 0 {
+            return Err(ApiError::InvalidRequest(
+                "forward needs both chats and a positive message_id".into(),
+            ));
+        }
+        self.call(
+            "forwardMessage",
+            json!({ "chat_id": to_chat_id, "from_chat_id": from_chat_id,
+                    "message_id": message_id }),
+        )
+    }
+
+    /// Wave-19: copy one message to another of the owner's chats
+    /// (no forward attribution), with an optional replacement
+    /// caption under the same guards as media captions.
+    pub fn copy_message(
+        &self,
+        to_chat_id: i64,
+        from_chat_id: i64,
+        message_id: i64,
+        caption: Option<&str>,
+    ) -> Result<i64, ApiError> {
+        if to_chat_id == 0 || from_chat_id == 0 || message_id <= 0 {
+            return Err(ApiError::InvalidRequest(
+                "copy needs both chats and a positive message_id".into(),
+            ));
+        }
+        if let Some(caption) = caption {
+            if caption.chars().count() > 1024 || redact_token_like(caption) != caption {
+                return Err(ApiError::InvalidRequest(
+                    "caption must be at most 1024 characters and contain no bot token".into(),
+                ));
+            }
+        }
+        let mut params = json!({ "chat_id": to_chat_id, "from_chat_id": from_chat_id,
+                                 "message_id": message_id });
+        if let Some(caption) = caption {
+            params["caption"] = json!(caption);
+        }
+        // copyMessage returns MessageId only, not a full Message.
+        let result: Value = self.call("copyMessage", params)?;
+        result["message_id"]
+            .as_i64()
+            .ok_or_else(|| ApiError::Malformed("copyMessage: missing message_id".into()))
+    }
+
+    /// Wave-19: edit the caption of a media message the bot sent.
+    pub fn edit_message_caption(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        caption: Option<&str>,
+    ) -> Result<Message, ApiError> {
+        if chat_id == 0 || message_id <= 0 {
+            return Err(ApiError::InvalidRequest(
+                "edit caption needs a chat and a positive message_id".into(),
+            ));
+        }
+        if let Some(caption) = caption {
+            if caption.chars().count() > 1024 || redact_token_like(caption) != caption {
+                return Err(ApiError::InvalidRequest(
+                    "caption must be at most 1024 characters and contain no bot token".into(),
+                ));
+            }
+        }
+        let mut params = json!({ "chat_id": chat_id, "message_id": message_id });
+        if let Some(caption) = caption {
+            params["caption"] = json!(caption);
+        }
+        self.call("editMessageCaption", params)
+    }
+
+    /// Wave-19: chat action indicator (`typing`, `upload_photo`,
+    /// …) for the owner's own chat. Allow-listed actions only.
+    pub fn send_chat_action(&self, chat_id: i64, action: &str) -> Result<bool, ApiError> {
+        const ACTIONS: &[&str] = &[
+            "typing", "upload_photo", "record_video", "upload_video", "record_voice",
+            "upload_voice", "upload_document", "choose_sticker", "find_location",
+            "record_video_note", "upload_video_note",
+        ];
+        if chat_id == 0 || !ACTIONS.contains(&action) {
+            return Err(ApiError::InvalidRequest(format!(
+                "chat action must be one of: {}",
+                ACTIONS.join(", ")
+            )));
+        }
+        self.call("sendChatAction", json!({ "chat_id": chat_id, "action": action }))
     }
 
     /// Execute a destructive moderation action. Refuses (sending
@@ -1338,5 +1701,49 @@ mod tests {
                      "poll", "poll_answer"] {
             assert!(ALLOWED_UPDATES.contains(&kind), "{kind}");
         }
+    }
+
+    #[test]
+    fn wave17_username_resolution_and_edit_guards() {
+        let mock = MockTransport::new();
+        mock.expect_ok(
+            "getChat",
+            json!({"id": -1001, "type": "channel", "title": "News", "username": "ali_news"}),
+        );
+        mock.expect_ok(
+            "editMessageText",
+            json!({"message_id": 9, "date": 1, "chat": {"id": -1001, "type": "channel"},
+                   "text": "corrected"}),
+        );
+        let api = BotApi::new(token(), mock);
+        let chat = api.get_chat_by_username("@ali_news").unwrap();
+        assert_eq!(chat.id, -1001);
+        // The username, not a token, is what was sent.
+        let calls = api.transport().calls.lock().unwrap().clone();
+        assert_eq!(calls[0].1["chat_id"], "@ali_news");
+        let edited = api.edit_message_text(-1001, 9, "corrected").unwrap();
+        assert_eq!(edited.text.as_deref(), Some("corrected"));
+        // Local validation sends nothing: bad usernames, token text,
+        // empty/overlong edits, bad ids.
+        let before = api.transport().call_count();
+        for bad in ["@ab", "@1abcde", "@has space", "@has-dash", ""] {
+            assert!(
+                matches!(api.get_chat_by_username(bad), Err(ApiError::InvalidRequest(_))),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            api.edit_message_text(-1001, 9, "leak 123456789:AAEexampleTokenValue_1234567890abc"),
+            Err(ApiError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            api.edit_message_text(-1001, 0, "x"),
+            Err(ApiError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            api.edit_message_text(-1001, 9, &"x".repeat(4097)),
+            Err(ApiError::InvalidRequest(_))
+        ));
+        assert_eq!(api.transport().call_count(), before, "nothing may be sent");
     }
 }

@@ -119,7 +119,11 @@ fn print_help() {
     println!("                                  screen APIs (same gates): GET /api/v1  /api/v1/dashboard  /api/v1/status");
     println!("                                  /api/v1/models  /api/v1/providers  /api/v1/usage  /api/v1/monitor/timeline");
     println!("                                  /api/v1/monitor/issues  /api/v1/telegram/status  /api/v1/telegram/review-queue");
-    println!("                                  /api/v1/news/headlines  /api/v1/news/search  /api/v1/scanner/checks");
+    println!("                                  /api/v1/news/headlines  /api/v1/news/search  /api/v1/news/home");
+    println!("                                  /api/v1/news/articles  /api/v1/news/articles/{{id}}  /api/v1/news/categories");
+    println!("                                  /api/v1/news/provinces  /api/v1/news/sources  /api/v1/news/trending");
+    println!("                                  /api/v1/news/notifications  /api/v1/news/dashboard  /api/v1/news/reference");
+    println!("                                  /api/v1/news/feeds  /api/v1/news/activation  /api/v1/scanner/checks");
     println!("                                  /api/v1/scanner/last-report  /api/v1/studio/projects  /api/v1/studio/templates");
     println!("                                  /api/v1/studio/queue  /api/v1/orchestration/runs");
     println!("                                  send header X-Unified-Token: <token from: unified admin-token show>");
@@ -146,13 +150,44 @@ fn print_help() {
     println!("                                  Telegram section (Bot API only; token from UNIFIED_TELEGRAM_BOT_TOKEN env only)");
     println!("                                  try: unified telegram help");
     println!("  unified repl [--model=M] [--tools]   interactive terminal chat (history, streaming, tool activity)");
-    println!("  unified studio|news|scanner ...    section CLIs (try: unified studio help)");
+    println!("  unified studio ...              Ali Studio section CLI (try: unified studio help)");
+    println!("  unified news ...                news section CLI (try: unified news help)");
+    println!("  unified scanner ...             scanner section CLI (try: unified scanner help)");
     println!("  unified completion bash|zsh|fish|powershell");
-    println!("  unified about|embed|memory|verify|templates ...");
+    println!("  unified about [--json]          version, config/data paths, capability count");
+    println!("  unified embed [--model=M] [--json] <text...>");
+    println!("                                  embeddings through the gateway (fails honestly");
+    println!("                                  when no embedding model is configured)");
+    println!("  unified memory remember|recall|list ...");
+    println!("                                  provenance memory in the data dir (try: unified memory help)");
+    println!("  unified verify --criteria=\"contains:TEXT;min_len:N\" [--json] <text...>");
+    println!("                                  verify text against orchestration criteria");
+    println!("  unified templates list|show <id> [--json]");
+    println!("                                  built-in agent role templates");
+    println!("  unified plan [--json] [--max-steps=N] [--max-substeps=N] [--retries=N] [--] <request...>");
+    println!("                                  turn a multi-step request into a task DAG (no model call)");
+    println!("  unified control [--json] [--area=AREA]");
+    println!("                                  orchestration control-plane capability catalog");
+    println!("                                  (areas: control-plane, task-dag, agent-factory,");
+    println!("                                  model-gateway, verifier, memory)");
+    println!("  unified goal plan|run|status|resume|cancel|schedule|takeover|stop ...");
+    println!("                                  agent goals 0-to-100 (guide annotates, do executes;");
+    println!("                                  sensitive review + usage budget pause; try: unified goal help)");
+    println!("  unified goal connectors|research|schedule-list ...");
+    println!("                                  agent core connector catalog, local research, schedules");
+    println!("  unified behavior inventory|status|settings|set|timeline|usage|continue|stop");
+    println!("                                  agent behavior controls: voice/text, guide/do, overlay");
+    println!("                                  cards, speeds, instructions, shortcut, budget (try: unified behavior help)");
     println!("  unified skills count|search <query>  native skill registry (measurable counts)");
     println!("  unified brain predict <request...>|eval  native parameter-trained agent brain");
     println!("  unified agent summary|prompt <request...>  agent training pack");
-    println!("  unified engines                    Blender/FFmpeg detection (native vs engine-driven labels)");
+    println!("  unified engines [probe|ffmpeg-native] [--json]");
+    println!("                                  Blender/FFmpeg detection (native vs engine-driven labels, 34 rows)");
+    println!("  unified browser-use probe|plan|actions [--port=N] [--json]");
+    println!("                                  probe/plan read-only; actions dispatch only into the");
+    println!("                                  one already-open tab (never launches a browser)");
+    println!("  unified computer-use probe|plan|actions [--json]");
+    println!("                                  capability report + plan; live desktop fails closed");
     println!("  unified dag-demo                orchestration DAG demo through the gateway");
 }
 
@@ -165,6 +200,122 @@ fn cli_data_dir(args: &[String]) -> String {
         Ok(app) => app.data_dir,
         Err(_) => unified_core::resolve_data_paths(flag_value(args, "--config="))
             .data_dir.display().to_string(),
+    }
+}
+
+/// Shell completions with the wave-19 commands merged in. Since
+/// wave-19 integration the base registry (wave10.rs) registers
+/// `behavior` and the expanded subcommands natively, so the
+/// wave11_cli augmentation is an idempotent safety merge; help,
+/// dispatch, completions and counts agree at 40 top-level commands.
+/// Usage errors and help delegate to the base implementation.
+fn completion_cli_wave19(args: &[String]) -> i32 {
+    let tail: Vec<&String> = args.iter().skip(2)
+        .filter(|a| !a.starts_with("--config=")).collect();
+    let positional: Vec<&&String> = tail.iter()
+        .filter(|a| !a.starts_with("--")).collect();
+    let unknown_flag = tail.iter().any(|a| a.starts_with("--")
+        && !matches!(a.as_str(), "--json" | "--help"));
+    if unknown_flag || positional.len() != 1
+        || tail.iter().any(|a| a.as_str() == "--help")
+    {
+        return wave10::completion_cli(args);
+    }
+    let shell = positional[0].as_str();
+    match wave10::completion_script(shell) {
+        Ok(script) => {
+            let script = wave11_cli::augment_completion_script(shell, &script);
+            if tail.iter().any(|a| a.as_str() == "--json") {
+                println!("{}", serde_json::to_string_pretty(
+                    &json!({ "shell": shell, "script": script })).unwrap());
+            } else {
+                print!("{script}");
+            }
+            0
+        }
+        Err(_) => wave10::completion_cli(args),
+    }
+}
+
+/// `about` with wave-19 counts merged in (same augmentation as
+/// completions). Shape matches the base about output; usage errors
+/// and help delegate unchanged. No secrets: key env names only.
+fn about_cli_wave19(cfg: Config, args: &[String], data_dir: &str) -> i32 {
+    let tail: Vec<&String> = args.iter().skip(2)
+        .filter(|a| !a.starts_with("--config=")).collect();
+    if tail.iter().any(|a| !matches!(a.as_str(), "--json")) {
+        return wave10::about_cli(cfg, args, data_dir);
+    }
+    let caps = wave11_cli::augment_cli_capabilities(
+        &wave10::cli_capabilities_json());
+    let default_model = cfg.providers.iter().filter(|p| p.enabled)
+        .find_map(|p| p.models.first().cloned())
+        .unwrap_or_else(|| "echo-1".into());
+    let v = json!({
+        "tool": "unified",
+        "version": "v0.1",
+        "data_dir": data_dir,
+        "port": cfg.port,
+        "providers": cfg.providers.iter().map(|p| json!({
+            "id": p.id, "kind": p.kind, "enabled": p.enabled,
+            "models": p.models, "api_key_env": p.api_key_env,
+        })).collect::<Vec<_>>(),
+        "default_model": default_model,
+        "news_feeds_configured": cfg.news_feeds.len(),
+        "telegram_token_env": "UNIFIED_TELEGRAM_BOT_TOKEN",
+        "telegram_token_configured": std::env::var("UNIFIED_TELEGRAM_BOT_TOKEN")
+            .map(|v| !v.trim().is_empty()).unwrap_or(false),
+        "capabilities": {
+            "top_level_commands": caps["top_level_commands"],
+            "subcommands": caps["subcommands"],
+        },
+        "agent_behavior": {
+            "surfaces": wave11_cli::BEHAVIOR_SURFACE_COUNT,
+            "mcp_tools": wave11_cli::BEHAVIOR_TOOL_NAMES.len(),
+            "live_proven": false,
+        },
+    });
+    if tail.iter().any(|a| a.as_str() == "--json") {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+    } else {
+        println!("unified v0.1\n  data dir: {}\n  default model: {}\n  \
+            providers: {}\n  commands: {} top-level, {} subcommands\n  \
+            agent behavior: {} surfaces, {} MCP tools (live_proven=false)\n  \
+            telegram token: {} (env UNIFIED_TELEGRAM_BOT_TOKEN only)",
+            v["data_dir"].as_str().unwrap_or("?"),
+            v["default_model"].as_str().unwrap_or("?"),
+            v["providers"].as_array().map(|a| a.len()).unwrap_or(0),
+            v["capabilities"]["top_level_commands"],
+            v["capabilities"]["subcommands"],
+            v["agent_behavior"]["surfaces"],
+            v["agent_behavior"]["mcp_tools"],
+            if v["telegram_token_configured"].as_bool().unwrap_or(false)
+                { "configured" } else { "not configured" });
+    }
+    0
+}
+
+/// Arguments after the subcommand for `plan`/`control`, with the
+/// global `--config=FILE` flag (accepted before the request text by
+/// every other command) removed so the planner never mistakes it
+/// for request text or an unknown flag. Only leading occurrences
+/// are stripped; `--config=` inside the request stays request text.
+fn orchestration_cli_args(args: &[String]) -> Vec<String> {
+    let mut tail: Vec<String> = args.iter().skip(2).cloned().collect();
+    while tail.first().is_some_and(|a| a.starts_with("--config=")) {
+        tail.remove(0);
+    }
+    tail
+}
+
+/// Print a command adapter's stdout/stderr verbatim (adding the
+/// trailing newline the adapters leave off).
+fn print_command_output(stdout: &str, stderr: &str) {
+    if !stdout.is_empty() {
+        println!("{stdout}");
+    }
+    if !stderr.is_empty() {
+        eprintln!("{stderr}");
     }
 }
 
@@ -340,9 +491,9 @@ fn main() {
         "scanner" => run_monitored(&bugs, Section::Scanner, None,
             EventKind::Scanner, "cli_scanner", "SCANNER_FAILED", &[0], || wave10::scanner_cli(&args, &bugs)),
         "completion" => run_monitored(&bugs, Section::Core, None,
-            EventKind::Discovery, "cli_completion", "COMPLETION_FAILED", &[0], || wave10::completion_cli(&args)),
+            EventKind::Discovery, "cli_completion", "COMPLETION_FAILED", &[0], || completion_cli_wave19(&args)),
         "about" => run_monitored(&bugs, Section::Core, None,
-            EventKind::Discovery, "cli_about", "ABOUT_FAILED", &[0], || { let d = cli_data_dir(&args); wave10::about_cli(cfg.clone(), &args, &d) }),
+            EventKind::Discovery, "cli_about", "ABOUT_FAILED", &[0], || { let d = cli_data_dir(&args); about_cli_wave19(cfg.clone(), &args, &d) }),
         "embed" => run_monitored(&bugs, Section::Gateway, None,
             EventKind::Gateway, "cli_embed", "EMBED_FAILED", &[0], || wave10::embed_cli(cfg.clone(), &args)),
         "memory" => run_monitored(&bugs, Section::Orchestration, None,
@@ -351,6 +502,31 @@ fn main() {
             EventKind::Orchestration, "cli_verify", "VERIFY_FAILED", &[0, 1], || wave10::verify_cli(&args)),
         "templates" => run_monitored(&bugs, Section::Orchestration, None,
             EventKind::Discovery, "cli_templates", "TEMPLATES_FAILED", &[0], || wave10::templates_cli(&args)),
+        "plan" => run_monitored(&bugs, Section::Orchestration, None,
+            EventKind::Orchestration, "cli_plan", "PLAN_FAILED", &[0], || {
+                let tail = orchestration_cli_args(&args);
+                let out = unified_orchestration::planner::run_plan_command(
+                    &tail, MonitorSink::handle(bugs.clone()));
+                print_command_output(&out.stdout, &out.stderr);
+                out.exit_code
+            }),
+        "control" => run_monitored(&bugs, Section::Orchestration, None,
+            EventKind::Discovery, "cli_control", "CONTROL_FAILED", &[0], || {
+                let tail = orchestration_cli_args(&args);
+                let out = unified_orchestration::control_plane::run_control_command(&tail);
+                print_command_output(&out.stdout, &out.stderr);
+                out.exit_code
+            }),
+        "goal" => run_monitored(&bugs, Section::Orchestration, None,
+            EventKind::Orchestration, "cli_goal", "GOAL_FAILED", &[0], || {
+                let d = cli_data_dir(&args);
+                wave11_cli::goal_cli(&args, std::path::Path::new(&d))
+            }),
+        "behavior" => run_monitored(&bugs, Section::Orchestration, None,
+            EventKind::Discovery, "cli_behavior", "BEHAVIOR_FAILED", &[0], || {
+                let d = cli_data_dir(&args);
+                wave11_cli::behavior_cli(&args, std::path::Path::new(&d))
+            }),
         "skills" => run_monitored(&bugs, Section::Core, None,
             EventKind::Discovery, "cli_skills", "SKILLS_FAILED", &[0], || wave11_cli::skills_cli(&args)),
         "brain" => run_monitored(&bugs, Section::Orchestration, None,
@@ -359,6 +535,10 @@ fn main() {
             EventKind::Discovery, "cli_agent", "AGENT_FAILED", &[0], || wave11_cli::agent_cli(&args)),
         "engines" => run_monitored(&bugs, Section::Media, None,
             EventKind::Discovery, "cli_engines", "ENGINES_FAILED", &[0], || wave11_cli::engines_cli(&args)),
+        "browser-use" => run_monitored(&bugs, Section::Website, None,
+            EventKind::Discovery, "cli_browser_use", "BROWSER_USE_FAILED", &[0], || { let d = cli_data_dir(&args); wave11_cli::browser_use_cli(&args, std::path::Path::new(&d)) }),
+        "computer-use" => run_monitored(&bugs, Section::Core, None,
+            EventKind::Discovery, "cli_computer_use", "COMPUTER_USE_FAILED", &[0], || { let d = cli_data_dir(&args); wave11_cli::computer_use_cli(&args, std::path::Path::new(&d)) }),
         "dag-demo" => run_monitored(&bugs, Section::Orchestration, None,
             EventKind::Orchestration, "cli_dag_demo", "DAG_DEMO_FAILED", &[0], || {
                 let gw = Arc::new(Gateway::new(cfg));
@@ -428,6 +608,12 @@ fn status(cfg: &Config, bugs: &BugMonitor) -> Value {
                       "engine": "ali-studio Rust crate in-process, per-tool dispatch native"},
             "news": {"role": "afghanistan-news backend", "feeds_configured": cfg.news_feeds.len()},
             "scanner": {"role": "mr-scanner core", "probes": ["dns", "tcp", "http-banner", "confidence"]},
+            "agent_behavior": {
+                "execution_mode": "guide by default (behavior status)",
+                "surfaces": wave11_cli::BEHAVIOR_SURFACE_COUNT,
+                "mcp_tools": wave11_cli::BEHAVIOR_TOOL_NAMES.len(),
+                "live_proven": false,
+            },
             "telegram": {"role": "telegram management and automation (Bot API only)",
                          "token_env": "UNIFIED_TELEGRAM_BOT_TOKEN",
                          "token_configured": std::env::var("UNIFIED_TELEGRAM_BOT_TOKEN")
@@ -758,7 +944,7 @@ fn serve(mut cfg: Config, args: &[String], bugs: &BugMonitor) -> i32 {
     println!("console:   http://127.0.0.1:{port}/console  (English; loopback only; paste the admin token when asked)");
     println!("web chat:  http://127.0.0.1:{port}/chat/  (English; same-origin gateway, loopback only)");
     println!("screen APIs: GET /api/v1/dashboard /api/v1/models /api/v1/providers /api/v1/usage /api/v1/monitor/timeline /api/v1/monitor/issues /api/v1/telegram/status /api/v1/telegram/review-queue /api/v1/news/headlines /api/v1/news/search /api/v1/scanner/checks /api/v1/scanner/last-report /api/v1/studio/projects /api/v1/studio/templates /api/v1/studio/queue /api/v1/orchestration/runs (same admin token)");
-    println!("admin API: GET /admin (full route registry)  /admin/status  /admin/health  /admin/models  /admin/monitor  /admin/monitor/tail  /admin/monitor/issues  /admin/doctor  /admin/config  /admin/usage  /admin/ledger  /admin/live  /admin/circuit-breaker  /admin/telegram  /admin/skills  /admin/media/tools  /admin/pipeline/runs  /admin/engines  /admin/agent/summary  /metrics; POST /admin/media/run  /admin/news/fetch  /admin/scan  /admin/pipeline/plan");
+    println!("admin API: GET /admin (full route registry)  /admin/status  /admin/health  /admin/models  /admin/monitor  /admin/monitor/tail  /admin/monitor/issues  /admin/doctor  /admin/config  /admin/usage  /admin/ledger  /admin/live  /admin/circuit-breaker  /admin/telegram  /admin/skills  /admin/media/tools  /admin/pipeline/runs  /admin/engines  /admin/agent/summary  /metrics; POST /admin/media/run  /admin/news/fetch  /admin/scan  POST /admin/pipeline/plan  /admin/agent/behavior|goal|browser|computer (agent behavior); GET /admin/agent/behavior");
     // Path + how to present the token only — the value is never printed
     // here (stdout may be logged); `admin-token show` is the explicit way.
     match admin.auth.error_code() {
@@ -1384,6 +1570,86 @@ fn profile_includes_snapshot(profile: ToolProfile) -> bool {
     matches!(profile, ToolProfile::Website | ToolProfile::All)
 }
 
+/// Wave-17 read-only probe tools (browser-use / computer-use /
+/// ffmpeg-native). Like `website_snapshot` they are registered in
+/// this binary, not in mcp_hygiene's core list; listed in every
+/// profile. They perform no action: no browser launch, no tab
+/// creation, no live input, no media work.
+const PROBE_TOOL_NAMES: &[&str] = &[
+    "browser_use_probe", "computer_use_probe", "ffmpeg_native_status",
+];
+
+fn is_probe_tool(name: &str) -> bool {
+    PROBE_TOOL_NAMES.contains(&name)
+}
+
+fn probe_tool_defs() -> Vec<Value> {
+    let annotations = json!({
+        "readOnlyHint": true, "destructiveHint": false,
+        "idempotentHint": true, "openWorldHint": false
+    });
+    vec![
+        json!({
+            "name": "browser_use_probe",
+            "title": "Browser-use probe",
+            "description": "Read-only browser-use status: one-browser rule, executable discovery, and (only when debug_port is given) whether the already-open browser answers on loopback CDP plus its page-tab count. Never launches a browser, creates a tab, or returns tab titles/URLs, cookies or storage. Live real-tab proof is pending and labelled as such.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "debug_port": { "type": "integer", "minimum": 1,
+                                    "maximum": 65535,
+                                    "description": "CDP debug port of the one already-open browser. Omit to skip the CDP probe." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": annotations.clone()
+        }),
+        json!({
+            "name": "computer_use_probe",
+            "title": "Computer-use probe",
+            "description": "Read-only computer-use capability report (OS session, screenshot/input/accessibility states, dry-run proven, live input unproven). Performs no live input.",
+            "inputSchema": {
+                "type": "object", "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": annotations.clone()
+        }),
+        json!({
+            "name": "ffmpeg_native_status",
+            "title": "FFmpeg-native status",
+            "description": "FFmpeg-native slice status: 34-row capability counts, native vs engine-driven rows, and native vs engine filter registry. Compressed codecs stay ffmpeg engine work.",
+            "inputSchema": {
+                "type": "object", "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": annotations
+        }),
+    ]
+}
+
+/// Strict argument check for the probe tools (unknown keys and a
+/// malformed debug_port are errors, matching their inputSchemas).
+fn probe_call_from_args(name: &str, a: &Value) -> Result<Option<u16>, String> {
+    let bad = |msg: String| format!("invalid arguments for {name}: {msg}");
+    let obj = match a {
+        Value::Null => return Ok(None),
+        Value::Object(o) => o,
+        _ => return Err(bad("arguments must be an object".into())),
+    };
+    for key in obj.keys() {
+        if !(name == "browser_use_probe" && key == "debug_port") {
+            return Err(bad(format!("unknown argument '{key}'")));
+        }
+    }
+    match obj.get("debug_port") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64()
+            .filter(|n| (1..=65535).contains(n))
+            .map(|n| Some(n as u16))
+            .ok_or_else(|| bad("'debug_port' must be an integer 1..=65535".into())),
+    }
+}
+
 /// `tools/list` for a profile: mcp_hygiene's list (core + meta-tools,
 /// media catalogue deferred) with `website_snapshot` inserted after
 /// `website_chat` in the profiles that include website tools.
@@ -1400,8 +1666,13 @@ fn mcp_tools_list(profile: ToolProfile) -> Value {
     }
     // Telegram section tools are core surface: listed in every
     // profile. No token-connect tool exists (env-only token).
+    // Wave-17 probe tools are likewise listed in every profile.
     if let Some(tools) = list["tools"].as_array_mut() {
         tools.extend(wave10::telegram_mcp_tools());
+        tools.extend(probe_tool_defs());
+        // Wave 19 behavior tools (goal/browser/computer/behavior) are
+        // listed in every profile, like the probe tools.
+        tools.extend(wave11_cli::behavior_mcp_tool_defs());
     }
     list
 }
@@ -1410,6 +1681,8 @@ fn mcp_listed_tool_count(profile: ToolProfile) -> usize {
     profile.listed_tool_names().len()
         + usize::from(profile_includes_snapshot(profile))
         + wave10::TELEGRAM_TOOL_NAMES.len()
+        + PROBE_TOOL_NAMES.len()
+        + wave11_cli::BEHAVIOR_TOOL_NAMES.len()
 }
 
 /// Validate `website_snapshot` arguments strictly (unknown keys and
@@ -1481,14 +1754,20 @@ fn mcp_tool_taxonomy(name: &str) -> (Section, EventKind) {
     match name {
         "unified_status" => (Section::Core, EventKind::Monitor),
         "gateway_models" | "gateway_chat" => (Section::Gateway, EventKind::Gateway),
-        "website_sites" | "website_snapshot" => (Section::Website, EventKind::Discovery),
+        "website_sites" | "website_snapshot" | "browser_use_probe"
+        | "browser_use_plan" | "browser_use_actions" =>
+            (Section::Website, EventKind::Discovery),
+        "computer_use_probe" | "computer_use_plan" | "computer_use_actions" =>
+            (Section::Core, EventKind::Discovery),
+        name if wave11_cli::is_behavior_tool(name) =>
+            (Section::Orchestration, EventKind::Tool),
         "website_chat" => (Section::Website, EventKind::Dispatch),
         "orchestration_verify" => (Section::Orchestration, EventKind::Tool),
         "memory_remember" | "memory_recall" => (Section::Orchestration, EventKind::Storage),
         "news_parse" | "news_fetch" => (Section::News, EventKind::News),
         "scanner_scan" => (Section::Scanner, EventKind::Scanner),
-        "media_doctor" | "media_tools" | "engines_status" =>
-            (Section::Media, EventKind::Media),
+        "media_doctor" | "media_tools" | "engines_status"
+        | "ffmpeg_native_status" => (Section::Media, EventKind::Media),
         "skills_search" => (Section::Core, EventKind::Discovery),
         "brain_predict" | "agent_summary" | "agent_prompt" =>
             (Section::Orchestration, EventKind::Tool),
@@ -1686,11 +1965,31 @@ fn mcp_dispatch(
         "news_fetch" => unified_news::fetch_feed(a["url"].as_str().unwrap_or(""))
             .map(|items| json!(items)),
         "scanner_scan" => {
+            let host = a["host"].as_str().unwrap_or("127.0.0.1");
             let ports: Vec<u16> = a["ports"].as_array()
                 .map(|arr| arr.iter().filter_map(|p| p.as_u64().map(|p| p as u16)).collect())
                 .unwrap_or_else(|| vec![80, 443]);
-            unified_scanner::scan(a["host"].as_str().unwrap_or("127.0.0.1"), &ports)
-                .map(|r| serde_json::to_value(r).unwrap())
+            if a["suite"].as_bool().unwrap_or(false) {
+                let mut options = unified_scanner::suite::SuiteOptions {
+                    policy: unified_scanner::depth::TargetPolicy::NamedHost,
+                    ports,
+                    authorized: a["authorized"].as_bool().unwrap_or(false),
+                    do_templates: a["templates"].as_bool().unwrap_or(false),
+                    ..Default::default()
+                };
+                if let Some(timing) = a["timing"].as_u64() {
+                    options.timing_level = timing.min(5) as u8;
+                }
+                if let Some(udp) = a["udp_ports"].as_array() {
+                    options.udp_ports = udp.iter()
+                        .filter_map(|p| p.as_u64().map(|p| p as u16)).collect();
+                }
+                unified_scanner::suite::run_suite(host, &options)
+                    .map(|r| serde_json::to_value(r).unwrap())
+            } else {
+                unified_scanner::scan(host, &ports)
+                    .map(|r| serde_json::to_value(r).unwrap())
+            }
         }
         "media_doctor" => Ok(unified_media::media_doctor()),
         "media_tools" => Ok(unified_media::media_tools_catalogue()),
@@ -1708,6 +2007,20 @@ fn mcp_dispatch(
             agent_training::system_prompt_for(
                 a["request"].as_str().unwrap_or(""), 3))),
         "engines_status" => Ok(wave11_cli::engines_json()),
+        // Wave 17 probe tools: same helpers as the CLI commands.
+        "browser_use_probe" => Ok(wave11_cli::browser_use_json(
+            probe_call_from_args(name, a)?)),
+        "computer_use_probe" => {
+            probe_call_from_args(name, a)?;
+            Ok(wave11_cli::computer_use_json())
+        }
+        "ffmpeg_native_status" => {
+            probe_call_from_args(name, a)?;
+            Ok(wave11_cli::ffmpeg_native_json())
+        }
+        other if wave11_cli::is_behavior_tool(other) =>
+            wave11_cli::behavior_mcp_dispatch(
+                other, a, std::path::Path::new(data_dir)),
         other if wave10::is_telegram_tool(other) =>
             wave10::telegram_mcp_dispatch(other, a, data_dir, bugs),
         // Ali Studio catalogue tools dispatch natively in-process.
@@ -1758,6 +2071,8 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
         .map(|i| i + 1).unwrap_or(catalogue.len());
     catalogue.insert(snap_pos, website_snapshot_tool_def());
     catalogue.extend(wave10::telegram_mcp_tools());
+    catalogue.extend(probe_tool_defs());
+    catalogue.extend(wave11_cli::behavior_mcp_tool_defs());
 
     bugs.point(Section::Mcp, None, EventKind::Lifecycle, "mcp_start",
         Outcome::Observed, None);
@@ -1873,7 +2188,12 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
                          snapshot) is listed in the website/all profiles; \
                          telegram_* tools manage the Telegram section \
                          (Bot API only, token from the environment, no \
-                         token-connect tool); total listed tools in \
+                         token-connect tool); goal_*/behavior_*/\
+                         browser_use_*/computer_use_* tools plan and run \
+                         agent goals with guide/do, overlay cards, \
+                         sensitive review and budget pause (browser \
+                         actions only into the one already-open tab, \
+                         live desktop fails closed); total listed tools in \
                          this session: {}.",
                         mcp_listed_tool_count(profile)));
                 }
@@ -1906,7 +2226,9 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
                     if name == "unified_tool_call" && profile.meta_tools_enabled() {
                         arguments["name"].as_str()
                             .filter(|n| *n == "website_snapshot"
-                                || wave10::is_telegram_tool(n))
+                                || wave10::is_telegram_tool(n)
+                                || is_probe_tool(n)
+                                || wave11_cli::is_behavior_tool(n))
                             .map(|n| n.to_string())
                     } else {
                         None
@@ -1944,7 +2266,8 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
                         Some(Err(e)) => Call::Rejected(e),
                         None => Call::Rejected(format!("unknown tool: {name}")),
                     }
-                } else if name == "website_snapshot" || wave10::is_telegram_tool(name) {
+                } else if name == "website_snapshot" || wave10::is_telegram_tool(name)
+                    || is_probe_tool(name) || wave11_cli::is_behavior_tool(name) {
                     match extra_gate(name) {
                         Some(reject) => Call::Rejected(reject),
                         None => Call::Dispatch(name.to_string(), arguments.clone()),
@@ -2933,8 +3256,9 @@ impl Doctor {
 
 /// Short loopback HTTP GET for probing an already-running gateway.
 fn probe_http(port: u16, path: &str) -> Option<(u16, String)> {
+    use std::net::TcpStream;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = unified_core::net::connect_timeout(&addr, std::time::Duration::from_millis(700)).ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(700)).ok()?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(700)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(700)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
@@ -4969,7 +5293,7 @@ const ADMIN_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
     ("GET", "/admin/media/tools", "admin_media_tools", "Ali Studio media tool catalogue", ""),
     ("GET", "/admin/media/jobs", "admin_media_jobs", "media jobs (empty until a job store exists; studio queue is /api/v1/studio/queue)", ""),
     ("POST", "/admin/media/run", "admin_media_run", "dispatch one Ali Studio media tool {tool, args}", ""),
-    ("GET", "/admin/news", "admin_news", "ingested news items (available:false until a news store exists)", ""),
+    ("GET", "/admin/news", "admin_news", "news store presence; items via /api/v1/news/* (same admin token)", ""),
     ("POST", "/admin/news/fetch", "admin_news_fetch", "fetch + parse one news feed {url}", ""),
     ("POST", "/admin/scan", "admin_scan", "scan one host {host, ports?} (scanner section)", ""),
     ("GET", "/admin/scan/history", "admin_scan_history", "scan history (empty until a history store exists; last report is /api/v1/scanner/last-report)", ""),
@@ -4978,6 +5302,19 @@ const ADMIN_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
     ("POST", "/admin/pipeline/plan", "admin_pipeline_plan", "brain-routed agent pipeline plan {prompt}", ""),
     ("GET", "/admin/engines", "admin_engines", "Blender/FFmpeg detection + native vs engine-driven capability labels", ""),
     ("GET", "/admin/agent/summary", "admin_agent_summary", "agent training pack summary", ""),
+    ("GET", "/admin/agent/behavior", "admin_agent_behavior", "agent behavior status: settings, budget, goals, timeline, probe state", ""),
+    ("GET", "/admin/agent/behavior/inventory", "admin_agent_behavior_inventory", "agent behavior surface inventory with honest proof states", ""),
+    ("POST", "/admin/agent/behavior/settings", "admin_agent_behavior_settings", "update agent behavior settings {patch} (strict)", ""),
+    ("POST", "/admin/agent/behavior/stop", "admin_agent_behavior_stop", "stop one or all live goals {id?}", ""),
+    ("POST", "/admin/agent/behavior/continue", "admin_agent_behavior_continue", "continue past the usage budget/stop pause", ""),
+    ("POST", "/admin/agent/goal/plan", "admin_agent_goal_plan", "plan a goal {objective, workspace?, acceptance?, nodes?}", ""),
+    ("POST", "/admin/agent/goal/action", "admin_agent_goal_action", "goal run|resume|cancel|takeover|schedule {action, id, ...}", ""),
+    ("POST", "/admin/agent/browser/plan", "admin_agent_browser_plan", "browser-use action plan + overlay cards {objective, actions}", ""),
+    ("POST", "/admin/agent/browser/actions", "admin_agent_browser_actions", "browser-use actions {objective, actions, debug_port?, approved?, execution_mode?} (guide annotates; do dispatches only into the one already-open tab)", ""),
+    ("GET", "/admin/agent/browser/probe", "admin_agent_browser_probe", "browser-use probe (?port=N; never launches a browser)", ""),
+    ("POST", "/admin/agent/computer/plan", "admin_agent_computer_plan", "computer-use action plan + overlay cards {objective, actions}", ""),
+    ("POST", "/admin/agent/computer/actions", "admin_agent_computer_actions", "computer-use actions {objective, actions, dry_run?, approved?, execution_mode?} (live desktop fails closed)", ""),
+    ("GET", "/admin/agent/computer/probe", "admin_agent_computer_probe", "computer-use capability probe (live input unproven)", ""),
 ];
 
 /// Allowlisted monitor operation for an admin path, from the route
@@ -5101,6 +5438,57 @@ fn admin_route_etag(method: &str, path: &str, query: &str,
     reply
 }
 
+/// Wave 19: one reply shape for agent behavior admin routes; surface
+/// errors (validation, fail-closed unavailable, corrupt store) are 422
+/// with the exact reason, never a fabricated success.
+/// Strict admin body check for agent routes: unknown fields and
+/// wrong-typed known fields are 422s, never silently defaulted.
+fn strict_agent_body(body: &Value, allowed: &[&str]) -> Result<(), String> {
+    let obj = body.as_object()
+        .ok_or("request body must be a JSON object")?;
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("unknown field {key:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn agent_body_str(body: &Value, key: &str) -> Result<Option<String>, String> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) => Ok(Some(v.clone())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn agent_body_bool(body: &Value, key: &str) -> Result<bool, String> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(v)) => Ok(*v),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+fn agent_body_u64(body: &Value, key: &str, max: u64)
+    -> Result<Option<u64>, String>
+{
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().filter(|n| *n <= max).map(Some)
+            .ok_or_else(|| format!("{key} must be an integer 0..={max}")),
+    }
+}
+
+fn agent_surface_reply(result: Result<Value, String>) -> HttpReply {
+    match result {
+        Ok(value) => json_reply(200, value),
+        Err(e) => json_reply(422, json!({ "error": {
+            "code": "AGENT_SURFACE_ERROR", "en": e, "fa": "",
+        }})),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn admin_route_inner(method: &str, path: &str, query: &str,
                      gw: &Gateway, cfg: &Config, admin: &AdminState,
@@ -5216,11 +5604,16 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
     // the token/companion/issues/studio POSTs above.)
     let post_section_route = method == "POST" && matches!(path,
         "/admin/media/run" | "/admin/news/fetch" | "/admin/scan"
-        | "/admin/pipeline/plan");
+        | "/admin/pipeline/plan"
+        | "/admin/agent/behavior/settings" | "/admin/agent/behavior/stop"
+        | "/admin/agent/behavior/continue" | "/admin/agent/goal/plan"
+        | "/admin/agent/goal/action" | "/admin/agent/browser/plan"
+        | "/admin/agent/browser/actions" | "/admin/agent/computer/plan"
+        | "/admin/agent/computer/actions");
     if method != "GET" && !post_section_route {
         return json_reply(405, json!({"error": {
             "code": "METHOD_NOT_ALLOWED",
-            "en": "console/admin API is read-only except POST /admin/token/rotate, POST /admin/companion/open|list, POST /admin/monitor/issues/status, POST /admin/studio/plan|plan/enqueue, POST /admin/media/run, POST /admin/news/fetch, POST /admin/scan and POST /admin/pipeline/plan; use GET (web chat assets at /chat/ are read-only too)",
+            "en": "console/admin API is read-only except POST /admin/token/rotate, POST /admin/companion/open|list, POST /admin/monitor/issues/status, POST /admin/studio/plan|plan/enqueue, POST /admin/media/run, POST /admin/news/fetch, POST /admin/scan, POST /admin/pipeline/plan and POST /admin/agent/* behavior routes; use GET (web chat assets at /chat/ are read-only too)",
             "fa": "",
         }}));
     }
@@ -5409,6 +5802,161 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
         "/admin/engines" => json_reply(200, wave11_cli::engines_json()),
         "/admin/agent/summary" =>
             json_reply(200, agent_training::pack_summary()),
+        // Wave 19 agent behavior surfaces for web chat (same store and
+        // gates as CLI/MCP; admin token already checked above).
+        "/admin/agent/behavior" => agent_surface_reply(
+            wave11_cli::behavior_status_json(
+                std::path::Path::new(&admin.data_dir))),
+        "/admin/agent/behavior/inventory" => agent_surface_reply(
+            wave11_cli::behavior_inventory_json(
+                std::path::Path::new(&admin.data_dir))),
+        "/admin/agent/behavior/settings" => {
+            let patch = body.get("patch").cloned().unwrap_or_else(|| body.clone());
+            agent_surface_reply(wave11_cli::behavior_settings_update(
+                std::path::Path::new(&admin.data_dir), &patch))
+        }
+        "/admin/agent/behavior/stop" => agent_surface_reply(
+            strict_agent_body(body, &["id"])
+                .and_then(|()| agent_body_str(body, "id"))
+                .and_then(|id| wave11_cli::behavior_stop_json(
+                    std::path::Path::new(&admin.data_dir), id.as_deref()))),
+        "/admin/agent/behavior/continue" => agent_surface_reply(
+            wave11_cli::behavior_usage_continue_json(
+                std::path::Path::new(&admin.data_dir))),
+        "/admin/agent/goal/plan" => {
+            let result = (|| -> Result<Value, String> {
+                strict_agent_body(body,
+                    &["objective", "workspace", "acceptance", "nodes"])?;
+                let acceptance: Vec<String> = match body.get("acceptance") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items.iter()
+                        .map(|v| v.as_str().map(str::to_string)
+                            .ok_or("acceptance items must be strings"))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => return Err("acceptance must be an array".into()),
+                };
+                wave11_cli::goal_plan_json(
+                    std::path::Path::new(&admin.data_dir),
+                    &agent_body_str(body, "objective")?.unwrap_or_default(),
+                    agent_body_str(body, "workspace")?.as_deref(),
+                    &acceptance, body.get("nodes"))
+            })();
+            agent_surface_reply(result)
+        }
+        "/admin/agent/goal/action" => {
+            let data_dir = std::path::Path::new(&admin.data_dir);
+            let result = (|| -> Result<Value, String> {
+                strict_agent_body(body, &["action", "id", "approved",
+                    "execution_mode", "continue_budget", "delay_secs",
+                    "every_secs"])?;
+                let id = agent_body_str(body, "id")?.unwrap_or_default();
+                let approved: Vec<String> = match body.get("approved") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items.iter()
+                        .map(|v| v.as_str().map(str::to_string)
+                            .ok_or("approved items must be strings"))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => return Err("approved must be an array".into()),
+                };
+                match body.get("action").and_then(Value::as_str) {
+                    Some("run" | "resume") => wave11_cli::goal_run_json(
+                        data_dir, &id, &approved,
+                        agent_body_str(body, "execution_mode")?.as_deref(),
+                        agent_body_bool(body, "continue_budget")?, "web"),
+                    Some("cancel") => wave11_cli::goal_cancel_json(data_dir, &id),
+                    Some("takeover") =>
+                        wave11_cli::goal_takeover_json(data_dir, &id),
+                    Some("schedule") => wave11_cli::goal_schedule_json(
+                        data_dir, &id,
+                        agent_body_u64(body, "delay_secs", 31_536_000)?
+                            .unwrap_or(0),
+                        agent_body_u64(body, "every_secs", 31_536_000)?),
+                    Some("status") =>
+                        wave11_cli::goal_status_json(data_dir, Some(&id)),
+                    _ => Err("action must be run, resume, cancel, takeover, \
+                              schedule or status".into()),
+                }
+            })();
+            agent_surface_reply(result)
+        }
+        "/admin/agent/browser/plan" => {
+            let result = (|| -> Result<Value, String> {
+                strict_agent_body(body, &["objective", "actions"])?;
+                let empty = json!([]);
+                wave11_cli::browser_plan_json(
+                    std::path::Path::new(&admin.data_dir),
+                    &agent_body_str(body, "objective")?.unwrap_or_default(),
+                    body.get("actions").unwrap_or(&empty))
+            })();
+            agent_surface_reply(result)
+        }
+        "/admin/agent/browser/actions" => {
+            let result = (|| -> Result<Value, String> {
+                strict_agent_body(body, &["objective", "actions",
+                    "debug_port", "approved", "execution_mode"])?;
+                let empty = json!([]);
+                let port = agent_body_u64(body, "debug_port", 65_535)?;
+                if body.get("debug_port").is_some_and(|v| !v.is_null())
+                    && port.filter(|p| *p > 0).is_none()
+                {
+                    return Err("debug_port must be 1..=65535".into());
+                }
+                wave11_cli::browser_actions_json(
+                    std::path::Path::new(&admin.data_dir),
+                    &agent_body_str(body, "objective")?.unwrap_or_default(),
+                    body.get("actions").unwrap_or(&empty),
+                    port.filter(|p| *p > 0).map(|p| p as u16),
+                    agent_body_bool(body, "approved")?,
+                    agent_body_str(body, "execution_mode")?.as_deref())
+            })();
+            agent_surface_reply(result)
+        }
+        "/admin/agent/browser/probe" => {
+            let result = (|| -> Result<Value, String> {
+                let port = match query_param(query, "port") {
+                    None => None,
+                    Some(v) => Some(v.parse::<u16>().ok()
+                        .filter(|p| *p != 0)
+                        .ok_or("port must be 1..=65535")?),
+                };
+                Ok(wave11_cli::browser_use_json(port))
+            })();
+            agent_surface_reply(result)
+        }
+        "/admin/agent/computer/plan" => {
+            let result = (|| -> Result<Value, String> {
+                strict_agent_body(body,
+                    &["objective", "actions", "width", "height"])?;
+                let empty = json!([]);
+                wave11_cli::computer_plan_json(
+                    std::path::Path::new(&admin.data_dir),
+                    &agent_body_str(body, "objective")?.unwrap_or_default(),
+                    body.get("actions").unwrap_or(&empty),
+                    agent_body_u64(body, "width", 16_384)?.map(|n| n as i32),
+                    agent_body_u64(body, "height", 16_384)?.map(|n| n as i32))
+            })();
+            agent_surface_reply(result)
+        }
+        "/admin/agent/computer/actions" => {
+            let result = (|| -> Result<Value, String> {
+                strict_agent_body(body, &["objective", "actions",
+                    "dry_run", "approved", "execution_mode", "width",
+                    "height"])?;
+                let empty = json!([]);
+                wave11_cli::computer_actions_json(
+                    std::path::Path::new(&admin.data_dir),
+                    &agent_body_str(body, "objective")?.unwrap_or_default(),
+                    body.get("actions").unwrap_or(&empty),
+                    agent_body_bool(body, "dry_run")?,
+                    agent_body_bool(body, "approved")?,
+                    agent_body_str(body, "execution_mode")?.as_deref(),
+                    agent_body_u64(body, "width", 16_384)?.map(|n| n as i32),
+                    agent_body_u64(body, "height", 16_384)?.map(|n| n as i32))
+            })();
+            agent_surface_reply(result)
+        }
+        "/admin/agent/computer/probe" =>
+            agent_surface_reply(Ok(wave11_cli::computer_use_json())),
         "/admin/media/tools" => json_reply(200, unified_media::media_tools_catalogue()),
         "/admin/media/jobs" => json_reply(200, json!({"jobs": []})),
         "/admin/media/run" => {
@@ -5423,8 +5971,17 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
                 }
             }
         }
-        "/admin/news" => json_reply(200, json!({"items": [], "available": false,
-            "en": "no ingested news store yet; use POST /admin/news/fetch or the news CLI"})),
+        "/admin/news" => {
+            let store = std::path::Path::new(&admin.data_dir).join("news.jsonl");
+            let available = store.is_file();
+            json_reply(200, json!({"items": [], "available": available,
+                "en": if available {
+                    "news store present; read it via GET /api/v1/news/headlines, /api/v1/news/home, /api/v1/news/articles, /api/v1/news/dashboard (same admin token)"
+                } else {
+                    "no ingested news store yet; use POST /admin/news/fetch or the news CLI, then read /api/v1/news/*"
+                },
+                "fa": ""}))
+        }
         "/admin/news/fetch" => {
             let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
             match unified_news::fetch_feed(url) {
@@ -5482,21 +6039,40 @@ const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>unified v0.1 — console</title>
 <style>
+  /* Wave 18: shared design tokens with webchat. Text >=4.5:1 and
+     control borders >=3:1 on every surface (WCAG AA, measured);
+     light theme follows the OS via prefers-color-scheme. */
   :root{
-    --bg:#0a0d12; --surface:#11161f; --surface-2:#161d29; --surface-3:#1b2434;
-    --border:#26303f; --border-strong:#334155; --text:#e8ecf3; --muted:#9aa4b2;
-    --accent:#4ade80; --accent-ink:#06270f; --warn:#facc15; --fail:#f87171;
-    --radius:14px; --radius-sm:9px;
-    --shadow:0 10px 28px rgba(0,0,0,.38),0 2px 6px rgba(0,0,0,.32);
-    --font:system-ui,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
-    --mono:ui-monospace,"Cascadia Mono",Consolas,monospace;
+    --bg:#0b0e17; --surface:#141a2e; --surface-2:#1b233c; --surface-3:#232d4d;
+    --border:#3d4a78; --border-strong:#6476ad; --text:#edf0fa; --muted:#9aa6c7;
+    --accent:#2ee6a8; --accent-ink:#06270f; --warn:#ffb454; --fail:#ff6b7a;
+    --link:#5ec8ff; --radius:16px; --radius-sm:10px;
+    --shadow:0 14px 44px rgba(0,0,0,.46),0 2px 8px rgba(0,0,0,.34);
+    --font:Inter,"Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",Arial,sans-serif;
+    --mono:ui-monospace,"Cascadia Code",Consolas,"SF Mono",monospace;
+    --ease:cubic-bezier(.2,.7,.3,1);
+  }
+  @media (prefers-color-scheme:light){
+    :root{
+      --bg:#eef1f9; --surface:#ffffff; --surface-2:#f0f3fb; --surface-3:#e2e8f6;
+      --border:#a8b4d4; --border-strong:#6d7ca6; --text:#18203a; --muted:#46537c;
+      --accent:#056b47; --accent-ink:#ffffff; --warn:#8a5208; --fail:#c81e3a;
+      --link:#0369a1;
+      --shadow:0 16px 44px rgba(30,40,80,.18),0 2px 8px rgba(30,40,80,.10);
+    }
   }
   *{box-sizing:border-box}
-  body{background:radial-gradient(1100px 480px at 50% -160px,#16233a 0,var(--bg) 58%);
+  body{background:radial-gradient(1100px 520px at 85% -10%,rgba(90,75,209,.16),transparent 60%),
+    radial-gradient(900px 480px at -10% 110%,rgba(0,184,169,.12),transparent 60%),var(--bg);
     color:var(--text);font-family:var(--font);margin:0;padding:22px 18px 34px;
-    line-height:1.55;font-size:15px}
+    line-height:1.6;font-size:15px;-webkit-font-smoothing:antialiased;
+    font-variant-numeric:tabular-nums}
+  a{color:var(--link);font-weight:650;text-underline-offset:3px}
+  ::placeholder{color:var(--muted);opacity:1}
+  ::selection{background:rgba(90,75,209,.55)}
   .wrap{max-width:1280px;margin:0 auto}
   header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;
     padding:14px 18px;background:var(--surface);border:1px solid var(--border);
@@ -5508,17 +6084,19 @@ const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
     font-size:12px;color:var(--muted);background:var(--surface-2)}
   .pill::before{content:"";width:8px;height:8px;border-radius:50%;
     background:var(--accent)}
-  button{background:var(--surface-3);color:var(--text);
+  button{background:var(--surface-2);color:var(--text);
     border:1px solid var(--border-strong);border-radius:var(--radius-sm);
-    padding:7px 16px;cursor:pointer;font-size:14px;font-family:inherit;
-    transition:background .15s ease,border-color .15s ease}
-  button:hover{background:#24304a}
-  button:active{transform:translateY(1px)}
-  button.primary{background:var(--accent);border-color:var(--accent);
-    color:var(--accent-ink);font-weight:700}
-  button.primary:hover{background:#6ee7a0}
-  button:focus-visible,input:focus-visible{outline:2px solid var(--accent);
-    outline-offset:2px}
+    padding:9px 16px;min-height:40px;cursor:pointer;font-size:14px;
+    font-family:inherit;font-weight:650;
+    transition:background .15s var(--ease),border-color .15s,transform .1s}
+  button:hover:not(:disabled){background:var(--surface-3)}
+  button:active:not(:disabled){transform:translateY(1px)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.primary{background:var(--accent);border-color:transparent;
+    color:var(--accent-ink);font-weight:800}
+  button.primary:hover:not(:disabled){filter:brightness(1.1);background:var(--accent)}
+  button:focus-visible,input:focus-visible,a:focus-visible{
+    outline:2.5px solid var(--accent);outline-offset:2px}
   input[type="password"]{background:var(--bg);color:var(--text);
     border:1px solid var(--border-strong);border-radius:var(--radius-sm);
     padding:8px 12px;font-size:14px;min-width:min(420px,80vw);
@@ -5534,9 +6112,13 @@ const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
   nav.tabs button:hover{color:var(--text);background:var(--surface-2)}
   nav.tabs button[aria-selected="true"]{background:var(--surface-3);
     color:var(--text);border-color:var(--border-strong);
-    box-shadow:inset 0 -2px 0 var(--accent)}
-  main{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));
+    box-shadow:inset 0 -3px 0 var(--accent)}
+  main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr));
     gap:16px;margin-top:16px}
+  main[aria-busy="true"] section.card{opacity:.72}
+  .panel-empty{color:var(--muted);font-size:13.5px;margin:0;
+    border:1.5px dashed var(--border-strong);border-radius:12px;
+    padding:16px;text-align:center}
   section.card{background:var(--surface);border:1px solid var(--border);
     border-radius:var(--radius);padding:18px;min-width:0;
     box-shadow:var(--shadow)}
@@ -5544,7 +6126,7 @@ const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
     letter-spacing:.4px;text-transform:uppercase;color:var(--muted)}
   section.card[hidden]{display:none}
   .row{display:flex;justify-content:space-between;gap:14px;
-    border-bottom:1px solid #1e2635;padding:5px 0}
+    border-bottom:1px solid var(--border);padding:6px 0}
   .row:last-child{border-bottom:none}
   .k{color:var(--muted)}
   .v{text-align:right;word-break:break-word;unicode-bidi:plaintext;
@@ -5552,16 +6134,24 @@ const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
   .check,.hint{unicode-bidi:plaintext}
   .pass{color:var(--accent)} .warn{color:var(--warn)} .fail{color:var(--fail)}
   pre{font-family:var(--mono);overflow:auto;font-size:12px;
-    background:var(--bg);border:1px solid #1e2635;border-radius:10px;
+    background:var(--bg);border:1px solid var(--border);border-radius:10px;
     padding:12px;max-height:340px;margin:0}
   ul{margin:4px 0;padding-left:20px}
   li{padding:2px 0}
-  .check{font-size:13px;border-bottom:1px solid #1e2635;padding:5px 0}
+  .check{font-size:13px;border-bottom:1px solid var(--border);padding:6px 0}
   .check:last-child{border-bottom:none}
   .hint{color:var(--muted);font-size:12.5px;margin:8px 0 0}
   #auth-status{min-height:1.2em;font-weight:600}
   @media (max-width:560px){body{padding:12px 10px 24px}
-    main{grid-template-columns:1fr}header{padding:12px 14px}}
+    main{grid-template-columns:1fr}header{padding:12px 14px}
+    nav.tabs button{padding:8px 12px}}
+  @media (pointer:coarse){button{min-height:44px}
+    input[type="password"]{font-size:16px;min-height:44px}}
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation:none!important;transition:none!important}}
+  @media (forced-colors:active){
+    section.card,nav.tabs,header,button,input{border:1px solid ButtonText}
+    button:focus-visible,input:focus-visible{outline:3px solid Highlight}}
 </style>
 </head>
 <body>
@@ -5576,13 +6166,13 @@ const CONSOLE_HTML: &str = r##"<!DOCTYPE html>
 <section class="card" id="auth-card">
   <h2 id="h-auth"></h2>
   <div id="auth-row">
-    <input id="token-input" type="password" dir="ltr" autocomplete="off" spellcheck="false">
+    <input id="token-input" type="password" dir="ltr" autocomplete="off" spellcheck="false" aria-label="Admin token" aria-describedby="auth-hint auth-status">
     <button id="token-save" type="button" class="primary"></button>
     <button id="token-rotate" type="button"></button>
     <button id="token-forget" type="button"></button>
   </div>
   <p class="hint" id="auth-hint"></p>
-  <p class="hint" id="auth-status"></p>
+  <p class="hint" id="auth-status" role="status" aria-live="polite"></p>
 </section>
 <nav class="tabs" role="tablist" aria-label="Console sections">
   <button type="button" role="tab" data-tab="overview" aria-selected="true">Overview</button>
@@ -5710,10 +6300,15 @@ async function load() {
       ["h-live","live"],["h-circuit","circuit"],["h-timeline","timeline"],
       ["h-issues","issues"],["h-ledger","ledger"],["h-telegram","telegram"],
       ["h-doctor","doctor"],["h-config","config"]]) el(id).textContent = T[key];
+  syncAuthButtons();
   if (!getToken()) {
     el("auth-status").textContent = T.tokenMissing;
+    setPanelEmpty(T.tokenMissing);
     return;
   }
+  setPanelEmpty("");
+  document.querySelector("main").setAttribute("aria-busy", "true");
+  el("auth-status").textContent = T.loading;
   const jobs = [
     ["/admin/status", v => {
       const box = el("sections"); box.textContent = "";
@@ -5866,13 +6461,45 @@ async function load() {
       el("config").textContent = JSON.stringify(v.config, null, 2);
     }],
   ];
-  let saw401 = false;
+  let saw401 = false, failures = 0;
   await Promise.all(jobs.map(async ([path, render]) => {
     try { render(await get(path)); }
-    catch (e) { if (e.status === 401) saw401 = true; console.error(e); }
+    catch (e) {
+      if (e.status === 401) saw401 = true; else failures++;
+      console.error(e);
+    }
   }));
-  el("auth-status").textContent = saw401 ? T.tokenWrong : "";
+  document.querySelector("main").setAttribute("aria-busy", "false");
+  syncAuthButtons();
+  el("auth-status").textContent = saw401 ? T.tokenWrong
+    : failures ? failures + " panel(s) " + T.failed + " — use Refresh to retry."
+    : "";
 }
+// Honest controls: no token yet means Rotate/Forget cannot work, and
+// Sign in needs text; disabled with the reason, never dead buttons.
+function syncAuthButtons() {
+  const has = !!getToken();
+  for (const id of ["token-rotate", "token-forget"]) {
+    el(id).disabled = !has;
+    el(id).title = has ? "" : "Sign in with the admin token first";
+  }
+  const save = el("token-save");
+  save.disabled = !el("token-input").value.trim();
+  save.title = save.disabled ? "Paste the admin token first" : "";
+}
+function setPanelEmpty(msg) {
+  document.querySelectorAll("section.card[data-panel]").forEach(card => {
+    let note = card.querySelector(".panel-empty");
+    if (!msg) { if (note) note.remove(); return; }
+    if (!note) {
+      note = document.createElement("p");
+      note.className = "panel-empty";
+      card.appendChild(note);
+    }
+    note.textContent = msg;
+  });
+}
+el("token-input").addEventListener("input", syncAuthButtons);
 el("refresh").addEventListener("click", load);
 const saveToken = () => {
   const value = el("token-input").value.trim();
@@ -5892,14 +6519,29 @@ el("token-forget").addEventListener("click", () => {
 });
 const tabButtons = document.querySelectorAll("nav.tabs button[data-tab]");
 const applyTab = name => {
-  tabButtons.forEach(b =>
-    b.setAttribute("aria-selected", b.dataset.tab === name ? "true" : "false"));
+  tabButtons.forEach(b => {
+    b.setAttribute("aria-selected", b.dataset.tab === name ? "true" : "false");
+    b.tabIndex = b.dataset.tab === name ? 0 : -1;
+  });
   document.querySelectorAll("section.card[data-panel]").forEach(card => {
     card.hidden = name !== "all" && card.dataset.panel !== name
       && !(name === "overview" && card.dataset.panel === "gateway");
   });
 };
-tabButtons.forEach(b => b.addEventListener("click", () => applyTab(b.dataset.tab)));
+tabButtons.forEach((b, i) => {
+  b.addEventListener("click", () => applyTab(b.dataset.tab));
+  // Roving tabindex + Arrow/Home/End, like the webchat tab bars.
+  b.tabIndex = i === 0 ? 0 : -1;
+  b.addEventListener("keydown", e => {
+    const list = [...tabButtons];
+    let next = null;
+    if (e.key === "ArrowRight") next = list[(i + 1) % list.length];
+    else if (e.key === "ArrowLeft") next = list[(i - 1 + list.length) % list.length];
+    else if (e.key === "Home") next = list[0];
+    else if (e.key === "End") next = list[list.length - 1];
+    if (next) { e.preventDefault(); applyTab(next.dataset.tab); next.focus(); }
+  });
+});
 applyTab("overview");
 load();
 </script>
@@ -6593,7 +7235,14 @@ mod console_tests {
                 .map(|t| t["name"].as_str().unwrap().to_string()).collect()
         };
         let all = names(ToolProfile::All);
-        assert_eq!(all.len(), 22 + wave10::TELEGRAM_TOOL_NAMES.len(), "{all:?}");
+        // Wave 19: +17 behavior tools (goal/browser/computer/behavior)
+        // listed in every profile; count derives from the same helper
+        // the server reports, pinned exact so drift is visible.
+        assert_eq!(all.len(), mcp_listed_tool_count(ToolProfile::All), "{all:?}");
+        assert_eq!(all.len(), 53, "{all:?}");
+        for name in wave11_cli::BEHAVIOR_TOOL_NAMES {
+            assert!(all.contains(&name.to_string()), "missing {name}");
+        }
         assert!(all.contains(&"telegram_status".to_string()));
         assert!(!all.iter().any(|n| n.contains("token") && n.starts_with("telegram")),
             "no telegram token-connect tool: {all:?}");
@@ -6605,7 +7254,9 @@ mod console_tests {
         let chat = all.iter().position(|n| n == "website_chat").unwrap();
         assert_eq!(all[chat + 1], "website_snapshot");
         let website = names(ToolProfile::Website);
-        assert_eq!(website.len(), 17 + wave10::TELEGRAM_TOOL_NAMES.len(), "{website:?}");
+        assert_eq!(website.len(), mcp_listed_tool_count(ToolProfile::Website),
+                   "{website:?}");
+        assert_eq!(website.len(), 48, "{website:?}");
         assert!(website.contains(&"website_snapshot".to_string()));
         assert!(!website.contains(&"unified_tool_search".to_string()));
         let core = names(ToolProfile::Core);
@@ -6640,6 +7291,42 @@ mod console_tests {
         ] {
             assert!(snapshot_call_from_args(&bad, 9222).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn wave17_probe_tools_listed_dispatchable_and_strict() {
+        for profile in [ToolProfile::Core, ToolProfile::Website,
+                        ToolProfile::Media, ToolProfile::All] {
+            let names: Vec<String> = mcp_tools_list(profile)["tools"]
+                .as_array().unwrap().iter()
+                .map(|t| t["name"].as_str().unwrap().to_string()).collect();
+            for name in PROBE_TOOL_NAMES {
+                assert_eq!(names.iter().filter(|n| n == name).count(), 1,
+                    "{name} in {profile:?}");
+                assert_ne!(mcp_tool_taxonomy(name).0, Section::Mcp, "{name}");
+            }
+        }
+        let (admin, bug_path) = test_admin("wave17-probe");
+        let cfg = Config::default();
+        let gw = Gateway::new(cfg.clone());
+        let bugs = admin.monitor();
+        let data_dir = bug_path.parent().unwrap().display().to_string();
+        let call = |name: &str, args: Value| mcp_dispatch(
+            name, &args, &cfg, &gw, &bugs, &data_dir, 9222);
+        let v = call("browser_use_probe", json!({})).unwrap();
+        assert_eq!(v["launches_browser"], json!(false));
+        assert!(v["browser_reachable"].is_null(), "no port, no probe: {v}");
+        let v = call("computer_use_probe", json!({})).unwrap();
+        assert_eq!(v["capabilities"]["dry_run"], json!("proven"));
+        assert_ne!(v["capabilities"]["input"], json!("proven"));
+        let v = call("ffmpeg_native_status", json!({})).unwrap();
+        assert_eq!(v["counts"]["capability_rows"], json!(34));
+        // Strict arguments, matching the declared schemas.
+        assert!(call("browser_use_probe", json!({"debug_port": 70000})).is_err());
+        assert!(call("browser_use_probe", json!({"bogus": 1})).is_err());
+        assert!(call("computer_use_probe", json!({"bogus": 1})).is_err());
+        assert!(call("ffmpeg_native_status", json!({"bogus": 1})).is_err());
+        let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
     }
 
     #[test]
@@ -6875,7 +7562,12 @@ mod console_tests {
     fn wave15_cli_registry_covers_every_dispatch_command() {
         let names: Vec<&str> = wave10::CLI_COMMANDS.iter()
             .map(|(n, _, _)| *n).collect();
-        assert_eq!(names.len(), 34, "{names:?}");
+        assert_eq!(names.len(), 40, "{names:?}"); // wave 19: + behavior
+        // Wave 19 integration: `behavior` and the expanded
+        // goal/browser-use/computer-use/scanner subcommands are
+        // registered natively in wave10::CLI_COMMANDS; the
+        // wave11_cli augmentation is now an idempotent no-op merge,
+        // so registry, help, completions and dispatch all read 40.
         let mut sorted = names.clone();
         sorted.sort_unstable();
         sorted.dedup();
@@ -6885,20 +7577,41 @@ mod console_tests {
         for (name, subs) in [("skills", vec!["count", "search"]),
                              ("brain", vec!["predict", "eval"]),
                              ("agent", vec!["summary", "prompt"]),
-                             ("engines", vec![])] {
+                             ("engines", vec!["probe", "ffmpeg-native", "help"]),
+                             ("browser-use", vec!["probe", "status", "plan", "actions", "help"]),
+                             ("computer-use", vec!["probe", "status", "capabilities", "plan", "actions", "help"]),
+                             ("behavior", vec!["inventory", "status", "settings", "set", "timeline", "usage", "continue", "stop", "help"]),
+                             ("scanner", vec!["scan", "audit", "catalog", "checks", "resolve", "suite", "registry", "options", "help"])] {
             let entry = wave10::CLI_COMMANDS.iter()
                 .find(|(n, _, _)| *n == name)
                 .unwrap_or_else(|| panic!("{name} not registered"));
             assert_eq!(entry.2, subs.as_slice(), "{name} subcommands");
         }
         for shell in ["bash", "zsh", "fish", "powershell"] {
-            let script = wave10::completion_script(shell).unwrap();
-            for name in ["skills", "brain", "agent", "engines"] {
+            let script = wave11_cli::augment_completion_script(shell,
+                &wave10::completion_script(shell).unwrap());
+            for name in ["skills", "brain", "agent", "engines", "plan", "control",
+                             "browser-use", "computer-use", "goal", "behavior"] {
                 assert!(script.contains(name), "{shell} missing {name}");
             }
+            if shell == "bash" {
+                for sub in ["plan run status resume cancel schedule",
+                            "inventory status settings set timeline",
+                            "probe status plan actions help"] {
+                    assert!(script.contains(sub), "bash missing {sub}");
+                }
+            }
         }
-        let caps = wave10::cli_capabilities_json();
-        assert_eq!(caps["top_level_commands"], json!(34));
+        let caps = wave11_cli::augment_cli_capabilities(
+            &wave10::cli_capabilities_json());
+        assert_eq!(caps["top_level_commands"], json!(40));
+        let goal = caps["commands"].as_array().unwrap().iter()
+            .find(|c| c["name"] == "goal").unwrap();
+        assert_eq!(goal["subcommands"].as_array().unwrap().len(), 12);
+        assert_eq!(completion_cli_wave19(&["unified".into(),
+            "completion".into(), "tcsh".into()]), 2);
+        assert_eq!(completion_cli_wave19(&["unified".into(),
+            "completion".into(), "--bogus".into()]), 2);
     }
 
     #[test]
@@ -7023,6 +7736,131 @@ mod console_tests {
                    "admin_skill_detail", "admin_engines"] {
             assert!(text.contains(op), "{op} missing: {text}");
         }
+        let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
+    }
+
+    #[test]
+    fn wave19_behavior_mcp_and_admin_surfaces() {
+        // MCP: behavior tools listed once in every profile, counted,
+        // taxonomy is a real section, strict dispatch works.
+        for profile in [ToolProfile::Core, ToolProfile::Website,
+                        ToolProfile::Media, ToolProfile::All] {
+            let tools = mcp_tools_list(profile)["tools"].as_array()
+                .unwrap().clone();
+            assert_eq!(tools.len(), mcp_listed_tool_count(profile),
+                "{profile:?}");
+            for name in wave11_cli::BEHAVIOR_TOOL_NAMES {
+                assert_eq!(tools.iter()
+                    .filter(|t| t["name"].as_str() == Some(name)).count(), 1,
+                    "{name} in {profile:?}");
+                assert_ne!(mcp_tool_taxonomy(name).0, Section::Mcp, "{name}");
+            }
+        }
+        let (admin, bug_path) = test_admin("wave19-behavior");
+        let cfg = Config::default();
+        let gw = Gateway::new(cfg.clone());
+        let bugs = admin.monitor();
+        let data_dir = bug_path.parent().unwrap().display().to_string();
+        let call = |name: &str, args: Value| mcp_dispatch(
+            name, &args, &cfg, &gw, &bugs, &data_dir, 9222);
+        let v = call("behavior_inventory", json!({})).unwrap();
+        assert_eq!(v["counts"]["total"], json!(13));
+        assert_eq!(v["live_proven"], json!(false));
+        assert!(call("behavior_status", json!({"bogus": 1})).is_err());
+        let v = call("computer_use_actions", json!({
+            "objective": "fill the form",
+            "actions": [{"type": "click", "x": 10, "y": 10}],
+            "execution_mode": "do", "approved": true,
+        }));
+        assert!(v.unwrap_err().contains("DESKTOP_UNAVAILABLE"));
+        // Admin routes: index, status, settings, goal plan/action, plans.
+        let token = tok(&admin);
+        let route = |method: &str, path: &str, body: Value| admin_route(
+            method, path, "", Some(&token), &gw, &cfg, &admin, &body);
+        let (code, _, _, body) = route("GET", "/admin", json!({}));
+        assert_eq!(code, 200);
+        for path in ["/admin/agent/behavior",
+                     "/admin/agent/behavior/inventory",
+                     "/admin/agent/goal/plan", "/admin/agent/goal/action",
+                     "/admin/agent/browser/plan",
+                     "/admin/agent/computer/plan"] {
+            assert!(body.contains(path), "{path} missing from index");
+            assert_ne!(admin_operation(path), "admin_unknown_route", "{path}");
+        }
+        let (code, _, _, body) = route("GET", "/admin/agent/behavior", json!({}));
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["settings"]["execution_mode"], json!("guide"));
+        let (code, _, _, body) = route("POST", "/admin/agent/behavior/settings",
+            json!({"patch": {"execution_mode": "do", "cursor_speed": 1.5}}));
+        assert_eq!(code, 200, "{body}");
+        let (code, _, _, _) = route("POST", "/admin/agent/behavior/settings",
+            json!({"patch": {"execution_mode": "yolo"}}));
+        assert_eq!(code, 422);
+        let ws = bug_path.parent().unwrap().display().to_string();
+        let (code, _, _, body) = route("POST", "/admin/agent/goal/plan",
+            json!({"objective": "research the behavior surfaces",
+                   "workspace": ws}));
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let id = v["goal"]["id"].as_str().unwrap().to_string();
+        let (code, _, _, body) = route("POST", "/admin/agent/goal/action",
+            json!({"action": "run", "id": id, "execution_mode": "guide"}));
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["executed"], json!(false));
+        assert_eq!(v["goal"]["status"], json!("guide_ready"));
+        for path in ["/admin/agent/browser/plan", "/admin/agent/computer/plan"] {
+            let (code, _, _, body) = route("POST", path, json!({
+                "objective": "check the page",
+                "actions": [{"type": "screenshot"}],
+            }));
+            assert_eq!(code, 200, "POST {path}: {body}");
+        }
+        // Actions + probes: guide dispatches nothing, live desktop
+        // fails closed, probes are read-only, unknown fields 422.
+        let (code, _, _, index) = route("GET", "/admin", json!({}));
+        assert_eq!(code, 200);
+        for path in ["/admin/agent/browser/actions",
+                     "/admin/agent/browser/probe",
+                     "/admin/agent/computer/actions",
+                     "/admin/agent/computer/probe"] {
+            assert!(index.contains(path), "{path} missing from index");
+            assert_ne!(admin_operation(path), "admin_unknown_route", "{path}");
+        }
+        let (code, _, _, body) = route("POST", "/admin/agent/browser/actions",
+            json!({ "objective": "check the page",
+                    "actions": [{"type": "screenshot"}],
+                    "execution_mode": "guide" }));
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["executed"], json!(false));
+        let (code, _, _, body) = route("POST", "/admin/agent/browser/actions",
+            json!({ "objective": "check the page",
+                    "actions": [{"type": "screenshot"}],
+                    "execution_mode": "do", "approved": true }));
+        assert_eq!(code, 422, "{body}");
+        assert!(body.contains("BROWSER_UNAVAILABLE"), "{body}");
+        let (code, _, _, body) = route("POST", "/admin/agent/computer/actions",
+            json!({ "objective": "fill the form",
+                    "actions": [{"type": "click", "x": 10, "y": 10}],
+                    "execution_mode": "do", "approved": true }));
+        assert_eq!(code, 422, "{body}");
+        assert!(body.contains("DESKTOP_UNAVAILABLE"), "{body}");
+        for path in ["/admin/agent/browser/probe",
+                     "/admin/agent/computer/probe"] {
+            let (code, _, _, body) = route("GET", path, json!({}));
+            assert_eq!(code, 200, "GET {path}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["live_proven"], json!(false), "{path}");
+        }
+        let (code, _, _, _) = route("POST", "/admin/agent/goal/action",
+            json!({ "action": "run", "id": "x", "bogus": 1 }));
+        assert_eq!(code, 422);
+        let (code, _, _, _) = route("POST", "/admin/agent/browser/actions",
+            json!({ "objective": "x", "actions": [{"type": "screenshot"}],
+                    "debug_port": 0 }));
+        assert_eq!(code, 422);
         let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
     }
 }

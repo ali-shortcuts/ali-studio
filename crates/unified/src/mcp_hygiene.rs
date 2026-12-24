@@ -569,7 +569,18 @@ pub fn core_tool_definitions() -> Vec<Value> {
                           "description": "Hostname or IP to scan." },
                 "ports": { "type": "array", "maxItems": 1024,
                            "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                           "description": "Ports to probe. Default [80, 443]." }
+                           "description": "Ports to probe. Default [80, 443]." },
+                "suite": { "type": "boolean",
+                           "description": "Full wave-19 suite (discovery/TCP/UDP/service/OS/HTTP/DNS/templates) as one JSON schema." },
+                "authorized": { "type": "boolean",
+                           "description": "Caller asserts permission; required for suite templates/subdomains." },
+                "templates": { "type": "boolean",
+                           "description": "Safe GET template checks (suite mode, needs authorized)." },
+                "timing": { "type": "integer", "minimum": 0, "maximum": 5,
+                           "description": "Timing template 0..5 (suite mode)." },
+                "udp_ports": { "type": "array", "maxItems": 256,
+                           "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                           "description": "UDP ports to probe (suite mode)." }
             }), &["host"]),
             obj_schema(json!({
                 "host": str_prop("Host as requested."),
