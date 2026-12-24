@@ -12,7 +12,6 @@
 
 use serde::Serialize;
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use crate::checks::{audit_http_headers, HeaderAudit};
@@ -424,7 +423,7 @@ pub(crate) fn audit_http_monitored(
     let mut last_err = String::new();
     for addr in &addrs {
         let Some(left) = remaining(deadline) else { break };
-        match TcpStream::connect_timeout(addr, left) {
+        match unified_core::net::connect_timeout(addr, left) {
             Ok(s) => {
                 stream = Some(s);
                 break;

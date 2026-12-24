@@ -21,7 +21,7 @@
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use crate::checks::fingerprint_banner;
@@ -161,9 +161,12 @@ pub fn discover_host(host: &str, policy: TargetPolicy, timeout: Duration) -> Res
             Ok(a) => (a, port).into(),
             Err(e) => return Err(format!("bad resolved address {ip}: {e}")),
         };
-        let (result, detail) = match TcpStream::connect_timeout(&addr, timeout) {
+        let (result, detail) = match unified_core::net::connect_timeout(&addr, timeout) {
             Ok(_) => { up = true; ("up", format!("tcp/{port} connect succeeded")) }
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            Err(e)
+                if unified_core::net::classify_io_error(&e)
+                    == unified_core::net::NetErrorClass::Refused =>
+            {
                 up = true;
                 ("up", format!("tcp/{port} refused: host answered RST"))
             }
@@ -263,6 +266,16 @@ fn udp_payload(port: u16, host: &str) -> Vec<u8> {
     }
 }
 
+/// True when a connected-UDP error proves ICMP port-unreachable
+/// (closed). Unix surfaces it as `ConnectionRefused`; Windows
+/// surfaces it as `WSAECONNRESET` (10054, class `Reset`) on recv or
+/// the next send. A reset on a connected UDP socket has no other
+/// source, so both classes mean closed here.
+fn udp_icmp_closed(err: &std::io::Error) -> bool {
+    use unified_core::net::NetErrorClass as N;
+    matches!(unified_core::net::classify_io_error(err), N::Refused | N::Reset)
+}
+
 /// Probe UDP ports on the resolved target. A response proves open;
 /// ICMP port-unreachable (connected-socket refusal) proves closed;
 /// silence is honestly `open-or-filtered`.
@@ -299,7 +312,13 @@ pub fn udp_scan(
             if socket.connect(target).is_err() {
                 break;
             }
-            if socket.send(&udp_payload(port, host)).is_err() {
+            if let Err(e) = socket.send(&udp_payload(port, host)) {
+                // Windows surfaces a prior ICMP port-unreachable on
+                // the next send as WSAECONNRESET (10054), not refused.
+                if udp_icmp_closed(&e) {
+                    state = "closed";
+                    detail = "ICMP port unreachable".into();
+                }
                 break;
             }
             let mut buf = [0u8; 2048];
@@ -318,7 +337,7 @@ pub fn udp_scan(
                     .filter(|s| !s.is_empty());
                     break;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                Err(e) if udp_icmp_closed(&e) => {
                     state = "closed";
                     detail = "ICMP port unreachable".into();
                     break;
@@ -643,7 +662,7 @@ fn http_get_raw(host: &str, port: u16, path: &str, timeout: Duration, cap: usize
         .collect();
     let mut last_err = String::new();
     for addr in &addrs {
-        match TcpStream::connect_timeout(addr, timeout) {
+        match unified_core::net::connect_timeout(addr, timeout) {
             Ok(mut stream) => {
                 let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(timeout));

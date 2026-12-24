@@ -157,8 +157,19 @@ pub fn classify_scanner_error(err: &str) -> ScannerFailure {
         }
         return classified("SCANNER_DNS_FAILED", C::Network, true, Outcome::Failed, detail);
     }
-    if lower.contains("connection refused") {
-        return classified("SCANNER_CONNECTION_REFUSED", C::Network, false, Outcome::Refused, detail);
+    // Windows phrasing ("actively refused it ... (os error 10061)")
+    // never contains "connection refused": classify by raw code /
+    // both platforms' phrasings via the shared core classifier.
+    match unified_core::net::classify_error_text(err) {
+        Some(unified_core::net::NetErrorClass::Refused) => {
+            return classified("SCANNER_CONNECTION_REFUSED", C::Network, false, Outcome::Refused, detail);
+        }
+        Some(unified_core::net::NetErrorClass::Reset)
+        | Some(unified_core::net::NetErrorClass::Aborted)
+        | Some(unified_core::net::NetErrorClass::Unreachable) => {
+            return classified("SCANNER_CONNECT_NETWORK_ERROR", C::Network, true, Outcome::Failed, detail);
+        }
+        _ => {}
     }
     if lower.contains("timed out") || lower.contains("timeout")
         || lower.contains("resource temporarily unavailable")
@@ -225,6 +236,27 @@ pub fn classify_connect_kind(kind: std::io::ErrorKind, detail: String) -> Scanne
             Outcome::Refused, Some(detail),
         ),
         K::TimedOut | K::WouldBlock => classified(
+            "SCANNER_CONNECT_TIMEOUT", CauseCategory::Timeout, true,
+            Outcome::Timeout, Some(detail),
+        ),
+        _ => classified(
+            "SCANNER_CONNECT_NETWORK_ERROR", CauseCategory::Network, true,
+            Outcome::Failed, Some(detail),
+        ),
+    }
+}
+
+/// Exact cause from a connect `io::Error`, classified by raw OS
+/// code first (Winsock 10061 is refused even when `ErrorKind`
+/// wording differs) via `unified_core::net`.
+pub fn classify_connect_error(err: &std::io::Error, detail: String) -> ScannerFailure {
+    use unified_core::net::NetErrorClass as N;
+    match unified_core::net::classify_io_error(err) {
+        N::Refused => classified(
+            "SCANNER_CONNECTION_REFUSED", CauseCategory::Network, false,
+            Outcome::Refused, Some(detail),
+        ),
+        N::Timeout | N::WouldBlock => classified(
             "SCANNER_CONNECT_TIMEOUT", CauseCategory::Timeout, true,
             Outcome::Timeout, Some(detail),
         ),

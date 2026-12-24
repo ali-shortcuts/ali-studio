@@ -103,7 +103,7 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
             }
         }
     };
-    match TcpStream::connect_timeout(&addr, timeout) {
+    match unified_core::net::connect_timeout(&addr, timeout) {
         Ok(mut stream) => {
             let banner = if options.grab_banner {
                 grab_banner(&mut stream, port, Duration::from_millis(600))
@@ -122,7 +122,9 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
             }
         }
         Err(e) => {
-            let state = if e.kind() == ErrorKind::ConnectionRefused {
+            let state = if unified_core::net::classify_io_error(&e)
+                == unified_core::net::NetErrorClass::Refused
+            {
                 PortState::Closed
             } else {
                 PortState::FilteredOrTimeout

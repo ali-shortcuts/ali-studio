@@ -11,6 +11,7 @@ pub mod computer_use;
 pub mod encoded_text;
 pub mod monitor_faults;
 pub mod monitor_issues;
+pub mod net;
 pub mod options;
 pub mod prompt_versions;
 pub mod trace;

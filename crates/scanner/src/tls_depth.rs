@@ -120,7 +120,7 @@ fn tls_connect(
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| "connect deadline exceeded".to_string())?;
-        match TcpStream::connect_timeout(addr, left) {
+        match unified_core::net::connect_timeout(addr, left) {
             Ok(tcp) => {
                 tcp.set_read_timeout(Some(timeout)).ok();
                 tcp.set_write_timeout(Some(timeout)).ok();
@@ -1146,7 +1146,7 @@ fn probe_hello(
     let mut stream = None;
     let mut last_err = String::new();
     for addr in &addrs {
-        match TcpStream::connect_timeout(addr, timeout) {
+        match unified_core::net::connect_timeout(addr, timeout) {
             Ok(s) => {
                 stream = Some(s);
                 break;

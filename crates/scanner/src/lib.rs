@@ -25,7 +25,7 @@ pub mod watch;
 use serde::Serialize;
 #[cfg(test)]
 use std::io::Write;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,7 +145,7 @@ pub(crate) fn probe_port_detailed(
         let f = monitor::classify_scanner_error(&format!("bad address {ip}:{port}"));
         return (PortResult { port, open: false, banner: None, latency_ms: 0 }, Some(f));
     };
-    match TcpStream::connect_timeout(&sock, timeout) {
+    match unified_core::net::connect_timeout(&sock, timeout) {
         Ok(mut stream) => {
             // Passive-first banner grab (HEAD only on a silent web
             // port), reassembled across segments; see portscan.
@@ -153,7 +153,7 @@ pub(crate) fn probe_port_detailed(
             (PortResult { port, open: true, banner, latency_ms: started.elapsed().as_millis() }, None)
         }
         Err(e) => {
-            let f = monitor::classify_connect_kind(e.kind(), format!("connect {ip}:{port}: {e}"));
+            let f = monitor::classify_connect_error(&e, format!("connect {ip}:{port}: {e}"));
             (
                 PortResult { port, open: false, banner: None, latency_ms: started.elapsed().as_millis() },
                 Some(f),
