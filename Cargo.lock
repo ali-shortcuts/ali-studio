@@ -838,6 +838,7 @@ dependencies = [
 name = "unified-news"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "rustls",
  "serde",
  "serde_json",

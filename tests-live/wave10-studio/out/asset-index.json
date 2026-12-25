@@ -1,0 +1,89 @@
+{
+  "root": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out",
+  "assets": [
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/asset-index.json",
+      "name": "asset-index.json",
+      "kind": "Other",
+      "extension": "json",
+      "size_bytes": 1846
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/ffprobe.txt",
+      "name": "ffprobe.txt",
+      "kind": "Other",
+      "extension": "txt",
+      "size_bytes": 1068
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/render-report.json",
+      "name": "render-report.json",
+      "kind": "Other",
+      "extension": "json",
+      "size_bytes": 1722
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-news.ass",
+      "name": "studio-demo-news.ass",
+      "kind": "Subtitle",
+      "extension": "ass",
+      "size_bytes": 1000
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-news.mp4",
+      "name": "studio-demo-news.mp4",
+      "kind": "Video",
+      "extension": "mp4",
+      "size_bytes": 433055
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-news.srt",
+      "name": "studio-demo-news.srt",
+      "kind": "Subtitle",
+      "extension": "srt",
+      "size_bytes": 358
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-promo.ass",
+      "name": "studio-demo-promo.ass",
+      "kind": "Subtitle",
+      "extension": "ass",
+      "size_bytes": 865
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-promo.mp4",
+      "name": "studio-demo-promo.mp4",
+      "kind": "Video",
+      "extension": "mp4",
+      "size_bytes": 432490
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-promo.srt",
+      "name": "studio-demo-promo.srt",
+      "kind": "Subtitle",
+      "extension": "srt",
+      "size_bytes": 237
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-square.ass",
+      "name": "studio-demo-square.ass",
+      "kind": "Subtitle",
+      "extension": "ass",
+      "size_bytes": 791
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-square.mp4",
+      "name": "studio-demo-square.mp4",
+      "kind": "Video",
+      "extension": "mp4",
+      "size_bytes": 291681
+    },
+    {
+      "path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-square.srt",
+      "name": "studio-demo-square.srt",
+      "kind": "Subtitle",
+      "extension": "srt",
+      "size_bytes": 181
+    }
+  ]
+}

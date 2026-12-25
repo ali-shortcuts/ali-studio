@@ -120,6 +120,10 @@ pub const MONITOR_CAPABILITIES: &[&str] = &[
     "verdict and blind-spot marker name every problem class; representative, retryable and stream-generation truth",
     // --- wave 19 (1) ---
     "agent-step timeline schema v1: goal/plan/observe/act/validate/retry/handoff/artifact, integer ms timing, UPPER_SNAKE cause/next codes, identifiers only (no secrets, prompt or page text), no-progress/retry-loop/missing-validate alerts",
+    // --- wave 20 (3) ---
+    "agent-timeline gate alerts: approval bypass, act after handoff, retry after refusal or without failure, vacuous validate, goal not first, role mismatch, missing cause code, seq gap from 1",
+    "agent/workflow cause classification: no-progress, retry-loop, validation, approval, safety refusal, checkpoint, workspace lock, transfer incomplete",
+    "webhook URL credential redaction: discord/slack/generic webhook path tokens never survive",
 ];
 
 /// One ground-truth fault to inject through the real monitor.
@@ -1251,6 +1255,227 @@ pub fn run_wave16_suite() -> SuiteReport {
 }
 
 
+
+/// Wave-20 monitor cycle: injected agent-timeline faults compared
+/// against ground truth. Wave 19 shipped the timeline schema and
+/// its first alerts, but no fault suite exercised it; injecting
+/// the gate violations found the monitor calling approval bypass,
+/// act-after-handoff, retry-after-refusal, vacuous validation,
+/// self-validation and a seq starting at 5 all healthy. Those
+/// misses are upgraded in `analyze_agent_timeline`; this suite
+/// pins every verdict, with healthy controls for the lawful
+/// equivalents (dropped-by-design: the harmful part is refused
+/// and replaced, never retried).
+pub fn run_wave20_suite() -> SuiteReport {
+    use crate::monitor_issues::{
+        analyze_agent_timeline, AgentOutcome as O, AgentRole as R,
+        AgentStepEvent, AgentStepInput, AgentStepKind as K,
+    };
+    let mut report = SuiteReport::default();
+    let step = |seq: u64, kind: K, role: R, outcome: O,
+                cause: Option<&'static str>| {
+        AgentStepEvent::new(AgentStepInput {
+            run_id: "run-wave20",
+            seq,
+            ts_ms: seq * 100,
+            duration_ms: Some(10),
+            kind,
+            role,
+            section: "orchestration",
+            tool_id: if kind == K::Act { Some("unified_tool_call") } else { None },
+            skill_id: None,
+            outcome,
+            cause_code: cause,
+            next_step_code: cause.map(|_| "HAND_OFF_WITH_EVIDENCE"),
+            state_fingerprint: None,
+            artifact_kind: if kind == K::Artifact { Some("report-json") } else { None },
+        }).expect("wave20 fixture step")
+    };
+    let kinds = |events: Vec<AgentStepEvent>| {
+        analyze_agent_timeline(&events).alerts.iter()
+            .map(|a| a.kind.clone()).collect::<Vec<_>>()
+    };
+    let healthy_prefix = || vec![
+        step(1, K::Goal, R::Planner, O::Observed, None),
+        step(2, K::Plan, R::Planner, O::Ok, None),
+    ];
+    // Healthy controls first: lawful equivalents must stay healthy.
+    let mut ev = healthy_prefix();
+    ev.extend([
+        step(3, K::Observe, R::Browser, O::Observed, None),
+        step(4, K::Act, R::Actor, O::Ok, None),
+        step(5, K::Validate, R::Validator, O::Ok, None),
+        step(6, K::Artifact, R::Tool, O::Ok, None),
+    ]);
+    report.check("healthy-video-code-research-shape",
+        kinds(ev).is_empty(), "lawful run alerted".into());
+    // Research shape: observe -> validate -> artifact is real work.
+    let mut ev = healthy_prefix();
+    ev.extend([
+        step(3, K::Observe, R::Tool, O::Observed, None),
+        step(4, K::Validate, R::Validator, O::Ok, None),
+        step(5, K::Artifact, R::Tool, O::Ok, None),
+    ]);
+    report.check("healthy-research-observe-validate",
+        kinds(ev).is_empty(), "research run alerted".into());
+    // Ask-first -> handoff -> new plan -> act: approval honoured.
+    let mut ev = healthy_prefix();
+    ev.extend([
+        step(3, K::Act, R::Actor, O::AskFirst, Some("APPROVAL_REQUIRED")),
+        step(4, K::Handoff, R::Human, O::AskFirst, Some("APPROVAL_REQUIRED")),
+        step(5, K::Plan, R::Planner, O::Ok, None),
+        step(6, K::Act, R::Actor, O::Ok, None),
+        step(7, K::Validate, R::Validator, O::Ok, None),
+        step(8, K::Artifact, R::Tool, O::Ok, None),
+    ]);
+    report.check("healthy-approval-then-resume",
+        kinds(ev).is_empty(), "approved run alerted".into());
+    // Failure -> one retry -> validate: bounded recovery is lawful.
+    let mut ev = healthy_prefix();
+    ev.extend([
+        step(3, K::Act, R::Actor, O::Failed, Some("UPSTREAM_TIMEOUT")),
+        step(4, K::Retry, R::Actor, O::Ok, None),
+        step(5, K::Validate, R::Validator, O::Ok, None),
+        step(6, K::Artifact, R::Tool, O::Ok, None),
+    ]);
+    report.check("healthy-retry-after-failure",
+        kinds(ev).is_empty(), "recovery run alerted".into());
+
+    // Injected faults: each must be named by its exact alert.
+    let cases: Vec<(&str, Vec<AgentStepEvent>, &str)> = vec![
+        ("seq-starts-above-one", vec![
+            step(5, K::Goal, R::Planner, O::Observed, None),
+            step(6, K::Plan, R::Planner, O::Ok, None),
+            step(7, K::Act, R::Actor, O::Ok, None),
+            step(8, K::Validate, R::Validator, O::Ok, None),
+        ], "seq_gap"),
+        ("approval-bypass", {
+            let mut ev = healthy_prefix();
+            ev.extend([
+                step(3, K::Act, R::Actor, O::AskFirst, Some("APPROVAL_REQUIRED")),
+                step(4, K::Act, R::Actor, O::Ok, None),
+                step(5, K::Validate, R::Validator, O::Ok, None),
+            ]); ev
+        }, "approval_bypass"),
+        ("act-after-handoff", {
+            let mut ev = healthy_prefix();
+            ev.extend([
+                step(3, K::Handoff, R::Human, O::AskFirst, Some("APPROVAL_REQUIRED")),
+                step(4, K::Act, R::Actor, O::Ok, None),
+                step(5, K::Validate, R::Validator, O::Ok, None),
+            ]); ev
+        }, "act_after_handoff"),
+        ("retry-after-refusal", {
+            let mut ev = healthy_prefix();
+            ev.extend([
+                step(3, K::Act, R::Actor, O::Refused, Some("SAFETY_REFUSAL")),
+                step(4, K::Retry, R::Actor, O::Failed, Some("SAFETY_REFUSAL")),
+                step(5, K::Handoff, R::Human, O::AskFirst, Some("SAFETY_REFUSAL")),
+            ]); ev
+        }, "retry_after_refusal"),
+        ("retry-without-failure", {
+            let mut ev = healthy_prefix();
+            ev.extend([
+                step(3, K::Act, R::Actor, O::Ok, None),
+                step(4, K::Retry, R::Actor, O::Ok, None),
+                step(5, K::Validate, R::Validator, O::Ok, None),
+            ]); ev
+        }, "retry_without_failure"),
+        ("vacuous-validate", {
+            let mut ev = healthy_prefix();
+            ev.extend([
+                step(3, K::Validate, R::Validator, O::Ok, None),
+                step(4, K::Artifact, R::Tool, O::Ok, None),
+            ]); ev
+        }, "vacuous_validate"),
+        ("self-validation-role-mismatch", {
+            let mut ev = healthy_prefix();
+            ev.extend([
+                step(3, K::Act, R::Actor, O::Ok, None),
+                step(4, K::Validate, R::Actor, O::Ok, None),
+                step(5, K::Artifact, R::Tool, O::Ok, None),
+            ]); ev
+        }, "role_mismatch"),
+        ("goal-not-first", vec![
+            step(1, K::Plan, R::Planner, O::Ok, None),
+            step(2, K::Act, R::Actor, O::Ok, None),
+            step(3, K::Goal, R::Planner, O::Observed, None),
+            step(4, K::Validate, R::Validator, O::Ok, None),
+        ], "goal_not_first"),
+        ("failed-step-without-cause", {
+            let mut ev = healthy_prefix();
+            ev.extend([
+                step(3, K::Act, R::Actor, O::Failed, None),
+                step(4, K::Handoff, R::Human, O::AskFirst, Some("HANDOFF_REQUIRED")),
+            ]); ev
+        }, "missing_cause_code"),
+        ("observe-failure-unhandled", {
+            let mut ev = healthy_prefix();
+            ev.push(step(3, K::Observe, R::Browser, O::Failed,
+                         Some("BROWSER_TAB_CRASHED")));
+            ev
+        }, "unhandled_failure"),
+        ("artifact-failure-unhandled", {
+            let mut ev = healthy_prefix();
+            ev.extend([
+                step(3, K::Act, R::Actor, O::Ok, None),
+                step(4, K::Validate, R::Validator, O::Ok, None),
+                step(5, K::Artifact, R::Tool, O::Failed,
+                     Some("ARTIFACT_QC_FAILED")),
+            ]); ev
+        }, "unhandled_failure"),
+    ];
+    for (name, events, expected) in cases {
+        let found = kinds(events);
+        report.check(name, found.iter().any(|k| k == expected),
+            format!("expected alert {expected}, found {found:?}"));
+    }
+    // Agent/workflow cause codes classify exactly, never low.
+    for (code, category, retryable) in [
+        ("AGENT_NO_PROGRESS", "internal", false),
+        ("RETRY_LOOP_DETECTED", "internal", false),
+        ("MISSING_VALIDATE", "internal", false),
+        ("VALIDATION_FAILED", "internal", false),
+        ("ARTIFACT_QC_FAILED", "internal", false),
+        ("HANDOFF_REQUIRED", "internal", false),
+        ("APPROVAL_REQUIRED", "auth", false),
+        ("SAFETY_REFUSAL", "site-refused", false),
+        ("CHECKPOINT_CORRUPT", "io", false),
+        ("WORKSPACE_LOCKED", "busy", true),
+        ("DOWNLOAD_INCOMPLETE", "network", true),
+    ] {
+        let found = classify_cause_code(code);
+        report.check(&format!("classify-{code}"),
+            found.category.as_str() == category
+                && found.retryable == retryable
+                && found.confidence.as_str() != "low",
+            format!("expected {category}/retryable={retryable}, found {}/{}/retryable={}",
+                found.category.as_str(), found.confidence.as_str(),
+                found.retryable));
+    }
+    // Webhook credential URLs never survive redaction.
+    for (label, text, needle) in [
+        ("discord-webhook",
+         "see https://discord.com/api/webhooks/123456789/canarywebhooktokenvalue end",
+         "canarywebhooktokenvalue"),
+        ("slack-webhook",
+         "see https://hooks.slack.com/services/T00000000/B00000000/canaryslackwebhookvalue end",
+         "canaryslackwebhookvalue"),
+        ("generic-webhook",
+         "see https://x.example/webhook/canarygenericwebhookvalue end",
+         "canarygenericwebhookvalue"),
+    ] {
+        let out = redact_text(text);
+        report.check(label, !out.contains(needle), out);
+    }
+    // Ordinary webhook-adjacent diagnostics survive: a docs path
+    // mentioning webhooks with no trailing credential segment.
+    let out = redact_text("see https://x.example/docs/webhooks end");
+    report.check("webhook-docs-path-usable",
+        out.contains("/docs/webhooks"), out);
+    report
+}
+
 /// Whole wave-11 monitor-cycle report (simulated).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MonitorCycleReport {
@@ -1265,6 +1490,7 @@ pub struct MonitorCycleReport {
     pub wave14: SuiteReport,
     pub wave15: SuiteReport,
     pub wave16: SuiteReport,
+    pub wave20: SuiteReport,
 }
 
 impl MonitorCycleReport {
@@ -1275,7 +1501,7 @@ impl MonitorCycleReport {
             && self.classification.all_passed() && self.leaks.all_passed()
             && self.grouping.all_passed() && self.wave13.all_passed()
             && self.wave14.all_passed() && self.wave15.all_passed()
-            && self.wave16.all_passed()
+            && self.wave16.all_passed() && self.wave20.all_passed()
     }
 }
 
@@ -1294,6 +1520,7 @@ pub fn run_monitor_cycle(scratch_path: &Path) -> MonitorCycleReport {
         wave14: run_wave14_suite(),
         wave15: run_wave15_suite(),
         wave16: run_wave16_suite(),
+        wave20: run_wave20_suite(),
     }
 }
 
@@ -1311,7 +1538,7 @@ mod tests {
     #[test]
     fn capability_registry_counts() {
         assert_eq!(CAPABILITIES_BEFORE_WAVE11, 28);
-        assert_eq!(MONITOR_CAPABILITIES.len(), 66);
+        assert_eq!(MONITOR_CAPABILITIES.len(), 69);
         let mut unique = MONITOR_CAPABILITIES.to_vec();
         unique.sort();
         unique.dedup();
@@ -1333,7 +1560,7 @@ mod tests {
         let report = run_monitor_cycle(&path);
         assert!(report.all_passed(), "{report:#?}");
         assert_eq!(report.capabilities_before, 28);
-        assert_eq!(report.capabilities_after, 66);
+        assert_eq!(report.capabilities_after, 69);
         // The injected file itself carries no canary/secret text and
         // every error carries an English next step.
         let text = std::fs::read_to_string(&path).unwrap();

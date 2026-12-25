@@ -48,6 +48,7 @@ pub mod wave18;
 pub mod wave18_specs;
 pub mod wave16;
 pub mod wave19;
+pub mod wave20;
 
 use serde_json::{json, Value};
 
@@ -103,6 +104,17 @@ pub const NATIVE_TOOLS: &[&str] = &[
 
 pub fn dispatch_media_tool(name: &str, args: &Value) -> Result<Value, Value> {
     let bare = name.strip_prefix("ali-studio/").unwrap_or(name);
+    // Wave 20: the remaining 2/179 execute through the engines
+    // bridge (detect/validate/plan/supervised run/verified SRT)
+    // for flat args; spec/spec_file shapes keep the ali-studio arm.
+    if matches!(bare, "transcribe-cpp" | "transcribe-fast")
+        && args.get("spec").is_none()
+        && args.get("spec_file").is_none()
+    {
+        return wave20::dispatch_wave20(bare, args).map_err(|e| {
+            json!({"tool": name, "error": e["error"].clone()})
+        });
+    }
     let native_result = match bare {
         "caption" => Some(caption::caption(args)),
         "loudness" => Some(native::loudness(args)),
@@ -145,6 +157,7 @@ pub fn media_doctor() -> Value {
         "native_tools": NATIVE_TOOLS,
         "native_note": "caption/loudness/scene-detect/silence-trim are native Rust over the system ffmpeg (no Python scripts/venvs); ingest orchestrates a user-installed yt-dlp only and refuses clearly when absent; subtitle-pipeline does cue reflow/CPS, gateway-or-Argos translation and atempo/duck/loudnorm dubbing (fa/ps first, no non-commercial defaults, missing tools refused clearly); remotion-render stays licence-gated",
         "wave19": wave19::wave19_doctor(),
+        "wave20": wave20::wave20_doctor(),
         "agent_video": agent_video::agent_video_doctor(),
         "options": options::options_summary(),
         "studio": {

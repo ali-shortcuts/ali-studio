@@ -272,12 +272,10 @@ jobs:
       # job, and never on the ali-studio critical path. Mirrors
       # packaging/rebuild-dist.sh (media crate opt-level=0).
 
-      - name: Build release binary (mirrors packaging/rebuild-dist.sh)
+      - name: Build release binary (profile in workspace Cargo.toml)
         if: matrix.package-build
-        run: >-
-          cargo build --release --locked -p unified
-          --config 'profile.release.package.ali-studio.opt-level=0'
-          --config 'profile.release.package.ali-studio.codegen-units=256'
+        timeout-minutes: 30
+        run: cargo build --release --locked -p unified -j 4
 
       - name: English-only gate (built binary)
         if: matrix.package-build

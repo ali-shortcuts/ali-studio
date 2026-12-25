@@ -77,10 +77,33 @@ done
 APP_DIR="$PREFIX/share/unified"
 MANIFEST="$APP_DIR/manifest.txt"
 
-# Upgrade path: a previous owned install is removed completely first, so no
-# stale file from the old version can survive.
+# Upgrade path: a previous owned install is removed first, so no stale
+# file from the old version can survive — but the user's config/ and
+# data/ (settings, admin token, memory, logs, browser profile) are
+# preserved across the upgrade and restored into the new install.
+# Dropped by design: the old wipe-everything-on-upgrade behaviour was
+# harmful (it destroyed user state on every reinstall, unlike the
+# Windows setup which keeps config); preserving config/data is the
+# compatible, stronger equivalent. Complete removal remains the
+# uninstaller's job, and it still removes everything.
+PRESERVE_DIR=""
 if [ -f "$MANIFEST" ]; then
-    echo "install: previous unified install found in $PREFIX — removing it first (upgrade)."
+    echo "install: previous unified install found in $PREFIX — upgrading (config and data preserved)."
+    if [ -d "$APP_DIR/config" ] || [ -d "$APP_DIR/data" ]; then
+        mkdir -p "$PREFIX"
+        PRESERVE_DIR=$(mktemp -d "$PREFIX/.unified-upgrade.XXXXXX")
+        trap 'echo "install: upgrade did not finish; preserved config/data kept at $PRESERVE_DIR" >&2' EXIT INT TERM
+        [ -d "$APP_DIR/config" ] && mv "$APP_DIR/config" "$PRESERVE_DIR/config"
+        [ -d "$APP_DIR/data" ] && mv "$APP_DIR/data" "$PRESERVE_DIR/data"
+        # Carry the old manifest's owned-directory records forward:
+        # directories the previous install created (e.g. ~/.local,
+        # bin/, share/) still exist after its uninstall (the staging
+        # dir keeps the prefix non-empty), so the new install would
+        # not record creating them and complete uninstall would leave
+        # them behind empty. Pre-existing foreign directories are not
+        # in the old manifest and stay unrecorded/untouched.
+        awk -F'\t' '$1 == "D"' "$MANIFEST" > "$PRESERVE_DIR/owned-dirs.txt" || true
+    fi
     if [ -f "$APP_DIR/uninstall.sh" ]; then
         sh "$APP_DIR/uninstall.sh" --prefix="$PREFIX" --yes
     else
@@ -99,7 +122,7 @@ if [ -e "$APP_DIR" ]; then
 fi
 
 TMP_MANIFEST=$(mktemp "${TMPDIR:-/tmp}/unified-manifest.XXXXXX")
-trap 'rm -f "$TMP_MANIFEST"' EXIT INT TERM
+trap 'rm -f "$TMP_MANIFEST"; [ -z "$PRESERVE_DIR" ] || echo "install: upgrade did not finish; preserved config/data kept at $PRESERVE_DIR" >&2' EXIT INT TERM
 
 # Record a directory only if this install creates it, so uninstall can
 # remove exactly the directories it created (and only once they are empty).
@@ -200,6 +223,27 @@ printf 'F\t%s\n' "$APP_DIR/config/unified.json" >> "$TMP_MANIFEST"
 # Runtime home: point UNIFIED_HOME here so logs/memory/TLS live inside the
 # owned tree and uninstall removes them too.
 ensure_dir "$APP_DIR/data"
+
+# Restore preserved user state from the previous install (upgrade):
+# their config replaces the fresh default, their data replaces the
+# empty runtime home. Both paths are already in the manifest / owned
+# tree, so complete uninstall still removes them.
+if [ -n "$PRESERVE_DIR" ]; then
+    if [ -d "$PRESERVE_DIR/config" ]; then
+        rm -rf "$APP_DIR/config"
+        mv "$PRESERVE_DIR/config" "$APP_DIR/config"
+        echo "install: preserved previous config (not overwritten)."
+    fi
+    if [ -d "$PRESERVE_DIR/data" ]; then
+        rm -rf "$APP_DIR/data"
+        mv "$PRESERVE_DIR/data" "$APP_DIR/data"
+        echo "install: preserved previous data (token, memory, logs, profile)."
+    fi
+    [ -f "$PRESERVE_DIR/owned-dirs.txt" ] && cat "$PRESERVE_DIR/owned-dirs.txt" >> "$TMP_MANIFEST"
+    rm -f "$PRESERVE_DIR/owned-dirs.txt"
+    rmdir "$PRESERVE_DIR"
+    PRESERVE_DIR=""
+fi
 
 # Manifest last; it lists itself as an owned file.
 printf 'F\t%s\n' "$MANIFEST" >> "$TMP_MANIFEST"

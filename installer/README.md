@@ -27,9 +27,14 @@ one of them in `share/unified/manifest.txt`:
 | `share/unified/data/` | Runtime home: logs, memory, TLS, bug monitor, browser profile |
 | `share/unified/manifest.txt` | Exact list of everything the install created |
 
-A previous install in the same prefix is removed completely first, so no
-stale file survives an upgrade. A `bin/unified` that this installer did
-not create is never overwritten.
+On upgrade, a previous install in the same prefix is removed first so no
+stale file survives, but your `config/` and `data/` (settings, admin
+token, memory, logs, browser profile) are preserved and restored into
+the new install. The old wipe-everything-on-upgrade behaviour was
+dropped by design: it destroyed user state on every reinstall. Complete
+removal is the uninstaller's job (below), and it still removes
+everything. A `bin/unified` that this installer did not create is never
+overwritten.
 
 ## Windows
 

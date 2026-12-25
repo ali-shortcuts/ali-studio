@@ -24,7 +24,7 @@ pub struct LicenceNote {
 }
 
 pub fn licence_notes() -> Vec<LicenceNote> {
-    vec![
+    let mut notes = vec![
         LicenceNote {
             engine: "ffmpeg / ffprobe".into(),
             licence: "LGPL-2.1-or-later for a plain build; GPL-2.0-or-later when built with \
@@ -70,7 +70,26 @@ pub fn licence_notes() -> Vec<LicenceNote> {
             detected_build_note: "Filled from detection at runtime; see DetectionReport."
                 .into(),
         },
-    ]
+    ];
+    // Wave 20: every other external engine the media surface can
+    // touch gets its note from the single licence-label registry
+    // (wave20::licence_labels) so labels cannot drift apart.
+    for label in crate::wave20::licence_labels() {
+        if matches!(label.id.as_str(), "ffmpeg" | "ffprobe" | "blender") {
+            continue;
+        }
+        notes.push(LicenceNote {
+            engine: label.name.clone(),
+            licence: label.licence.clone(),
+            how_we_use_it: format!(
+                "execution: {}; subprocess only where used, never linked, no copied source",
+                label.execution
+            ),
+            bundling_rule: label.bundling_rule.clone(),
+            detected_build_note: format!("licence label id: {}", label.id),
+        });
+    }
+    notes
 }
 
 #[cfg(test)]
@@ -80,7 +99,11 @@ mod tests {
     #[test]
     fn notes_cover_both_engines_and_no_linking() {
         let notes = licence_notes();
-        assert_eq!(notes.len(), 2);
+        // ffmpeg + blender detailed notes + wave20 registry rows
+        // (whisper.cpp, faster-whisper, yt-dlp, Remotion, ...).
+        assert!(notes.len() >= 8, "{}", notes.len());
+        assert!(notes.iter().any(|n| n.engine.contains("whisper.cpp")));
+        assert!(notes.iter().any(|n| n.engine.contains("Remotion")));
         for n in &notes {
             assert!(n.how_we_use_it.contains("subprocess"), "{}", n.engine);
             assert!(!n.bundling_rule.is_empty());

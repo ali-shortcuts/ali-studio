@@ -1,0 +1,13 @@
+1
+00:00:00,000 --> 00:00:02,000
+Tutorial
+
+2
+00:00:02,000 --> 00:00:05,000
+Square format for feeds. Same
+script pipeline, different preset.
+
+3
+00:00:05,000 --> 00:00:07,000
+Summary
+

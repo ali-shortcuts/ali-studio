@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case_id": "case-wave10-1",
+  "category": "scam_fraud",
+  "created_unix": 1760000100,
+  "reporter_note": "Seen in my own group",
+  "target_type": "username",
+  "target_value": "suspect",
+  "title": "Guaranteed-profit scam",
+  "description": "Flagged in own chat (score 100, rules: guaranteed_profit, money_doubling, asks_secret_code, suspicious_link); confirmed by human reviewer ali.",
+  "items": [
+    {
+      "chat_id": -100123,
+      "message_id": 77,
+      "sender_id": 4242,
+      "timestamp_unix": 1760000000,
+      "text": "سود تضمینی! پولت دو برابر می‌شود، رمز یکبار مصرف را بفرست https://bit.ly/login-now",
+      "text_hash": "86ecd88d1c73949baf40c37661ff78f7eed4194fa47375ab742a9ce4ab4538f3",
+      "kind": "quote"
+    }
+  ],
+  "bundle_hash": "458c8dd5993039a760b27306751a52ba865dde15879f88d8112e647e7fe55808"
+}

@@ -1,0 +1,35 @@
+[
+  {
+    "output_path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-promo.mp4",
+    "preset_id": "shorts-1080",
+    "scenes_rendered": 3,
+    "planned_duration_secs": 7.0,
+    "subtitle_srt": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-promo.srt",
+    "subtitle_ass": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-promo.ass",
+    "voiceover_label": "tone-placeholder (NOT speech)",
+    "voiceover_is_speech": false,
+    "ffmpeg_commands_run": 5
+  },
+  {
+    "output_path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-square.mp4",
+    "preset_id": "square-1080",
+    "scenes_rendered": 3,
+    "planned_duration_secs": 7.0,
+    "subtitle_srt": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-square.srt",
+    "subtitle_ass": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-square.ass",
+    "voiceover_label": "tone-placeholder (NOT speech)",
+    "voiceover_is_speech": false,
+    "ffmpeg_commands_run": 5
+  },
+  {
+    "output_path": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-news.mp4",
+    "preset_id": "youtube-720",
+    "scenes_rendered": 4,
+    "planned_duration_secs": 10.0,
+    "subtitle_srt": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-news.srt",
+    "subtitle_ass": "/home/hatch/workspace/projects/unified-rust/tests-live/wave10-studio/out/studio-demo-news.ass",
+    "voiceover_label": "tone-placeholder (NOT speech)",
+    "voiceover_is_speech": false,
+    "ffmpeg_commands_run": 6
+  }
+]

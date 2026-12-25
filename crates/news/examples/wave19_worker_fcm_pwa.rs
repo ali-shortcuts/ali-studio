@@ -111,7 +111,7 @@ fn main() {
     )
     .unwrap();
     let verified = verify_backup(&bundle).unwrap();
-    let pwa_ok = assets.len() == 4
+    let pwa_ok = assets.len() == 5
         && plan["route"].as_str().unwrap_or_default().contains("Trusted Web Activity")
         && verified["ok"] == true;
 

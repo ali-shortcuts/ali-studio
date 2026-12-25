@@ -11,9 +11,11 @@
 //! `volume=-6dB,atempo=1.5,aresample=48000`
 //! `[0:a][1:a]amix=inputs=2[aout]`
 //!
-//! Nodes the registry marks engine-only (loudnorm LUFS, styled
-//! ASS, deshake, ...) refuse native execution with a clear
-//! label instead of silently approximating.
+//! Wave 20: the registry is 64/64 native equivalents (loudnorm
+//! and vidstabdetect were the last two engine-only rows).
+//! Approximations are labelled per filter in the registry notes;
+//! unknown filters refuse with a clear label instead of silently
+//! approximating.
 
 use crate::image::{self, Image};
 use crate::native_audio::{self, BiquadKind};
@@ -401,7 +403,7 @@ pub fn filter_registry() -> Vec<FilterSpec> {
         v("thumbnail", true, "sharpest frame in window"),
         v("null", true, "passthrough"),
         v("deshake", true, "wave18 native equivalent: integer-translation trajectory smoothing + crop; rotation stays engine work"),
-        v("vidstabdetect", false, "stabilisation stays engine work"),
+        v("vidstabdetect", true, "wave20 native equivalent: block-matching translation trajectory + smoothed correction transforms (result=path writes them); rotation/rolling-shutter stays engine work"),
         v("nlmeans", true, "wave18 native equivalent: patch non-local means, bounded 512x512"),
         v("hqdn3d", true, "wave18 native equivalent: edge-preserving spatial + temporal denoise"),
         v("chromakey", true, "wave18 native: RGB-distance alpha mask, composite over colour/background"),
@@ -427,7 +429,7 @@ pub fn filter_registry() -> Vec<FilterSpec> {
         a("sidechaincompress", true, "envelope-follower ducking equivalent"),
         a("silenceremove", true, "leading/trailing silence trim"),
         a("anull", true, "passthrough"),
-        a("loudnorm", false, "LUFS measurement/processing stays with ffmpeg loudnorm"),
+        a("loudnorm", true, "wave20 native equivalent: BS.1770-style gated measure + peak-safe linear/dynamic gain (I/TP/LRA/linear); ffmpeg loudnorm remains the reference meter"),
         a("dynaudnorm", true, "wave18 native equivalent: smoothed frame-RMS dynamic normalisation (not LUFS)"),
         a("afftdn", true, "wave18 native equivalent: own-FFT spectral gating"),
         a("rubberband", true, "wave18 native subset: WSOLA tempo + semitone pitch shift; below Rubber Band quality on polyphony"),
@@ -861,6 +863,19 @@ fn apply_video_node(clip: VideoClip, node: &FilterNode) -> EResult<VideoClip> {
             let margin = node.f64_arg("margin", 0, 8.0)? as u32;
             native_frames::deshake_clip(&clip, margin, 8)
         }
+        "vidstabdetect" => {
+            // Detect half of two-pass stabilisation: frames pass
+            // through unchanged (as in FFmpeg), transforms are the
+            // product. result=path writes them; shakiness/accuracy
+            // map onto search radius / smoothing window.
+            let shakiness = node.f64_arg("shakiness", 1, 5.0)?.clamp(1.0, 10.0);
+            let search = (4.0 + shakiness * 2.0) as i32;
+            let report = crate::wave20::vidstab_detect(&clip, search, 5)?;
+            if let Some(result) = node.get("result").or_else(|| node.positional(0)) {
+                crate::wave20::write_transforms(&report, std::path::Path::new(result))?;
+            }
+            Ok(clip)
+        }
         "zscale" => {
             let w = eval_expr(node.arg_or("w", 0).unwrap_or("iw"), iw, ih)? as u32;
             let h = eval_expr(node.arg_or("h", 1).unwrap_or("ih"), iw, ih)? as u32;
@@ -1105,9 +1120,25 @@ fn apply_audio_node(wav: Wav, node: &FilterNode) -> EResult<Wav> {
             let semitones = if pitch > 0.0 { 12.0 * pitch.log2() } else { 0.0 };
             native_audio::rubberband(&wav, tempo, semitones)
         }
-        "loudnorm" => Err(err(
-            "loudnorm (LUFS) has no native execution; route to ffmpeg loudnorm (labelled engine-driven)",
-        )),
+        "loudnorm" => {
+            // Wave20 native equivalent. measured_* (second-pass
+            // FFmpeg style) is honoured when supplied: gain is then
+            // derived from the caller's measurement, capped by TP.
+            let target = node.f64_arg("I", 0, -24.0)?;
+            let ceiling = node.f64_arg("TP", 1, -2.0)?;
+            let lra = node.f64_arg("LRA", 2, 7.0)?;
+            let linear = node.get("linear").map(|v| v != "false" && v != "0").unwrap_or(true);
+            if let Some(measured_i) = node.get("measured_I").and_then(|v| v.parse::<f64>().ok()) {
+                let measured_tp = node
+                    .get("measured_TP")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(ceiling);
+                let gain = (target - measured_i).min(ceiling - measured_tp);
+                Ok(wav::gain_db(&wav, gain).0)
+            } else {
+                Ok(crate::wave20::loudnorm_native(&wav, target, ceiling, lra, linear)?.0)
+            }
+        }
         other => Err(err(format!(
             "audio filter '{other}' has no native execution; route this graph to ffmpeg"
         ))),
@@ -1247,7 +1278,7 @@ mod tests {
         assert!(parse_filter_graph("[nope]scale=10:10[out]").unwrap().validate(&[]).is_err());
         assert!(parse_filter_graph("nosuchfilter=1").unwrap().validate(&[]).is_err());
         let loud = parse_filter_graph("loudnorm=I=-16").unwrap();
-        assert!(!loud.all_native());
+        assert!(loud.all_native(), "wave20: loudnorm native equivalent");
     }
 
     #[test]
@@ -1272,7 +1303,12 @@ mod tests {
         let quiet = apply_audio_chain(tone.clone(), "volume=-6dB,aresample=22050").unwrap();
         assert_eq!(quiet.sample_rate, 22050);
         assert!(native_audio::rms_dbfs(&quiet) < native_audio::rms_dbfs(&tone) - 4.0);
-        assert!(apply_audio_chain(tone, "loudnorm=I=-16").is_err());
+        let tone_rms = native_audio::rms_dbfs(&tone);
+        let normed = apply_audio_chain(tone, "loudnorm=I=-16:TP=-1.5").unwrap();
+        // 0.5-amplitude tone is louder than -16 LUFS: native
+        // loudnorm must pull it down, not refuse (wave20).
+        assert!(native_audio::rms_dbfs(&normed) < tone_rms - 2.0,
+            "{} vs {tone_rms}", native_audio::rms_dbfs(&normed));
         assert_eq!(eval_expr("iw/2+10", 100.0, 50.0).unwrap(), 60.0);
     }
 }
@@ -1295,12 +1331,13 @@ mod wave18_tests {
     fn wave18_registry_native_split() {
         let reg = filter_registry();
         let native = reg.iter().filter(|f| f.native).count();
-        // Wave 17: 52 native / 12 engine. Wave 18 converts 10;
-        // vidstabdetect + loudnorm stay engine-labelled.
+        // Wave 17: 52 native / 12 engine. Wave 18 converts 10
+        // (62/64); wave 20 converts the last two (vidstabdetect +
+        // loudnorm native equivalents) -> 64/64, none engine-only.
         assert_eq!(reg.len(), 64);
-        assert_eq!(native, 62);
+        assert_eq!(native, 64);
         let engine: Vec<&str> = reg.iter().filter(|f| !f.native).map(|f| f.name.as_str()).collect();
-        assert_eq!(engine, vec!["vidstabdetect", "loudnorm"]);
+        assert!(engine.is_empty(), "{engine:?}");
         for name in ["curves", "chromakey", "lut3d", "hqdn3d", "nlmeans", "deshake", "zscale"] {
             assert!(parse_filter_graph(&format!("{name}=x")).unwrap().all_native(), "{name}");
         }

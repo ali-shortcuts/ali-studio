@@ -3748,6 +3748,10 @@ pub fn classify_site_stop_error_text(text: &str) -> Option<AgentSiteStop> {
         "checking your browser",
         "security verification",
         "are you a robot",
+        // Wave 20: Duck.ai live-observed challenge wording.
+        "complete the following challenge",
+        "made by a human",
+        "select all squares",
     ]) {
         Some(AgentSiteStop::Challenge)
     } else if has(&["terms of service", "accept the terms", "terms gate"]) {

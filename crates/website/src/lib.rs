@@ -428,7 +428,15 @@ fn state_expr(map: &SelectorMap) -> String {
     // (maps::MapHealthTracker); the banner scan gathers structural
     // quota/login/verification evidence (short container near the
     // composer holding an action control) for
-    // accounts::classify_gate_banner. Detection only: it clicks
+    // accounts::classify_gate_banner. Wave 20 monitor cycle: Duck.ai's
+    // live-observed challenge ("complete the following challenge to
+    // confirm this prompt was made by a human / Select all squares",
+    // evidence/website-chat) matched no gate phrase and its square
+    // controls carry no verify/continue action label, so only the
+    // post-send HTTP 418 was caught. Strong challenge phrases now
+    // gather the banner without an action label; Rust classification
+    // still requires short + near-composer + not-contains-composer.
+    // Detection only: it clicks
     // nothing and reads no cookies/storage.
     let slot_counts = maps::selector_map_slots(map)
         .into_iter()
@@ -443,7 +451,8 @@ fn state_expr(map: &SelectorMap) -> String {
          const asst=queryAll({assistant});\
          const errs=visAll({error});\
          const composers=visAll({composer});\
-         const gatePhrases=['guest quota','quota exceeded','quota exhausted','out of messages','out of credits','limit reached','rate limit','usage limit','daily limit','message limit','credits exhausted','insufficient credits','too many requests','sign in to continue','log in to continue','please sign in','please log in','login required','sign in required','session expired','signed out','logged out','terms of service','accept the terms','agree to the terms','verify you are human',\"verify you're human\",'checking your browser','human verification','identity verification','are you a robot','security verification','captcha'];\
+         const gatePhrases=['guest quota','quota exceeded','quota exhausted','out of messages','out of credits','limit reached','rate limit','usage limit','daily limit','message limit','credits exhausted','insufficient credits','too many requests','sign in to continue','log in to continue','please sign in','please log in','login required','sign in required','session expired','signed out','logged out','terms of service','accept the terms','agree to the terms','verify you are human',\"verify you're human\",'checking your browser','human verification','identity verification','are you a robot','security verification','captcha','complete the following challenge','made by a human','select all squares','bots use duckduckgo'];\
+         const strongGatePhrases=['complete the following challenge','made by a human','select all squares','verify you are human',\"verify you're human\",'are you a robot'];\
          const actionPhrases=['continue with google','sign in','log in','login','upgrade','subscribe','get more','verify','accept','agree','continue'];\
          let banner=null;\
          for(const el of document.querySelectorAll('div,section,[role=\"alert\"]')){{\
@@ -453,7 +462,7 @@ fn state_expr(map: &SelectorMap) -> String {
            const lower=text.toLowerCase();\
            if(!gatePhrases.some(ph=>lower.includes(ph)))continue;\
            const actions=[...el.querySelectorAll('button,a,[role=\"button\"]')].filter(a=>visible(a)&&!a.matches(':disabled')&&a.getAttribute('aria-disabled')!=='true').slice(0,8).map(a=>((a.getAttribute('aria-label')||a.innerText||'').trim().slice(0,120)));\
-           if(!actions.some(a=>actionPhrases.some(ph=>a.toLowerCase().includes(ph))))continue;\
+           if(!strongGatePhrases.some(ph=>lower.includes(ph))&&!actions.some(a=>actionPhrases.some(ph=>a.toLowerCase().includes(ph))))continue;\
            const rect=el.getBoundingClientRect();\
            const near=composers.some(c=>{{const cr=c.getBoundingClientRect();const gy=Math.max(0,Math.max(rect.top,cr.top)-Math.min(rect.bottom,cr.bottom));return gy<320;}});\
            if(!near)continue;\
@@ -3998,6 +4007,9 @@ mod tests {
         assert!(state.contains("composer:visAll"), "{state}");
         assert!(state.contains("guest quota"), "{state}");
         assert!(state.contains("continue with google"), "{state}");
+        // Wave 20: Duck challenge phrases + action-less strong gate.
+        assert!(state.contains("complete the following challenge"), "{state}");
+        assert!(state.contains("strongGatePhrases"), "{state}");
     }
 
     #[test]

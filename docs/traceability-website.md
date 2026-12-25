@@ -25,17 +25,36 @@ already-open browser proves it. One-browser rule throughout: never a
 second browser, never login/CAPTCHA bypass, never fake accounts,
 fail-closed with zero dispatch where unmapped/gated.
 
+## Dropped by design (Ali, wave 20)
+
+An original part that is incompatible, meaningless, or harmful is
+dropped entirely and replaced by a compatible stronger equivalent
+where one exists. Such rows are documented as
+`RejectedByDesign` / dropped-by-design, excluded from the parity
+denominator, and are **not deletion blockers** for the original
+tools. Website examples: cookie-paste connect (never worked,
+stealable credential → signed-in tab in the one browser),
+second/fresh browser per site (broke signed-in sites → one
+browser, persistent tab per site, companion endpoint), guessed
+selectors (→ candidate evidence + fail-closed + read-only
+snapshot), CAPTCHA/login bypass, Google cookie transplant,
+direct-HTTP replay/token harvesting, API-key adapter, and
+automatic retry/failover/model substitution (→ exactly-once
+refusal). Genuine capability gaps (guest live turns, manual
+sign-in proof) remain blockers and are listed as such.
+
 ## Score
 
-- Rows: **82** — implemented 52, equivalent-better 4,
-  partial 17, missing-code 0, manual-Ali 1,
-  host-lane 3, rejected-by-design 5.
-- **Code parity: 88.4%** = (implemented + equivalent-better +
-  0.5×partial) / code-owned rows (73), up from **59.6%** in
-  wave 17 (+28.8 points). Manual/host/rejected rows are excluded
-  from the denominator and listed below.
-- Live tiers unchanged: fixture-only 47, guest-live-pending 14,
-  login-manual-pending 10, fail-closed 4, not-applicable 7.
+- Rows: **84** — implemented 52, equivalent-better 4,
+  partial 16, missing-code 0, manual-Ali 1,
+  host-lane 3, rejected/dropped-by-design 8 (wave 20: cookie-paste
+  reclassified from partial; second-browser and guessed-selector
+  rows added).
+- **Code parity: 88.9%** = (implemented + equivalent-better +
+  0.5×partial) / code-owned rows (72). Manual/host/dropped rows
+  are excluded from the denominator and are not deletion blockers.
+- Live tiers: fixture-only 47, guest-live-pending 14,
+  login-manual-pending 9, fail-closed 4, not-applicable 10.
   **Live proof in this crate: still 0 sites `live_verified`** —
   wave 18 is fixture proof only; no browser was launched and no
   live turn is claimed.
@@ -126,7 +145,7 @@ New module `crates/website/src/depth.rs` (+ `lib.rs` wiring,
 | cli | bugs export [--json] | bug-monitor.mjs exportBugMonitor | depth::export_bugs_to_file atomic private write of sanitized summary | ops wave17 bug test | Implemented | FixtureOnly | Code |
 | cli | connect <site> (browser/guest) | connection-command.mjs, runtime authorize | ops::parse_cli/connect args; one_browser::connect_site | ops/one_browser tests | Partial | GuestLivePending | Code |
 | cli | connect --google (manual Path 1) | connection-command.mjs | ops parse only; manual sign-in never automated | ops wave17 cli test | Partial | LoginManualPending | AliManual |
-| cli | connect --cookies (own-site Path 2) | cookies.mjs, connection-command.mjs | accounts::validate_cookie_import (validation only, deprecated flow) | accounts cookie tests | Partial | LoginManualPending | AliManual |
+| cli | connect --cookies (own-site Path 2) DROPPED-BY-DESIGN | cookies.mjs, connection-command.mjs | dropped: cookie paste never worked, stealable credential; stronger equivalent = signed-in tab in the one already-open browser | accounts cookie tests | RejectedByDesign | NotApplicable | ByDesign |
 | cli | accounts list\|add\|rename\|enable\|disable\|set-active | accounts-cli.mjs, account-management.mjs | accounts::AccountStore + ops::parse_cli | accounts/ops tests | Implemented | FixtureOnly | Code |
 | cli | accounts remove --confirm --keep/--delete-profile | accounts-cli.mjs | ops parse + depth::account_profile_disposition marker-proved delete/keep | ops wave17 cli test | Implemented | FixtureOnly | Code |
 | cli | inspect <site> (selector mapping) | bin/inspect-controls.mjs | snapshot/browser-use perception + depth::InspectSession read-only loop (no act step) | snapshot tests | Implemented | FixtureOnly | Code |
@@ -195,6 +214,8 @@ New module `crates/website/src/depth.rs` (+ `lib.rs` wiring,
 | policy | CAPTCHA solving / login automation / fake accounts | README CAPTCHA behaviour | detect + human pause only | accounts/one_browser tests | RejectedByDesign | NotApplicable | ByDesign |
 | policy | Google cookie transplant | cookies.mjs | accounts validation refuses Google cookies | accounts cookie tests | RejectedByDesign | NotApplicable | ByDesign |
 | policy | automatic retry/failover/model substitution | README deliberate limits | exactly-once refusal paths | lib/drivers tests | RejectedByDesign | NotApplicable | ByDesign |
+| policy | second/fresh browser per site DROPPED-BY-DESIGN | early MaxRouter launch paths | dropped: second browser broke signed-in sites; stronger equivalent = one already-open browser, persistent tab per site, companion endpoint | one_browser/companion tests | RejectedByDesign | NotApplicable | ByDesign |
+| policy | guessed selectors for unmapped sites DROPPED-BY-DESIGN | candidate maps | dropped: wrong-control risk; stronger equivalent = candidate evidence + fail-closed dispatch + read-only snapshot | maps candidate tests | RejectedByDesign | NotApplicable | ByDesign |
 
 ## Remaining live proof (Ali's machine, one browser)
 

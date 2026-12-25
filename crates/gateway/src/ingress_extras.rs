@@ -47,9 +47,9 @@ pub fn provider_presets() -> Value {
         ("minimax", "MiniMax", "Direct", "openai", "https://api.minimax.io/v1", "bearer", false, "supported"),
         ("qwen-intl", "Qwen / Model Studio International", "Direct", "openai", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "bearer", false, "supported"),
         ("qwen-us", "Qwen / Model Studio US", "Direct", "openai", "https://dashscope-us.aliyuncs.com/compatible-mode/v1", "bearer", false, "supported"),
-        ("perplexity", "Perplexity", "Search", "openai", "https://api.perplexity.ai", "bearer", false, "supported"),
+        ("perplexity", "Perplexity", "Search", "openai", "https://api.perplexity.ai/chat/completions", "bearer", false, "supported"),
         ("huggingface", "Hugging Face Inference Providers", "Gateway", "openai", "https://router.huggingface.co/v1", "bearer", false, "supported"),
-        ("github-models", "GitHub Models", "Gateway", "openai", "https://models.github.ai/inference", "bearer", false, "partial"),
+        ("github-models", "GitHub Models", "Gateway", "openai", "https://models.github.ai/inference/chat/completions", "bearer", false, "partial"),
         ("chat2api", "Chat2API", "Local bridge", "openai", "http://127.0.0.1:5000/v1", "bearer", true, "supported"),
         ("ollama", "Ollama", "Local", "ollama", "http://127.0.0.1:11434", "none", true, "supported"),
         ("lmstudio", "LM Studio", "Local", "openai", "http://127.0.0.1:1234/v1", "none", true, "supported"),
@@ -67,7 +67,7 @@ pub fn provider_presets() -> Value {
         ("friendli", "FriendliAI", "Gateway", "openai", "https://api.friendli.ai/serverless/v1", "bearer", false, "supported"),
         ("featherless", "Featherless AI", "Gateway", "openai", "https://api.featherless.ai/v1", "bearer", false, "supported"),
         ("cloudflare-workers-ai", "Cloudflare Workers AI", "Cloud", "openai", "https://api.cloudflare.com/client/v4/accounts/YOUR-ACCOUNT/ai/v1", "bearer", false, "partial"),
-        ("databricks", "Databricks Model Serving", "Cloud", "openai", "https://YOUR-WORKSPACE.cloud.databricks.com/serving-endpoints", "bearer", false, "partial"),
+        ("databricks", "Databricks Model Serving", "Cloud", "openai", "https://YOUR-WORKSPACE.cloud.databricks.com/serving-endpoints/chat/completions", "bearer", false, "partial"),
         ("ai21", "AI21 Labs", "Direct", "openai", "https://api.ai21.com/studio/v1", "bearer", false, "partial"),
         ("voyage-ai", "Voyage AI", "Direct", "openai", "https://api.voyageai.com/v1", "bearer", false, "partial"),
         ("jina", "Jina AI", "Direct", "openai", "https://api.jina.ai/v1", "bearer", false, "partial"),
@@ -78,10 +78,19 @@ pub fn provider_presets() -> Value {
     let data: Vec<Value> = ROWS
         .iter()
         .map(|(id, name, cat, kind, base, auth, local, status)| {
+            // Wave 20 dropped-by-design: Voyage/Jina have no chat
+            // surface; claiming them as chat providers was
+            // meaningless/harmful (every chat call would fail).
+            // The preset is retained only as an embeddings base —
+            // the compatible stronger equivalent — and says so.
+            let surface = match *id {
+                "voyage-ai" | "jina" => "embeddings",
+                _ => "chat",
+            };
             json!({
                 "id": id, "name": name, "category": cat, "kind": kind,
                 "base_url": base, "auth_mode": auth, "local": local,
-                "status": status,
+                "status": status, "surface": surface,
             })
         })
         .collect();

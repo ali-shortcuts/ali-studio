@@ -711,8 +711,11 @@ mod tests {
             c["native_rows"].as_u64().unwrap()
         );
         assert!(!n["native_filters"].as_array().unwrap().is_empty());
-        assert!(n["engine_filters"].as_array().unwrap()
-            .iter().any(|f| f == "loudnorm"));
+        // Wave 20: loudnorm + vidstabdetect are native equivalents
+        // (registry 64/64 native), no longer engine-only filters.
+        assert!(n["native_filters"].as_array().unwrap()
+            .iter().any(|f| f.as_str().map(|x| x.contains("loudnorm")).unwrap_or(false)),
+            "{n}");
         // Port parsing fails closed on typos.
         let args = |s: &str| vec!["unified".into(), "browser-use".into(),
                                   "probe".into(), s.into()];
@@ -1425,6 +1428,31 @@ fn strict_plan_nodes(raw: &Value) -> Result<Vec<PlanNode>, String> {
     Ok(nodes)
 }
 
+
+/// Wave 20: a video-making goal must produce a real video file or
+/// fail honestly — never complete on a research/verify/report plan
+/// with no artifact. Detection is deliberately narrow (a creation
+/// verb plus a video noun) so research-about-video goals keep the
+/// canonical plan.
+pub fn is_video_objective(objective: &str) -> bool {
+    let text = objective.to_ascii_lowercase();
+    let noun = ["video", "clip", "movie", "reel", "mp4"]
+        .iter().any(|w| text.contains(w));
+    let verb = ["make", "create", "produce", "render", "generate", "build"]
+        .iter().any(|w| text.contains(w));
+    noun && verb
+}
+
+fn video_plan_nodes(spec: &GoalSpec) -> Vec<PlanNode> {
+    canonical_plan(spec, vec![PlanNode::new(
+        "produce_video",
+        "Produce the video file with the native agent-video pipeline",
+        vec![],
+        Action::Task { instruction: format!(
+            "produce video file for goal: {}", spec.objective) },
+    )])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn goal_plan_json(data_dir: &Path, objective: &str,
                       workspace: Option<&str>, acceptance: &[String],
@@ -1448,8 +1476,10 @@ pub fn goal_plan_json(data_dir: &Path, objective: &str,
             "note": "proposal only; supply typed nodes or a connected model to execute",
         })).collect())
         .unwrap_or_default();
+    let video_goal = nodes.is_none() && is_video_objective(objective);
     let nodes = match nodes {
         Some(raw) => strict_plan_nodes(raw)?,
+        None if video_goal => video_plan_nodes(&spec),
         None => canonical_plan(&spec, Vec::new()),
     };
     let levels = plan_levels(&nodes)?;
@@ -1463,6 +1493,7 @@ pub fn goal_plan_json(data_dir: &Path, objective: &str,
         "status": "planned",
         "created_ms": now_ms_u64(), "updated_ms": now_ms_u64(),
         "acceptance": acceptance, "approved": [],
+        "kind": if video_goal { "video" } else { "general" },
         "pending_approvals": [], "schedule": Value::Null,
         "plan": serde_json::to_value(&nodes).unwrap_or(json!([])),
         "report": Value::Null,
@@ -1631,6 +1662,85 @@ pub fn goal_run_json(data_dir: &Path, id: &str, approved: &[String],
                 "sensitive_review_paused",
                 "side-effect nodes await sensitive review approval");
         }
+    }
+    // Wave 20 video goals: execute the real agent-video pipeline.
+    // Completion requires a verified non-empty MP4 on disk; any
+    // failure is status=failed with the exact error, never a
+    // completed goal with no file.
+    let is_video_goal = goal["kind"].as_str() == Some("video")
+        || nodes.iter().any(|n| n.id == "produce_video");
+    if is_video_goal {
+        if !approved_set.contains("produce_video") {
+            return paused_reply(&mut store, "paused_approval",
+                vec!["produce_video".to_string()],
+                "video_approval_paused",
+                "producing the video file needs named approval of the produce_video node");
+        }
+        let workspace = goal["workspace"].as_str().unwrap_or(".").to_string();
+        let output_dir = PathBuf::from(&workspace)
+            .join("goal-video").join(id);
+        let mut req = unified_media::agent_video::AgentVideoRequest::new(
+            goal["objective"].as_str().unwrap_or("").to_string());
+        req.scene_count = Some(3);
+        req.target_duration_secs = Some(12.0);
+        let (new_status, report_json) =
+            match unified_media::agent_video::run_agent_video(&req, &output_dir) {
+                Ok(report) => {
+                    let path = PathBuf::from(&report.video_path);
+                    let bytes = std::fs::metadata(&path)
+                        .map(|m| m.len()).unwrap_or(0);
+                    if report.ok && bytes > 0 && bytes == report.video_bytes {
+                        ("completed", json!({
+                            "ok": true, "kind": "video",
+                            "video_path": report.video_path,
+                            "video_bytes": bytes,
+                            "video_sha256": report.video_sha256,
+                            "duration_secs": report.duration_secs,
+                            "width": report.width, "height": report.height,
+                            "qc": serde_json::to_value(&report.qc)
+                                .unwrap_or(json!({})),
+                            "honesty": report.honesty,
+                        }))
+                    } else {
+                        ("failed", json!({
+                            "ok": false, "kind": "video",
+                            "error": "agent-video finished without a verified non-empty MP4",
+                            "video_path": report.video_path,
+                            "video_bytes": bytes,
+                        }))
+                    }
+                }
+                Err(e) => ("failed", json!({
+                    "ok": false, "kind": "video",
+                    "error": e,
+                    "video_path": Value::Null,
+                    "note": "no video file was produced; the goal is failed, not completed",
+                })),
+            };
+        {
+            let goal = find_goal_mut(&mut store, id)?;
+            goal["status"] = json!(new_status);
+            goal["approved"] = json!(approved_set.iter().collect::<Vec<_>>());
+            goal["pending_approvals"] = json!([]);
+            goal["report"] = report_json.clone();
+            goal["updated_ms"] = json!(now_ms_u64());
+        }
+        let used = store["usage"]["actions_used"].as_u64().unwrap_or(0) + 1;
+        store["usage"]["actions_used"] = json!(used);
+        timeline_push(&mut store, surface, "goal_video_finished", Some(id),
+                      &format!("status={new_status}"));
+        save_store(data_dir, &store)?;
+        let goal = store["goals"].as_array()
+            .and_then(|g| g.iter().find(|g| g["id"] == id).cloned())
+            .unwrap_or(json!({}));
+        return Ok(json!({
+            "goal": goal_summary(&goal), "executed": true,
+            "execution_mode": mode,
+            "report": report_json,
+            "overlay": overlay_cards(&settings, &steps),
+            "cards": goal_cards(&settings, &goal),
+            "budget": budget_state(&store),
+        }));
     }
     let workspace = goal["workspace"].as_str().unwrap_or(".").to_string();
     let mut spec = GoalSpec::intake(
@@ -3255,5 +3365,31 @@ mod wave19_tests {
             assert_eq!(augment_completion_script(shell, &script), script,
                 "{shell} not idempotent");
         }
+    }
+
+    #[test]
+    fn wave20_video_goal_plan_and_approval_pause() {
+        assert!(is_video_objective("make a video about Kabul bakery"));
+        assert!(is_video_objective("create a short clip for the shop"));
+        assert!(!is_video_objective("research video codecs"));
+        assert!(!is_video_objective("build the report totals"));
+        let dir = temp_dir("video-goal");
+        let workspace = dir.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let plan = goal_plan_json(&dir, "make a video about Kabul bakery",
+            Some(workspace.to_str().unwrap()), &[], None).unwrap();
+        let id = plan["goal"]["id"].as_str().unwrap().to_string();
+        let kinds: Vec<&str> = plan["plan"].as_array().unwrap().iter()
+            .map(|n| n["id"].as_str().unwrap()).collect();
+        assert!(kinds.contains(&"produce_video"), "{plan}");
+        // Guide executes nothing; do without approval pauses and
+        // produces no file (never a fake completion).
+        let guided = goal_run_json(&dir, &id, &[], None, false, "test").unwrap();
+        assert_eq!(guided["executed"], json!(false));
+        let paused = goal_run_json(&dir, &id, &[], Some("do"), false, "test")
+            .unwrap();
+        assert_ne!(paused["goal"]["status"], json!("completed"), "{paused}");
+        assert!(!workspace.join("goal-video").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

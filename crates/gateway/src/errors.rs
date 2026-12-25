@@ -387,81 +387,383 @@ impl std::error::Error for GatewayError {}
 // ---------------------------------------------------------------------------
 // Upstream error-body parsing + cross-shape translation
 //
-// `from_upstream_status` classifies by status alone and the HTTP layer
-// passed it a truncated raw payload, so an upstream's structured
-// message/param/code were buried in a JSON blob. These parsers read
-// either wire shape, keep the useful fields (sanitized), and still
-// classify by status — an upstream 401 stays a gateway 502, etc.
+// `from_upstream_status` classifies by status alone. The parsers
+// below read every real provider shape (wave 20 live no-key
+// probes), keep the useful fields (sanitized), and classify
+// semantically first — a credential fault is a gateway 502 +
+// rotation whatever status carried it — falling back to status.
 // ---------------------------------------------------------------------------
+
+/// Structured fields lifted from any real provider error shape
+/// (wave 20, live no-key probes + documented shapes). Providers do
+/// not share one shape: OpenAI/Azure/OpenRouter nest under `error`
+/// (code may be numeric), Anthropic/OpenCode-Go wrap
+/// `{type:"error",error:{type,message}}`, Google adds
+/// `error.status` + `error.details[].reason`, Ollama/xAI/Baseten use
+/// a string `error`, Cerebras/Novita/Bedrock answer top-level
+/// `message`/`Message`/`__type`/`reason`, and Mistral/AI21/Jina/
+/// Replicate answer FastAPI/RFC-9457 `detail` (+`title`/`code`).
+/// Extracting only the OpenAI nest buried the rest in a raw JSON
+/// blob and, worse, status-only classification blamed the caller
+/// for gateway credential faults that arrive as HTTP 400
+/// (Gemini `API_KEY_INVALID`, AI21 missing-auth) or masked quota /
+/// context / server faults behind generic 400/429.
+#[derive(Default)]
+struct UpstreamFields {
+    message: Option<String>,
+    param: Option<String>,
+    /// String machine code (`error.code`, top-level `code`/`reason`).
+    code: Option<String>,
+    /// `error.type` / top-level `type` / Bedrock `__type` tail.
+    err_type: Option<String>,
+    /// Google canonical status (`error.status`).
+    google_status: Option<String>,
+    /// Google `details[].reason` values / Bedrock exception name.
+    reasons: Vec<String>,
+    /// Google `details[]` RetryInfo `retryDelay` seconds.
+    retry_delay_secs: Option<u64>,
+}
+
+fn str_field(v: &Value, key: &str) -> Option<String> {
+    v[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// Bedrock `__type` / `x-amzn-errortype` values look like
+/// `com.amazonaws...#AccessDeniedException` or
+/// `AccessDeniedException:http://internal.amazon.com/...`.
+fn exception_tail(raw: &str) -> String {
+    let tail = raw.rsplit('#').next().unwrap_or(raw);
+    tail.split(':').next().unwrap_or(tail).trim().to_string()
+}
+
+fn extract_fields(v: &Value) -> UpstreamFields {
+    let mut f = UpstreamFields::default();
+    let err = &v["error"];
+    if err.is_object() {
+        f.message = str_field(err, "message");
+        f.param = str_field(err, "param");
+        f.code = str_field(err, "code");
+        f.err_type = str_field(err, "type");
+        f.google_status = str_field(err, "status");
+        if let Some(details) = err["details"].as_array() {
+            for d in details {
+                if let Some(r) = str_field(d, "reason") {
+                    f.reasons.push(r);
+                }
+                if let Some(delay) = str_field(d, "retryDelay") {
+                    // Google duration form: "30s" / "1.5s".
+                    let secs: f64 = delay.trim_end_matches('s').parse().unwrap_or(0.0);
+                    if secs > 0.0 {
+                        f.retry_delay_secs = Some((secs.ceil() as u64).max(1));
+                    }
+                }
+            }
+        }
+    } else if err.is_string() {
+        f.message = str_field(v, "error");
+    }
+    // Top-level shapes (Cerebras, Novita, Bedrock, xAI, Jina).
+    if f.message.is_none() {
+        f.message = str_field(v, "message").or_else(|| str_field(v, "Message"));
+    }
+    if f.param.is_none() {
+        f.param = str_field(v, "param");
+    }
+    if f.code.is_none() {
+        f.code = str_field(v, "code").or_else(|| str_field(v, "reason"));
+    }
+    if f.err_type.is_none() {
+        f.err_type = str_field(v, "type").filter(|t| t != "error");
+    }
+    if let Some(t) = str_field(v, "__type") {
+        let tail = exception_tail(&t);
+        f.reasons.push(tail.clone());
+        if f.err_type.is_none() {
+            f.err_type = Some(tail);
+        }
+    }
+    // FastAPI / RFC 9457 `detail` (Mistral, AI21, Jina, Replicate,
+    // DeepInfra 404). `detail` may be a string or a list of
+    // validation rows with `msg`.
+    if f.message.is_none() {
+        f.message = str_field(v, "detail").or_else(|| {
+            v["detail"].as_array().and_then(|rows| {
+                rows.iter().find_map(|r| str_field(r, "msg").or_else(|| str_field(r, "message")))
+            })
+        });
+    }
+    if f.message.is_none() {
+        f.message = str_field(v, "title");
+    }
+    f
+}
+
+/// Semantic class from structured signals, independent of the HTTP
+/// status the provider chose to carry it on. `None` = fall back to
+/// status classification.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Semantic {
+    Auth,
+    Quota,
+    RateLimited,
+    Overloaded,
+    Server,
+    ContextTooLong,
+    ModelNotFound,
+    ContentPolicy,
+    Timeout,
+    Conflict,
+    Invalid,
+}
+
+fn semantic_class(status: u16, f: &UpstreamFields) -> Option<Semantic> {
+    let mut tokens: Vec<String> = Vec::new();
+    for t in [&f.code, &f.err_type, &f.google_status] {
+        if let Some(t) = t {
+            tokens.push(t.to_ascii_lowercase());
+        }
+    }
+    for r in &f.reasons {
+        tokens.push(r.to_ascii_lowercase());
+    }
+    let has = |names: &[&str]| tokens.iter().any(|t| names.contains(&t.as_str()));
+    let msg = f.message.as_deref().unwrap_or("").to_ascii_lowercase();
+
+    // Quota before rate: OpenAI carries insufficient_quota on 429,
+    // but retrying the same credential cannot succeed.
+    if has(&["insufficient_quota", "quota_exceeded", "billing_hard_limit_reached",
+             "insufficient_balance", "payment_required"]) {
+        return Some(Semantic::Quota);
+    }
+    if has(&["context_length_exceeded", "context_window_exceeded",
+             "max_context_length_exceeded", "prompt_too_long",
+             "input_too_long", "request_too_large_for_model"])
+        || msg.contains("prompt is too long")
+        || msg.contains("maximum context length")
+        || msg.contains("context length exceeded")
+    {
+        return Some(Semantic::ContextTooLong);
+    }
+    if has(&["content_filter", "content_policy_violation", "content_policy",
+             "moderation_blocked", "safety_blocked", "responsibleaipolicyviolation"]) {
+        return Some(Semantic::ContentPolicy);
+    }
+    // Credential/config faults are the gateway's problem (502 +
+    // rotate), whatever status carried them — Gemini reports a bad
+    // key as 400 API_KEY_INVALID, AI21 missing auth as 400 detail,
+    // Novita invalid key as 403 INVALID_API_KEY, Bedrock missing
+    // SigV4 as 403 AccessDeniedException.
+    if has(&["invalid_api_key", "incorrect_api_key_error", "authentication_error",
+             "unauthenticated", "api_key_invalid", "access_denied",
+             "credentials_missing", "auth_missing_api_key", "wrong_api_key",
+             "missing_api_key", "unauthorized", "accessdeniedexception",
+             "unrecognizedclientexception", "invalidclienttokenid",
+             "signaturedoesnotmatch", "authfailure", "invalidsignatureexception",
+             "expiredtokenexception", "permission_denied", "permissiondenied"])
+        || tokens.iter().any(|t| t.starts_with("unauthenticated:"))
+        || msg.contains("api key not valid")
+        || msg.contains("bad or missing authentication")
+        || msg.contains("authorization header is missing")
+    {
+        // A 403 PERMISSION_DENIED on a *valid* credential can also be
+        // model entitlement; rotating first is still safe (the
+        // entitlement path is detected separately in the failover
+        // loop) and never blames the caller.
+        return Some(Semantic::Auth);
+    }
+    if has(&["model_not_found", "deploymentnotfound", "modelnotfound",
+             "resourcenotfoundexception", "not_found", "notfound"])
+        && (status == 404 || status == 400)
+    {
+        return Some(Semantic::ModelNotFound);
+    }
+    if has(&["rate_limit_error", "rate_limit_exceeded", "resource_exhausted",
+             "throttlingexception", "toomanyrequestsexception",
+             "too_many_requests", "rate_limited"]) {
+        return Some(Semantic::RateLimited);
+    }
+    if has(&["overloaded_error", "overloaded", "unavailable",
+             "serviceunavailableexception", "modelstreamerrorexception"]) {
+        return Some(Semantic::Overloaded);
+    }
+    if has(&["server_error", "api_error", "internal", "internalserverexception",
+             "internal_error", "upstream_error"])
+        && status < 500
+    {
+        // e.g. OpenCode Console: HTTP 400 {type:"server_error",
+        // "Model is unavailable"} — a provider fault, not the
+        // caller's malformed request; fail over, do not return 400.
+        return Some(Semantic::Server);
+    }
+    if has(&["deadline_exceeded", "timeout", "requesttimeoutexception"]) {
+        return Some(Semantic::Timeout);
+    }
+    if has(&["already_exists", "conflict", "conflictexception"]) {
+        return Some(Semantic::Conflict);
+    }
+    if has(&["validationexception", "invalid_argument", "invalid_request_error",
+             "invalid_request", "failed_precondition", "missingsessionid"]) {
+        // Only trust an invalid-request token on 400/422: OpenAI
+        // carries a missing-key 401 as type invalid_request_error,
+        // and on 5xx the status is the stronger signal.
+        if matches!(status, 400 | 422) {
+            return Some(Semantic::Invalid);
+        }
+    }
+    None
+}
+
+fn safe_code(raw: &str) -> Option<String> {
+    // Machine tokens only: anything outside the safe charset (or
+    // that sanitizing had to redact) is dropped so an
+    // upstream-echoed secret / log-injection payload cannot ride
+    // the code field. `:` is allowed (xAI `unauthenticated:…`).
+    let ok = raw.len() <= 128
+        && raw.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        && sanitize_message(raw) == raw;
+    ok.then(|| raw.to_string())
+}
 
 impl GatewayError {
     /// Parse an OpenAI error body (`{"error":{message,type,param,code}}`).
     pub fn from_openai_json(status: u16, v: &Value) -> Self {
-        let err = &v["error"];
-        let mut e = Self::from_upstream_status(
-            status, err["message"].as_str().unwrap_or("upstream error"));
-        // Structured message is already client-shaped: keep it verbatim
-        // (sanitized), without the "upstream <status>:" prefix.
-        if let Some(m) = err["message"].as_str().filter(|m| !m.is_empty()) {
-            e.message = sanitize_message(m);
+        Self::from_upstream_value(status, v, None, None)
+    }
+
+    /// Parse an Anthropic error body (`{"type":"error","error":{...}}`).
+    pub fn from_anthropic_json(status: u16, v: &Value) -> Self {
+        Self::from_upstream_value(status, v, None, None)
+    }
+
+    fn from_upstream_value(
+        status: u16,
+        v: &Value,
+        retry_after_secs: Option<u64>,
+        errortype_header: Option<&str>,
+    ) -> Self {
+        let mut f = extract_fields(v);
+        if let Some(h) = errortype_header {
+            let tail = exception_tail(h);
+            if !tail.is_empty() && !f.reasons.contains(&tail) {
+                f.reasons.push(tail);
+            }
         }
-        if let Some(p) = err["param"].as_str().filter(|s| !s.is_empty()) {
-            // Upstream-controlled: scrub + bound before it reaches a
-            // client, a log line, or the monitor (CRLF / secret echo).
+        let message = f.message.clone().unwrap_or_else(|| "upstream error".into());
+        let mut e = match semantic_class(status, &f) {
+            Some(Semantic::Auth) => {
+                Self::upstream(sanitize_message(&message)).with_code("upstream_auth")
+            }
+            Some(Semantic::Quota) => {
+                let mut e = Self::quota_exceeded("upstream provider", retry_after_secs);
+                e.message = sanitize_message(&message);
+                e
+            }
+            Some(Semantic::RateLimited) => {
+                let mut e = Self::rate_limited(
+                    "upstream provider",
+                    retry_after_secs.or(f.retry_delay_secs).unwrap_or(5),
+                );
+                e.message = sanitize_message(&message);
+                e
+            }
+            Some(Semantic::Overloaded) => {
+                Self::overloaded(sanitize_message(&message),
+                                 retry_after_secs.or(f.retry_delay_secs).unwrap_or(5))
+            }
+            Some(Semantic::Server) => {
+                Self::upstream(sanitize_message(&message)).with_code("upstream_server_error")
+            }
+            Some(Semantic::ContextTooLong) => {
+                Self::context_too_long("messages", sanitize_message(&message))
+            }
+            Some(Semantic::ModelNotFound) => {
+                let mut e = Self::new(ErrorKind::ModelNotFound, sanitize_message(&message));
+                e.code = Some("model_not_found".into());
+                e.param = Some("model".into());
+                e
+            }
+            Some(Semantic::ContentPolicy) => {
+                let mut e = Self::new(ErrorKind::InvalidRequest, sanitize_message(&message));
+                e.code = Some("content_filter".into());
+                e
+            }
+            Some(Semantic::Timeout) => Self::timeout(sanitize_message(&message)),
+            Some(Semantic::Conflict) => Self::conflict(sanitize_message(&message)),
+            Some(Semantic::Invalid) => {
+                Self::new(ErrorKind::InvalidRequest, sanitize_message(&message))
+            }
+            None => {
+                let mut e = Self::from_upstream_status(status, &message);
+                // Structured message is already client-shaped: keep
+                // it without the "upstream <status>:" prefix.
+                if f.message.is_some() {
+                    e.message = sanitize_message(&message);
+                }
+                e
+            }
+        };
+        if let Some(p) = &f.param {
             let p: String = sanitize_message(p).chars().take(128).collect();
             if !p.is_empty() {
                 e.param = Some(p);
             }
         }
-        // Preserve the upstream code unless classification overrode it
-        // for gateway semantics (upstream_auth etc.).
+        // Preserve the upstream code unless gateway semantics already
+        // assigned one (upstream_auth, insufficient_quota, …).
         if e.code.is_none() {
-            if let Some(c) = err["code"].as_str().filter(|s| !s.is_empty()) {
-                // Codes are machine tokens: anything outside the safe
-                // charset (or that sanitizing had to redact) is dropped
-                // so the classified default code stands instead of an
-                // upstream-echoed secret or log-injection payload.
-                let safe = c.len() <= 128
-                    && c.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-                    && sanitize_message(c) == c;
-                if safe {
-                    e.code = Some(c.to_string());
+            if let Some(c) = f.code.as_deref().and_then(safe_code) {
+                e.code = Some(c);
+            }
+        }
+        if let Some(secs) = retry_after_secs.filter(|s| *s > 0) {
+            if matches!(e.kind, ErrorKind::RateLimited | ErrorKind::Overloaded
+                        | ErrorKind::QuotaExceeded) {
+                e.retry_after_secs = Some(secs);
+            }
+        }
+        e
+    }
+
+    /// Parse an upstream error payload of any real provider shape
+    /// (or plain text), honouring a `Retry-After` value when the
+    /// transport captured one.
+    pub fn from_upstream_body(status: u16, body: &str, retry_after_secs: Option<u64>) -> Self {
+        Self::from_upstream_body_with_errortype(status, body, retry_after_secs, None)
+    }
+
+    /// [`Self::from_upstream_body`] plus the AWS
+    /// `x-amzn-errortype` response header, whose exception name is
+    /// sometimes the only structured signal Bedrock sends
+    /// (`{"Message":"Authorization header is missing"}`).
+    pub fn from_upstream_body_with_errortype(
+        status: u16,
+        body: &str,
+        retry_after_secs: Option<u64>,
+        errortype_header: Option<&str>,
+    ) -> Self {
+        let mut e = match serde_json::from_str::<Value>(body) {
+            Ok(v) if v.is_object() => {
+                Self::from_upstream_value(status, &v, retry_after_secs, errortype_header)
+            }
+            _ => {
+                let trimmed = body.trim_start();
+                if trimmed.starts_with('<') {
+                    // HTML error pages (Hugging Face router 401,
+                    // CDN/proxy faults) must not flood the client
+                    // with markup; status still classifies.
+                    let mut e = Self::from_upstream_status(status, "non-JSON error body");
+                    e.message = format!("upstream {status}: non-JSON error body");
+                    e
+                } else if trimmed.is_empty() {
+                    Self::from_upstream_status(status, "empty error body")
+                } else {
+                    Self::from_upstream_status(status, body)
                 }
             }
-        }
-        e
-    }
-
-    /// Parse an Anthropic error body (`{"type":"error","error":{...}}`).
-    pub fn from_anthropic_json(status: u16, v: &Value) -> Self {
-        let err = &v["error"];
-        let mut e = Self::from_upstream_status(
-            status, err["message"].as_str().unwrap_or("upstream error"));
-        if let Some(m) = err["message"].as_str().filter(|m| !m.is_empty()) {
-            e.message = sanitize_message(m);
-        }
-        // Anthropic overloaded is 529 even if a proxy flattened it to 503.
-        if err["type"].as_str() == Some("overloaded_error") && e.kind != ErrorKind::Overloaded {
-            e = Self::overloaded(e.message.clone(), e.retry_after_secs.unwrap_or(5));
-        }
-        e
-    }
-
-    /// Parse an upstream error payload of either shape (or plain text),
-    /// honouring a `Retry-After` value when the transport captured one.
-    pub fn from_upstream_body(status: u16, body: &str, retry_after_secs: Option<u64>) -> Self {
-        let mut e = match serde_json::from_str::<Value>(body) {
-            Ok(v) if v["type"].as_str() == Some("error") && v["error"].is_object() => {
-                Self::from_anthropic_json(status, &v)
-            }
-            Ok(v) if v["error"].is_object() => Self::from_openai_json(status, &v),
-            Ok(v) if v["error"].is_string() => {
-                Self::from_upstream_status(status, v["error"].as_str().unwrap_or("upstream error"))
-            }
-            _ => Self::from_upstream_status(status, body),
         };
         if let Some(secs) = retry_after_secs.filter(|s| *s > 0) {
-            if matches!(e.kind, ErrorKind::RateLimited | ErrorKind::Overloaded | ErrorKind::QuotaExceeded) {
+            if matches!(e.kind, ErrorKind::RateLimited | ErrorKind::Overloaded
+                        | ErrorKind::QuotaExceeded) {
                 e.retry_after_secs = Some(secs);
             }
         }

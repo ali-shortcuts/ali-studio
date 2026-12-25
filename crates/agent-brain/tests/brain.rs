@@ -934,3 +934,29 @@ fn wide_average_preference_buffer_redaction() {
         .expect("buffer gated learn");
     assert!(learner.evaluate(&data::held_out_set()).section_accuracy >= base - 0.021);
 }
+
+#[test]
+fn wave20_scenarios_and_held_out_v10_eval() {
+    // Brain eval on the frozen v10 held-out set (never trained on)
+    // plus the wave-20 video/code/research scenario routes with a
+    // trained brain. Thresholds are floors with margin under the
+    // wave-19 reported numbers, not tuned to this run.
+    let brain = trained_brain();
+    let v10 = data::held_out_v10_set();
+    assert!(!v10.is_empty());
+    let metrics = brain.evaluate(&v10);
+    assert!(metrics.section_accuracy >= 0.85,
+            "held_out_v10 section accuracy {:.4}", metrics.section_accuracy);
+    let reports = agent_brain::scenarios::evaluate_all(&brain);
+    assert_eq!(reports.len(), agent_brain::scenarios::SCENARIOS.len());
+    for report in &reports {
+        assert!(report.checks_passed(),
+                "scenario {} failed {:?} (section={} conf={:.3})",
+                report.scenario_id, report.failed_checks(),
+                report.section, report.confidence);
+    }
+    // Domains present: video, code, research.
+    for domain in ["video", "code", "research"] {
+        assert!(reports.iter().any(|r| r.domain == domain), "{domain}");
+    }
+}

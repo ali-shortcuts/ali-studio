@@ -68,6 +68,15 @@ const KNOWN_ENGINES: &[Known] = &[
     Known { name: "HandBrake CLI", binary: "handbrakecli", role: "video transcoding presets",
         licence: "GPL-2.0-or-later", used: false,
         note: "inventoried only; transcoding goes through FFmpeg plans" },
+    Known { name: "whisper.cpp", binary: "whisper-cli", role: "speech transcription (transcribe-cpp)",
+        licence: "MIT (code and Whisper model weights)", used: true,
+        note: "wave20: user-installed binary + user-supplied model, supervised subprocess, verified SRT; never downloaded/bundled; licence label id whisper-cpp" },
+    Known { name: "faster-whisper", binary: "faster-whisper-sidecar", role: "speech transcription (transcribe-fast)",
+        licence: "MIT (faster-whisper and CTranslate2; Whisper weights MIT)", used: true,
+        note: "wave20: user-installed sidecar + local CT2 model dir, supervised subprocess, verified SRT; never downloaded/bundled; licence label id faster-whisper" },
+    Known { name: "yt-dlp", binary: "yt-dlp", role: "media ingest (media crate)",
+        licence: "Unlicense source; standalone release binaries are GPLv3+ combined works", used: false,
+        note: "orchestrated by the media crate only, user-installed; never bundled; licence label id yt-dlp" },
     Known { name: "Remotion", binary: "remotion", role: "React/Node programmatic video rendering",
         licence: "custom Remotion licence; eligibility declaration required before any render",
         used: false,
@@ -316,9 +325,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inventory_marks_only_three_engines_used() {
+    fn inventory_marks_used_engines_and_licences() {
         let inv = engine_inventory();
-        assert_eq!(inv.len(), 10);
+        assert_eq!(inv.len(), 13);
         let remotion = inv.iter().find(|e| e.binary == "remotion").unwrap();
         assert!(!remotion.used_by_this_crate);
         assert!(remotion.note.contains("LICENCE-GATED"));
@@ -327,7 +336,7 @@ mod tests {
             .filter(|e| e.used_by_this_crate)
             .map(|e| e.binary.as_str())
             .collect();
-        assert_eq!(used, vec!["ffmpeg", "ffprobe", "blender"]);
+        assert_eq!(used, vec!["ffmpeg", "ffprobe", "blender", "whisper-cli", "faster-whisper-sidecar"]);
         assert!(inv.iter().all(|e| !e.licence.is_empty()));
     }
 
@@ -361,7 +370,7 @@ mod tests {
             c.native_rows + c.engine_driven_rows + c.engine_absent_unproven_rows
         );
         assert_eq!(c.engine_absent_unproven_rows, 1, "only Blender row unproven");
-        assert_eq!(c.engines_used_by_crate, 3);
+        assert_eq!(c.engines_used_by_crate, 5);
         assert!(c.roadmap_done_native >= 4 && c.roadmap_not_feasible >= 3);
         for entry in conversion_roadmap() {
             assert!(!entry.rationale.is_empty() && !entry.next_step.is_empty());

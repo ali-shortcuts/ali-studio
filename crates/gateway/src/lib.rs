@@ -814,6 +814,28 @@ impl AttemptError {
                entitlement_denied: false, latency_ms: 0.0 }
     }
     fn action(&self) -> FailoverAction {
+        // Entitlement denial beats semantic auth: the key is fine,
+        // the model is restricted — never rotate/cool credentials.
+        if self.entitlement_denied && self.upstream_status == Some(403) {
+            return FailoverAction::EntitlementDenied;
+        }
+        // Wave 20: semantic class beats raw status. Providers carry
+        // credential faults on 400 (Gemini API_KEY_INVALID, AI21
+        // missing auth) and server faults on 400 (OpenCode
+        // server_error); status-only classification returned those
+        // to the caller immediately, never rotating/failing over.
+        match self.error.effective_code() {
+            "upstream_auth" | "insufficient_quota" => {
+                return FailoverAction::RotateCredential;
+            }
+            "upstream_server_error" | "model_not_found" => {
+                return FailoverAction::NextProvider;
+            }
+            "context_length_exceeded" | "content_filter" => {
+                return FailoverAction::ReturnImmediately;
+            }
+            _ => {}
+        }
         match self.upstream_status {
             // Another provider may serve this model: routing
             // failover, not a malformed request.
@@ -5518,7 +5540,9 @@ impl Gateway {
         let (resp, upstream_protocol) =
             transport.map_err(|e| self.transport_error(e))?;
         if resp.status >= 400 {
-            return Err(self.status_error(resp.status, &resp.body, resp.retry_after_ms()));
+            return Err(self.status_error(
+                resp.status, &resp.body, resp.retry_after_ms(),
+                resp.header("x-amzn-errortype")));
         }
         let mut normalized_resp = self.parse_upstream_reply(kind, &resp)?;
         normalized_resp.tool_calls = name_map.restore_calls(&normalized_resp.tool_calls);
@@ -5849,6 +5873,7 @@ impl Gateway {
                 head.status,
                 &String::from_utf8_lossy(&payload),
                 head.retry_after_ms(),
+                head.header("x-amzn-errortype"),
             ));
         }
         // Peek the first body bytes before committing: this decides
@@ -6262,15 +6287,17 @@ impl Gateway {
         status: u16,
         payload: &str,
         retry_after_ms: Option<u64>,
+        errortype_header: Option<&str>,
     ) -> AttemptError {
         let lower = payload.to_ascii_lowercase();
         let entitlement_denied = status == 403
             && (lower.contains("entitlement") || lower.contains("not entitled"));
         AttemptError {
-            error: GatewayError::from_upstream_body(
+            error: GatewayError::from_upstream_body_with_errortype(
                 status,
                 payload,
                 retry_after_ms.map(|ms| ms.div_ceil(1000)),
+                errortype_header,
             ),
             upstream_status: Some(status),
             retry_after_ms,
@@ -8078,13 +8105,19 @@ impl Gateway {
                 self.upstream_headers(provider, kind, &secret, Some(&affinity_req));
             req_headers.retain(|(n, _)| !n.eq_ignore_ascii_case("content-type"));
             req_headers.push(("content-type".into(), content_type.to_string()));
+            // Root derivation mirrors chat_endpoint tolerance
+            // (wave 20): full-operation bases (.../chat/completions,
+            // Perplexity/GitHub) and versioned /openai roots
+            // (DeepInfra/Novita) must not get the media path
+            // appended after the operation or a doubled /v1.
             let base = provider.base_url.trim().trim_end_matches('/');
-            let url = if base.ends_with("/v1") {
-                format!("{base}{}", path.strip_prefix("/v1").unwrap_or(path))
-            } else if base.ends_with("/openai/v1")
-                && matches!(kind, providers::ProviderKind::OpenCodeConsole
+            let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+            let url = if matches!(kind, providers::ProviderKind::OpenCodeConsole
                     | providers::ProviderKind::OpenCodeGo)
+                && !base.ends_with("/openai/v1") && !base.ends_with("/openai")
             {
+                format!("{base}/openai{path}")
+            } else if base.ends_with("/v1") || base.ends_with("/openai") {
                 format!("{base}{}", path.strip_prefix("/v1").unwrap_or(path))
             } else {
                 format!("{base}{path}")
@@ -8103,7 +8136,22 @@ impl Gateway {
                 proxy.as_ref(), transport.as_ref().err().map(String::as_str));
             match transport {
                 Ok(resp) => {
-                    let retryable = resp.status == 429 || resp.status >= 500;
+                    // Wave 20: credential/quota/server faults fail
+                    // over too (a dead key on provider A must not
+                    // mask provider B), including semantic faults
+                    // carried on 400. Caller-caused 4xx still
+                    // returns verbatim passthrough.
+                    let classified = if resp.status >= 400 {
+                        Some(GatewayError::from_upstream_body_with_errortype(
+                            resp.status, &resp.body, resp.retry_after_secs(),
+                            resp.header("x-amzn-errortype")))
+                    } else { None };
+                    let retryable = resp.status == 429 || resp.status >= 500
+                        || matches!(resp.status, 401 | 402 | 403 | 404 | 408 | 409)
+                        || classified.as_ref().is_some_and(|e| matches!(
+                            e.effective_code(),
+                            "upstream_auth" | "insufficient_quota"
+                            | "upstream_server_error" | "model_not_found"));
                     let mut out_headers =
                         vec![("x-provider".into(), provider.id.clone())];
                     if let Some(retry) = resp.header("retry-after") {
@@ -8117,7 +8165,7 @@ impl Gateway {
                         status: resp.status,
                         content_type: resp.content_type()
                             .unwrap_or("application/json").to_string(),
-                        headers: out_headers,
+                        headers: out_headers.clone(),
                         body: resp.body.clone(),
                         body_bytes: if is_text { None } else { Some(resp.body_bytes.clone()) },
                     };
@@ -8134,7 +8182,22 @@ impl Gateway {
                         self.release_virtual_key(authorized);
                         return out;
                     }
-                    last = Some(out);
+                    // If every provider fails, a credential/quota
+                    // fault is reported as the gateway fault it is
+                    // (502 upstream_auth / 429 insufficient_quota),
+                    // never the provider's raw 401 blaming the
+                    // caller; other statuses keep verbatim
+                    // passthrough of the last provider reply.
+                    last = Some(match &classified {
+                        Some(e) if matches!(e.effective_code(),
+                            "upstream_auth" | "insufficient_quota"
+                            | "upstream_server_error") => {
+                            let mut r = GatewayResponse::error("openai", e);
+                            r.headers = out_headers;
+                            r
+                        }
+                        _ => out,
+                    });
                 }
                 Err(e) => {
                     last = Some(GatewayResponse::error(
@@ -8211,10 +8274,10 @@ impl Gateway {
     fn provider_models_call(
         &self,
         provider: &ProviderConfig,
-    ) -> Result<(u16, Vec<String>, f64), String> {
+    ) -> Result<(u16, Vec<String>, f64, &'static str, Option<String>), String> {
         let kind = providers::ProviderKind::parse(&provider.kind);
         if kind == providers::ProviderKind::Echo {
-            return Ok((200, provider.models.clone(), 0.0));
+            return Ok((200, provider.models.clone(), 0.0, "ok", None));
         }
         let url = providers::models_endpoint(kind, &provider.base_url)
             .ok_or_else(|| format!(
@@ -8245,14 +8308,35 @@ impl Gateway {
             proxy.as_ref(), transport.as_ref().err().map(String::as_str));
         let resp = transport?;
         let latency = started.elapsed().as_secs_f64() * 1000.0;
-        let models = if resp.status < 400 {
-            serde_json::from_str::<Value>(&resp.body)
-                .map(|v| wave18::parse_discovered_models(&v))
-                .unwrap_or_default()
+        // Wave 20 classification: a 2xx is not proof by itself —
+        // GitHub Models answers `200 OK` text/plain for wrong
+        // paths, which probe/discovery reported as ok with zero
+        // models. `ok` now requires a real models-list shape;
+        // error statuses carry the semantic classification
+        // (auth/rate_limited/quota/…) and a clean message.
+        let (models, classification, error) = if resp.status < 400 {
+            match serde_json::from_str::<Value>(&resp.body) {
+                Ok(v) if ["data", "models", "modelSummaries", "publisherModels"]
+                    .iter().any(|k| v[*k].is_array()) =>
+                {
+                    (wave18::parse_discovered_models(&v), "ok", None)
+                }
+                _ => (Vec::new(), "invalid_response", Some(format!(
+                    "models endpoint answered HTTP {} with a non-models body",
+                    resp.status))),
+            }
         } else {
-            Vec::new()
+            let e = GatewayError::from_upstream_body_with_errortype(
+                resp.status, &resp.body, resp.retry_after_secs(),
+                resp.header("x-amzn-errortype"));
+            let class = if e.effective_code() == "upstream_auth" {
+                "auth"
+            } else {
+                e.category()
+            };
+            (Vec::new(), class, Some(e.message.clone()))
         };
-        Ok((resp.status, models, latency))
+        Ok((resp.status, models, latency, classification, error))
     }
 
     /// Admin provider discovery: list upstream models, diff
@@ -8263,7 +8347,7 @@ impl Gateway {
             return Self::admin_error(format!("unknown provider id {provider_id}"));
         };
         match self.provider_models_call(&provider) {
-            Ok((status, models, latency)) => {
+            Ok((status, models, latency, classification, error)) => {
                 let configured = provider.models.clone();
                 let new_models: Vec<String> = models.iter()
                     .filter(|m| !configured.contains(m)).cloned().collect();
@@ -8278,7 +8362,9 @@ impl Gateway {
                 GatewayResponse::json(200, &json!({
                     "provider": provider_id,
                     "status": status,
-                    "ok": status < 400,
+                    "ok": classification == "ok",
+                    "classification": classification,
+                    "error": error,
                     "latency_ms": latency,
                     "models": models,
                     "configured_models": configured,
@@ -8304,15 +8390,18 @@ impl Gateway {
         let proxy = providers::models_endpoint(kind, &provider.base_url)
             .and_then(|url| self.resolve_proxy(provider_id, &url));
         match self.provider_models_call(&provider) {
-            Ok((status, models, latency)) => {
+            Ok((status, models, latency, classification, error)) => {
                 self.record_event("provider_probe", json!({
                     "provider": provider_id, "status": status,
-                    "ok": status < 400,
+                    "ok": classification == "ok",
+                    "classification": classification,
                 }));
                 GatewayResponse::json(200, &json!({
                     "provider": provider_id,
                     "kind": provider.kind,
-                    "ok": status < 400,
+                    "ok": classification == "ok",
+                    "classification": classification,
+                    "error": error,
                     "status": status,
                     "latency_ms": latency,
                     "models_count": models.len(),

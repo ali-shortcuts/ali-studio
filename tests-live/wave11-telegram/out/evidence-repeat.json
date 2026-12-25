@@ -1,0 +1,173 @@
+{
+  "analytics": {
+    "active_users": 3,
+    "channel_posts": 0,
+    "chat_id": -1001,
+    "edited_messages": 0,
+    "first_event_at": 1760000000,
+    "forwarded_messages": 0,
+    "join_requests": 1,
+    "joins": 1,
+    "last_event_at": 1760000050,
+    "leaves": 0,
+    "member_count": 0,
+    "messages": 4,
+    "messages_by_hour": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      4,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "messages_with_links": 0,
+    "top_talkers": [
+      [
+        42,
+        2
+      ],
+      [
+        50,
+        1
+      ],
+      [
+        99,
+        1
+      ]
+    ]
+  },
+  "automation_review_pending": [
+    {
+      "chat_id": -1001,
+      "created_at": 1760000000,
+      "id": 1,
+      "message_id": 12,
+      "proposed": null,
+      "rule_id": "spam-review",
+      "signal_codes": [
+        "MANY_LINKS",
+        "SHORTENER_LINK"
+      ],
+      "spam_score": 40,
+      "status": "pending",
+      "user_id": 50
+    },
+    {
+      "chat_id": -1001,
+      "created_at": 1760000000,
+      "id": 2,
+      "message_id": 13,
+      "proposed": null,
+      "rule_id": "spam-review",
+      "signal_codes": [
+        "SCAM_PHRASE",
+        "SCAM_PHRASE",
+        "SCAM_PHRASE",
+        "SCAM_PHRASE",
+        "SHORTENER_LINK"
+      ],
+      "spam_score": 100,
+      "status": "pending",
+      "user_id": 99
+    }
+  ],
+  "checks_passed": [
+    "repeat run: poll from persisted offset receives nothing",
+    "repeat run: offset unchanged",
+    "after restart poll receives nothing new",
+    "webhook wrong secret rejected (401)",
+    "webhook replay of scam update deduped",
+    "repeat run: webhook update deduped",
+    "analytics messages == 4 exactly once",
+    "analytics joins == 1, join_requests == 1",
+    "scam review queue pending == 1",
+    "automation review queue pending == 2",
+    "join requests pending == 1",
+    "stats processed == 6 exactly once",
+    "monitor ingest_update count matches processed updates",
+    "monitor duplicate + webhook-rejected events present",
+    "monitor carries no token, secret or message text",
+    "journal carries no token, secret or message text"
+  ],
+  "final_offset": 108,
+  "join_requests_pending": [
+    {
+      "at_unix": 1760000040,
+      "chat_id": -1001,
+      "update_id": 105,
+      "user_id": 60
+    }
+  ],
+  "mock_getupdates_offsets_seen": [
+    108,
+    108
+  ],
+  "monitor_operation_counts": {
+    "telegram_ingest_duplicate": 2,
+    "telegram_ingest_update": 0,
+    "telegram_join_request_queued": 0,
+    "telegram_scam_flag_raised": 0,
+    "telegram_webhook_rejected": 1
+  },
+  "poll_outcomes": [],
+  "real_telegram_proven": false,
+  "run": "repeat",
+  "scam_review_pending": [
+    {
+      "chat_id": -1001,
+      "flags": [
+        {
+          "rule": "guaranteed_profit",
+          "score": 40
+        },
+        {
+          "rule": "money_doubling",
+          "score": 40
+        },
+        {
+          "rule": "send_to_wallet",
+          "score": 30
+        },
+        {
+          "rule": "suspicious_link",
+          "score": 30
+        }
+      ],
+      "message_id": 13,
+      "reviewed_by": null,
+      "score": 100,
+      "sender_id": 99,
+      "state": "pending",
+      "timestamp_unix": 1760000030
+    }
+  ],
+  "start_offset": 108,
+  "stats": {
+    "automation_queued": 2,
+    "duplicates": 2,
+    "join_requests_queued": 1,
+    "poll_failures": 0,
+    "processed": 6,
+    "scam_flags": 1,
+    "stale": 0,
+    "webhook_rejected": 1
+  }
+}

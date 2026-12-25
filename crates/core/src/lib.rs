@@ -26,6 +26,28 @@ pub fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
+/// Restore the default SIGPIPE disposition (Unix).
+///
+/// Rust's runtime ignores SIGPIPE, so `println!` panics with
+/// "failed printing to stdout: Broken pipe" when a user pipes output
+/// into a closing consumer (`unified doctor --json | head`). A CLI
+/// must instead die quietly with SIGPIPE like other Unix tools.
+/// Call once, first thing in `main`. No-op on Windows.
+pub fn reset_sigpipe_to_default() {
+    #[cfg(unix)]
+    {
+        // SAFETY: `signal(2)` with SIG_DFL (0) for SIGPIPE (13 on
+        // Linux and macOS) is async-signal-safe and touches no Rust
+        // state; the declaration matches the C ABI.
+        unsafe extern "C" {
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        unsafe {
+            signal(13, 0);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub id: String,

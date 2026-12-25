@@ -459,3 +459,77 @@ them and around the editor/engine adapters:
   decision (Remotion), ali-studio lane (53 nested-spec schemas
   in the core catalogue; wave-18 exact-spec route covers the
   media surface).
+
+## Wave 20 lane H — remaining 2/179, native filters, bridge, licence labels
+
+Scope: `crates/media/**`, `crates/engines/**`, these docs. No
+ali-studio core, GitHub, main or dist changes.
+
+**Dropped-by-design rule (Ali, wave 20):** an original part that
+is incompatible, meaningless or harmful in the unified tool is
+dropped entirely, replaced by a compatible stronger equivalent,
+documented, and is **not a deletion blocker**. The media
+instances are registered in code
+(`crates/media/src/wave20.rs::dropped_by_design`, surfaced in
+`media_doctor()["wave20"]`): Remotion rendering (licence-gated;
+native motion equivalent), vid.stab GPL filter code (native
+trajectory equivalent), FFmpeg loudnorm exact processing (native
+BS.1770-style equivalent, ffmpeg as reference meter only),
+bundled/downloaded Whisper weights and binaries (user-installed
+engine + validated model), launching external editors (native
+documents + roundtrip proof), Python sidecars for
+caption/loudness/scene/silence (native Rust), yt-dlp bundling and
+cookies/DRM ingest options (user-installed orchestration,
+refusals kept).
+
+- **Remaining 2/179 execute for real.** `transcribe-cpp` /
+  `transcribe-fast` flat-arg dispatch now routes through the
+  engines bridge: wave-19 detect/validate/plan + wave-20
+  supervised execution (argv only, timeout+kill, bounded capture,
+  stale-SRT guard) + verified SRT (exists, non-empty, parses,
+  cue count/timing in the report). `execute_real=true` — refused
+  by the ali-studio arm — now runs when engine+model validate;
+  `execute_real=false` keeps plan-only. Without an engine/model
+  the result is the structured fail-closed refusal plus the
+  labelled VAD fallback; dialogue is never invented and nothing
+  is downloaded/bundled. Real-output headline: **179/179 tools
+  have a real-output path**; the 2 transcribe tools' path needs
+  the user-installed engine+model on that machine (proven here
+  with the wave-6 user-local toolchains, see
+  `evidence/wave20-media/`), fa/ps quality and word timing remain
+  UNPROVEN until measured on real fa/ps speech.
+- **Contract join (disjoint fix 1):** the wave-19 faster-whisper
+  plan argv was positional, but the real sidecar contract
+  (ali-studio `faster_whisper.rs`) is
+  `--model/--wav/--out segments.json [--lang]`; execution now
+  adapts to the real contract, runs a `.py` sidecar under
+  `ALI_STUDIO_FW_PYTHON`/sibling venv/python3, renders SRT
+  natively from segments JSON, and extracts 16 kHz mono WAV via
+  the labelled ffmpeg subprocess when the input is not already
+  that shape (both engines).
+- **Native filters 62/64 -> 64/64.** `loudnorm` (BS.1770-style
+  gated measure, peak-safe linear gain, dynamic frame-gain when
+  linear cannot reach target and `linear=false`, `measured_*`
+  second-pass honoured in graph execution) and `vidstabdetect`
+  (block-matching translation trajectory, smoothed correction
+  transforms, `result=path` writes our documented text format —
+  deliberately not vid.stab `.trf`) execute in
+  `native_graph` and as media file tools `loudnorm-native` /
+  `vidstab-detect`. Both labelled equivalents; rotation/
+  rolling-shutter and exact R128 remain labelled engine work.
+- **Bridge + licence labels (disjoint fix 2):** one licence-label
+  registry (`engines::wave20::licence_labels`, 10 labels:
+  ffmpeg/ffprobe/blender/whisper-cpp/faster-whisper/yt-dlp/
+  remotion/vidstab/loudnorm-filter/kokoro) is the single source;
+  `license.rs` notes and the engine inventory (now 13 known,
+  whisper/faster/yt-dlp added with licence text) derive from /
+  align with it, and `bridge_manifest()` joins catalogue names
+  to their real route + execution label + licence label id.
+  Both surface in `media_doctor()["wave20"]` with the
+  dropped-by-design registry and the 64/64 filter split.
+- Evidence: `evidence/wave20-media/` (runner
+  `crates/media/src/bin/wave20_media_evidence.rs`): both
+  transcribe SRTs from the wave-6 speech fixture, loudnorm WAV
+  with before/after LUFS, vidstab transforms from jittered
+  frames, doctor JSON. Tests: engines wave20 + media wave20
+  targeted (see lane report for counts).

@@ -320,6 +320,9 @@ fn print_command_output(stdout: &str, stderr: &str) {
 }
 
 fn main() {
+    // Die quietly on SIGPIPE (`unified doctor --json | head`) instead
+    // of panicking in println! on a broken pipe.
+    unified_core::reset_sigpipe_to_default();
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help").to_string();
     // Bare help is read-only and lazy: it creates no data dir, bug file
@@ -1507,7 +1510,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// `website_snapshot` tool definition (wave 7 lane E snapshot, wired
-/// here in wave 8). It is not one of mcp_hygiene's 18 core tools, so
+/// here in wave 8). It is not one of mcp_hygiene's 19 core tools, so
 /// main.rs owns its definition and profile gate: listed and callable
 /// in the `website` and `all` profiles (next to `website_chat`), and
 /// present in the search catalogue so meta-tool search/describe find
@@ -1765,7 +1768,7 @@ fn mcp_tool_taxonomy(name: &str) -> (Section, EventKind) {
         "orchestration_verify" => (Section::Orchestration, EventKind::Tool),
         "memory_remember" | "memory_recall" => (Section::Orchestration, EventKind::Storage),
         "news_parse" | "news_fetch" => (Section::News, EventKind::News),
-        "scanner_scan" => (Section::Scanner, EventKind::Scanner),
+        "scanner_scan" | "scanner_apk" => (Section::Scanner, EventKind::Scanner),
         "media_doctor" | "media_tools" | "engines_status"
         | "ffmpeg_native_status" => (Section::Media, EventKind::Media),
         "skills_search" => (Section::Core, EventKind::Discovery),
@@ -1991,6 +1994,15 @@ fn mcp_dispatch(
                     .map(|r| serde_json::to_value(r).unwrap())
             }
         }
+        "scanner_apk" => {
+            let path = a["path"].as_str().unwrap_or("");
+            if path.trim().is_empty() {
+                return Err("invalid arguments for scanner_apk: missing required 'path'".into());
+            }
+            unified_scanner::apk::analyze_apk_path(std::path::Path::new(path))
+                .and_then(|r| serde_json::to_value(&r)
+                    .map_err(|e| format!("apk report serialize failed: {e}")))
+        }
         "media_doctor" => Ok(unified_media::media_doctor()),
         "media_tools" => Ok(unified_media::media_tools_catalogue()),
         // Wave 15: skills/brain/agent/engines were CLI/web-only;
@@ -2060,7 +2072,7 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
     let bug_monitor_path = app.as_ref().map(|a| a.bug_monitor_path.clone())
         .unwrap_or_else(|| fallback.bug_monitor_path.display().to_string());
     let cdp_port = app.as_ref().map(|a| a.cdp_port).unwrap_or(9222);
-    // Search catalogue built once: 18 core + website_snapshot + the
+    // Search catalogue built once: 19 core + website_snapshot + the
     // 179 media tools (deferred behind the meta-tools, never listed).
     let media_tools: Vec<Value> =
         unified_media::media_tools_catalogue()["tools"].as_array()
@@ -2180,7 +2192,7 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
                 }
                 let mut result =
                     mcp_hygiene::initialize_result_with_profile(params, profile);
-                // mcp_hygiene counts its 18 core + meta tools; add the
+                // mcp_hygiene counts its 19 core + meta tools; add the
                 // snapshot tool this binary registers on top.
                 if let Some(text) = result["instructions"].as_str() {
                     result["instructions"] = json!(format!(
@@ -4965,6 +4977,9 @@ fn is_console_or_admin_path(path: &str) -> bool {
         // Wave 11 screen APIs: same Host/Origin gate and, in
         // admin_route, the same per-install admin token as /admin/*.
         || wave11_api::is_api_path(path)
+        // Wave 20 news reader/PWA + mobile API: same loopback
+        // Host/Origin gate; public reader data, no admin token.
+        || wave11_api::is_news_public_path(path)
 }
 
 /// One `key=value` from a query string (no percent-decoding needed for
@@ -5266,6 +5281,7 @@ fn ledger_summary_json() -> Value {
 const ADMIN_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
     ("GET", "/console", "console_page", "web console (English)", ""),
     ("GET", "/chat/", "webchat_page", "web chat (English, same-origin gateway; loopback only, no admin token for the shell)", ""),
+    ("GET", "/admin/telegram/dashboard", "admin_telegram_dashboard", "Telegram dashboard HTML (chats/analytics/ingestion/schedule/reporting; webhook live only with UNIFIED_TELEGRAM_DASHBOARD_LIVE=1)", ""),
     ("GET", "/admin/telegram", "admin_telegram", "Telegram section: token state (never the value), chats, report cases, scam flags", ""),
     ("POST", "/admin/studio/plan", "admin_studio_plan", "natural video request to studio plan + preflight (renders nothing)", ""),
     ("POST", "/admin/studio/plan/enqueue", "admin_studio_plan_enqueue", "natural video request planned and enqueued into the studio render queue", ""),
@@ -5293,6 +5309,10 @@ const ADMIN_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
     ("GET", "/admin/media/tools", "admin_media_tools", "Ali Studio media tool catalogue", ""),
     ("GET", "/admin/media/jobs", "admin_media_jobs", "media jobs (empty until a job store exists; studio queue is /api/v1/studio/queue)", ""),
     ("POST", "/admin/media/run", "admin_media_run", "dispatch one Ali Studio media tool {tool, args}", ""),
+    ("GET", "/reader/", "news_reader", "news reader PWA (public reader data, loopback gate, no admin token)", ""),
+    ("GET", "/reader/manifest.webmanifest", "news_reader_asset", "news PWA manifest + service worker + push client + offline + icon under /reader/", ""),
+    ("GET", "/v1/mobile/bootstrap", "news_mobile_bootstrap", "news mobile API: bootstrap/health/home/articles/search/push status (public, loopback gate)", ""),
+    ("POST", "/v1/mobile/push/subscribe", "news_mobile_push_subscribe", "news push subscribe (web-push VAPID or FCM channel)", ""),
     ("GET", "/admin/news", "admin_news", "news store presence; items via /api/v1/news/* (same admin token)", ""),
     ("POST", "/admin/news/fetch", "admin_news_fetch", "fetch + parse one news feed {url}", ""),
     ("POST", "/admin/scan", "admin_scan", "scan one host {host, ports?} (scanner section)", ""),
@@ -5365,12 +5385,15 @@ fn admin_route_etag(method: &str, path: &str, query: &str,
     // (possibly a token pasted into the URL) must never be recorded
     // in the bug monitor.
     let is_api = wave11_api::is_api_path(path);
+    let is_news_public = wave11_api::is_news_public_path(path);
     let operation = if is_console {
         "console_page"
     } else if is_webchat {
         "webchat_page"
     } else if is_api {
         wave11_api::monitor_taxonomy(path).0
+    } else if is_news_public {
+        if path.starts_with("/v1/mobile/") { "news_mobile" } else { "news_reader" }
     } else {
         admin_operation(path)
     };
@@ -5379,12 +5402,14 @@ fn admin_route_etag(method: &str, path: &str, query: &str,
     // other admin/console route keeps its start+finish/error pair.
     let op = if path == "/metrics" {
         None
+    } else if is_news_public {
+        Some(admin.monitor().begin(Section::News, None, EventKind::News, operation))
     } else if is_api {
         // Screen APIs record in their own section (news/scanner/
         // studio/orchestration/telegram), operation allowlisted above.
         let (_, section, kind) = wave11_api::monitor_taxonomy(path);
         Some(admin.monitor().begin(section, None, kind, operation))
-    } else if path == "/admin/telegram" {
+    } else if path == "/admin/telegram" || path == "/admin/telegram/dashboard" {
         // Telegram admin reads record in the telegram section.
         Some(admin.monitor().begin(
             Section::Telegram, None,
@@ -5398,7 +5423,7 @@ fn admin_route_etag(method: &str, path: &str, query: &str,
     // shell is exempt: it contains no data and asks for the token.
     // Rejections record the cause code only — never the presented
     // value, and missing vs wrong token are indistinguishable.
-    let reply = if is_console || is_webchat {
+    let reply = if is_console || is_webchat || is_news_public {
         admin_route_inner(method, path, query, gw, cfg, admin, is_console, body, if_none_match)
     } else {
         match admin.auth.check(presented_token) {
@@ -5494,6 +5519,12 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
                      gw: &Gateway, cfg: &Config, admin: &AdminState,
                      is_console: bool, body: &Value,
                      if_none_match: Option<&str>) -> HttpReply {
+    // Wave 20 news reader/PWA + mobile API (public reader surface,
+    // loopback/Origin gate already applied by handle_conn).
+    if let Some(reply) = wave11_api::news_public_route(
+        method, path, query, body, if_none_match, admin) {
+        return reply;
+    }
     // Web chat assets (embedded, same-origin; loopback gate already
     // applied by handle_conn, shell carries no data).
     if let Some(reply) = wave10::webchat_reply_etag(method, path, if_none_match) {
@@ -5777,6 +5808,10 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
             }
         }
         "/admin/telegram" => json_reply(200, wave10::telegram_admin_json(&admin.data_dir)),
+        "/admin/telegram/dashboard" => (200, "text/html; charset=utf-8".to_string(),
+            vec![("Cache-Control".into(), "no-store".into()),
+                 ("X-Content-Type-Options".into(), "nosniff".into())],
+            wave10::telegram_dashboard_html(&admin.data_dir)),
         "/metrics" => metrics_reply(admin, gw),
         "/admin/monitor/tail" => {
             let limit = query_param(query, "limit")
@@ -7239,7 +7274,7 @@ mod console_tests {
         // listed in every profile; count derives from the same helper
         // the server reports, pinned exact so drift is visible.
         assert_eq!(all.len(), mcp_listed_tool_count(ToolProfile::All), "{all:?}");
-        assert_eq!(all.len(), 53, "{all:?}");
+        assert_eq!(all.len(), 54, "{all:?}");
         for name in wave11_cli::BEHAVIOR_TOOL_NAMES {
             assert!(all.contains(&name.to_string()), "missing {name}");
         }
@@ -7256,7 +7291,7 @@ mod console_tests {
         let website = names(ToolProfile::Website);
         assert_eq!(website.len(), mcp_listed_tool_count(ToolProfile::Website),
                    "{website:?}");
-        assert_eq!(website.len(), 48, "{website:?}");
+        assert_eq!(website.len(), 49, "{website:?}");
         assert!(website.contains(&"website_snapshot".to_string()));
         assert!(!website.contains(&"unified_tool_search".to_string()));
         let core = names(ToolProfile::Core);
@@ -7581,7 +7616,7 @@ mod console_tests {
                              ("browser-use", vec!["probe", "status", "plan", "actions", "help"]),
                              ("computer-use", vec!["probe", "status", "capabilities", "plan", "actions", "help"]),
                              ("behavior", vec!["inventory", "status", "settings", "set", "timeline", "usage", "continue", "stop", "help"]),
-                             ("scanner", vec!["scan", "audit", "catalog", "checks", "resolve", "suite", "registry", "options", "help"])] {
+                             ("scanner", vec!["scan", "audit", "catalog", "checks", "resolve", "suite", "registry", "options", "apk", "help"])] {
             let entry = wave10::CLI_COMMANDS.iter()
                 .find(|(n, _, _)| *n == name)
                 .unwrap_or_else(|| panic!("{name} not registered"));
@@ -7663,6 +7698,58 @@ mod console_tests {
         // Strict argument validation still applies to the new tools.
         assert!(call("brain_predict", json!({})).is_err());
         assert!(call("skills_search", json!({"bogus": 1})).is_err());
+        let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
+    }
+
+    #[test]
+    fn wave20_news_reader_mobile_and_telegram_dashboard_routes() {
+        let (admin, bug_path) = test_admin("wave20-news");
+        let cfg = Config::default();
+        let gw = Gateway::new(cfg.clone());
+        // Public reader/PWA/mobile: no admin token, still routed.
+        for (path, want) in [("/reader/", 200),
+                             ("/reader/manifest.webmanifest", 200),
+                             ("/reader/service-worker.js", 200),
+                             ("/reader/push-client.js", 200),
+                             ("/reader/offline", 200),
+                             ("/v1/mobile/bootstrap", 200),
+                             ("/v1/mobile/health", 200),
+                             ("/v1/mobile/push/status", 200),
+                             ("/v1/mobile/nope", 404)] {
+            let (code, _, _, body) = admin_route(
+                "GET", path, "", None, &gw, &cfg, &admin, &json!({}));
+            assert_eq!(code, want, "{path}: {body}");
+        }
+        let (_, _, _, body) = admin_route("GET", "/v1/mobile/bootstrap",
+            "", None, &gw, &cfg, &admin, &json!({}));
+        assert!(body.contains("webPush"), "{body}");
+        // Push subscribe without VAPID configured is refused honestly
+        // (503) rather than stranding the subscriber, unless the
+        // environment happens to configure VAPID.
+        if std::env::var("NEWS_VAPID_PRIVATE_KEY_PKCS8").is_err() {
+            let (code, _, _, body) = admin_route(
+                "POST", "/v1/mobile/push/subscribe", "", None, &gw, &cfg,
+                &admin, &json!({"channel": "web-push", "subscription": {
+                    "endpoint": "https://push.example.com/x",
+                    "keys": {"p256dh": "x", "auth": "y"}}}));
+            assert_eq!(code, 503, "{body}");
+        }
+        assert!(is_console_or_admin_path("/reader/"));
+        assert!(is_console_or_admin_path("/v1/mobile/bootstrap"));
+        // Telegram dashboard: admin-token gated HTML + screen API.
+        let (code, _, _, _) = admin_route("GET", "/admin/telegram/dashboard",
+            "", None, &gw, &cfg, &admin, &json!({}));
+        assert_eq!(code, 401);
+        let (code, ctype, _, body) = admin_route(
+            "GET", "/admin/telegram/dashboard", "", Some(&tok(&admin)),
+            &gw, &cfg, &admin, &json!({}));
+        assert_eq!(code, 200, "{body}");
+        assert!(ctype.contains("text/html"), "{ctype}");
+        let (code, _, _, body) = admin_route(
+            "GET", "/api/v1/telegram/dashboard", "", Some(&tok(&admin)),
+            &gw, &cfg, &admin, &json!({}));
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("reporting"), "{body}");
         let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
     }
 

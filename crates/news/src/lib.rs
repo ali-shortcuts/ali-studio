@@ -5,8 +5,10 @@
 //! topic/province classification ([`classify`]) -> JSONL store with
 //! cursor pagination -> contract-shaped public API handlers ([`api`]).
 //! OPML feed packs live in [`opml`]; orchestration in [`pipeline`].
-//! The Android reader and Postgres/FCM delivery stay separate clients/
-//! services of this section's API shapes (see evidence/news.txt).
+//! Wave 20: the Android-equivalent reader is the installable PWA
+//! ([`pwa`]) with native Web Push ([`webpush`], the FCM-equivalent
+//! that needs no Firebase project) plus the FCM path ([`fcm`]) for a
+//! future TWA/APK wrapper, all behind the mobile API ([`mobile`]).
 
 pub mod admin;
 pub mod api;
@@ -16,6 +18,7 @@ pub mod classify;
 pub mod extract;
 pub mod fcm;
 pub mod fetch;
+pub mod mobile;
 pub mod monitor;
 pub mod normalize;
 pub mod opml;
@@ -25,6 +28,7 @@ pub mod platform;
 pub mod pwa;
 pub mod simhash;
 pub mod store;
+pub mod webpush;
 pub mod wire;
 pub mod worker;
 

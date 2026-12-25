@@ -86,11 +86,11 @@ pub const ERR_INTERNAL: i64 = -32603;
 /// MCP-specific: resource not found (`resources/read`).
 pub const ERR_RESOURCE_NOT_FOUND: i64 = -32002;
 
-/// The 18 unified core tools, in deterministic listing order. The
+/// The 19 unified core tools, in deterministic listing order. The
 /// last five (wave 15) wire the skills registry, native brain, agent
 /// training pack and engine detection into MCP; before that they
 /// were CLI/web-only surfaces an MCP host could not reach.
-pub const CORE_TOOL_NAMES: [&str; 18] = [
+pub const CORE_TOOL_NAMES: [&str; 19] = [
     "unified_status",
     "gateway_models",
     "gateway_chat",
@@ -102,6 +102,7 @@ pub const CORE_TOOL_NAMES: [&str; 18] = [
     "news_parse",
     "news_fetch",
     "scanner_scan",
+    "scanner_apk",
     "media_doctor",
     "media_tools",
     "skills_search",
@@ -244,13 +245,13 @@ pub fn invalid_params_error(message: impl Into<String>) -> Value {
 /// media catalogue stays behind the meta-tools in every profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolProfile {
-    /// 14 core tools (no website, no media).
+    /// 15 core tools (no website, no media).
     Core,
-    /// Core + website tools (16 listed).
+    /// Core + website tools (17 listed).
     Website,
-    /// Core + media doctor/catalogue + meta-tools (19 listed).
+    /// Core + media doctor/catalogue + meta-tools (20 listed).
     Media,
-    /// All 18 core tools + meta-tools (21 listed). Default: preserves
+    /// All 19 core tools + meta-tools (22 listed). Default: preserves
     /// reachability of the old 192-tool surface at a fraction of the
     /// context cost.
     #[default]
@@ -411,7 +412,7 @@ fn str_prop(description: &str) -> Value {
     json!({ "type": "string", "description": description })
 }
 
-/// Full definitions for the 18 core tools. Input schemas name every
+/// Full definitions for the 19 core tools. Input schemas name every
 /// argument the dispatcher actually reads (with defaults and bounds);
 /// output schemas describe the `structuredContent` produced by
 /// [`tool_result_ok`] for that tool (array results are wrapped under a
@@ -597,6 +598,22 @@ pub fn core_tool_definitions() -> Vec<Value> {
             }), &["host", "ports"]),
             // Not readOnlyHint: active probing, hosts should confirm.
             annotations(false, false, false, true),
+        ),
+        tool_def(
+            "scanner_apk",
+            "Analyse APK file",
+            "Static APK analysis (wave 20): manifest package/version/SDK, permissions, components and exported guards, DEX counts, v1/v2/v3 signing structure and certificates, ABIs, redacted string indicators and severity findings. JSON schema unified-scanner-apk/1. Offline and read-only: never executes, installs or extracts; certificate signatures are parsed, not cryptographically verified (signature_verified is false).",
+            obj_schema(json!({
+                "path": { "type": "string", "minLength": 1,
+                          "description": "Path to the .apk file on this machine." }
+            }), &["path"]),
+            obj_schema(json!({
+                "schema": str_prop("Always unified-scanner-apk/1."),
+                "is_apk": { "type": "boolean" },
+                "manifest": { "type": "object", "additionalProperties": true },
+                "findings": { "type": "array", "items": { "type": "object", "additionalProperties": true } }
+            }), &["schema", "is_apk"]),
+            annotations(true, false, true, false),
         ),
         tool_def(
             "media_doctor",
@@ -803,7 +820,7 @@ pub fn meta_tool_definitions() -> Vec<Value> {
 // Catalogue, lexical tool search, describe, call resolution
 // ---------------------------------------------------------------------------
 
-/// Searchable catalogue: the 18 core definitions plus the media
+/// Searchable catalogue: the 19 core definitions plus the media
 /// catalogue entries exactly as Ali Studio publishes them
 /// (`{name, description, inputSchema}` — passed through, never
 /// rewritten). Meta-tools are excluded so search cannot recurse.
@@ -1927,7 +1944,7 @@ mod tests {
     #[test]
     fn core_tools_have_real_schemas_and_annotations() {
         let defs = core_tool_definitions();
-        assert_eq!(defs.len(), 18);
+        assert_eq!(defs.len(), 19);
         let names: Vec<&str> = defs.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, CORE_TOOL_NAMES);
         for t in &defs {
@@ -1954,10 +1971,10 @@ mod tests {
 
     #[test]
     fn profiles_list_capped_deterministic_tools() {
-        assert_eq!(ToolProfile::Core.listed_tool_names().len(), 14);
-        assert_eq!(ToolProfile::Website.listed_tool_names().len(), 16);
-        assert_eq!(ToolProfile::Media.listed_tool_names().len(), 19);
-        assert_eq!(ToolProfile::All.listed_tool_names().len(), 21);
+        assert_eq!(ToolProfile::Core.listed_tool_names().len(), 15);
+        assert_eq!(ToolProfile::Website.listed_tool_names().len(), 17);
+        assert_eq!(ToolProfile::Media.listed_tool_names().len(), 20);
+        assert_eq!(ToolProfile::All.listed_tool_names().len(), 22);
         assert_eq!(ToolProfile::default(), ToolProfile::All);
         // No profile ever lists the media catalogue wholesale.
         for p in [ToolProfile::Core, ToolProfile::Website, ToolProfile::Media, ToolProfile::All] {
@@ -1995,8 +2012,8 @@ mod tests {
     #[test]
     fn catalogue_merges_core_and_media_sorted() {
         let cat = catalogue(&fake_media());
-        assert_eq!(cat.len(), 18 + 3);
-        let media_names: Vec<&str> = cat[18..]
+        assert_eq!(cat.len(), 19 + 3);
+        let media_names: Vec<&str> = cat[19..]
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();

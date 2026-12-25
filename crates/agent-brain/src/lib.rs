@@ -20,6 +20,7 @@
 
 pub mod behavior;
 pub mod data;
+pub mod scenarios;
 
 use data::{Example, SECTIONS, SKILLS, TOOLS};
 use std::collections::BTreeSet;

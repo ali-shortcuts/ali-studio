@@ -1204,6 +1204,10 @@ const SECURITY_TEXT_MARKERS: &[&str] = &[
     "checking your browser",
     "attention required",
     "are you a robot",
+    // Wave 20: Duck.ai live-observed challenge wording.
+    "complete the following challenge",
+    "made by a human",
+    "select all squares",
     "unusual traffic",
     "verify it's you",
     "verify it is you",

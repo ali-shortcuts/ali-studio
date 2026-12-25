@@ -1625,7 +1625,11 @@ mod tests {
         let mut state = FeedState::new(&url);
         let mut breaker = CircuitBreaker::default();
         let mut limiter = DomainRateLimiter::default();
-        let now = unified_core::now_ms();
+        // Fixed clock 30 min after the fixture pubDate: the feed
+        // health judgement is freshness-based, so a wall-clock now
+        // makes this fixture read STALE once real time passes the
+        // stale window (it did, 72h after 2026-12-21).
+        let now = 1_797_836_400_000u128; // 2026-12-21T07:00:00Z
         let r = ingest_url_tracked(&mut db, &url, &meta, &opts, &mut state, PollTier::Normal, &retry, &mut breaker, &mut limiter, now);
         assert!(r.ok, "{r:?}");
         assert_eq!(r.attempts, 2, "503 retried once");

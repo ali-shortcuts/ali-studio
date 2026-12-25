@@ -649,6 +649,162 @@ pub struct WebhookInfo {
     pub last_error_message: Option<String>,
     pub max_connections: Option<i64>,
     pub allowed_updates: Vec<String>,
+    /// Wave 20: a custom certificate was uploaded with setWebhook.
+    #[serde(default)]
+    pub has_custom_certificate: bool,
+    /// Wave 20: last failed `getUpdates` synchronization (polling
+    /// side), when Telegram reports one.
+    #[serde(default)]
+    pub last_synchronization_error_date: Option<i64>,
+    /// Wave 20: whether Telegram resolved an IP for the webhook
+    /// host. Presence only — the address itself is not carried.
+    #[serde(default)]
+    pub ip_address_present: bool,
+}
+
+/// Wave-20 derived webhook health for dashboard/readiness surfaces:
+/// counts and English only, never the URL or secret.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WebhookHealth {
+    pub active: bool,
+    /// Polling (`getUpdates`) will earn 409 while this is true.
+    pub polling_conflict: bool,
+    pub pending_update_count: i64,
+    /// `none` / `small` (<=10) / `backlog` (<=100) / `severe`.
+    pub backlog_level: String,
+    pub last_error_age_secs: Option<i64>,
+    pub summary_en: String,
+}
+
+impl WebhookInfo {
+    pub fn health(&self, now_unix: i64) -> WebhookHealth {
+        let backlog_level = match self.pending_update_count {
+            i64::MIN..=0 => "none",
+            1..=10 => "small",
+            11..=100 => "backlog",
+            _ => "severe",
+        }
+        .to_string();
+        let last_error_age_secs = self
+            .last_error_date
+            .map(|d| (now_unix - d).max(0));
+        let summary_en = if !self.webhook_active {
+            "No webhook registered: polling can run.".to_string()
+        } else if self.pending_update_count > 100 {
+            format!(
+                "Webhook active with a severe backlog of {} pending updates; \
+                 check the receiver is reachable and answering 200.",
+                self.pending_update_count
+            )
+        } else if self.last_error_message.is_some() {
+            format!(
+                "Webhook active, {} pending update(s), last delivery error recorded; \
+                 polling is refused with 409 while the webhook is registered.",
+                self.pending_update_count
+            )
+        } else {
+            format!(
+                "Webhook active and healthy, {} pending update(s); \
+                 polling is refused with 409 while the webhook is registered.",
+                self.pending_update_count
+            )
+        };
+        WebhookHealth {
+            active: self.webhook_active,
+            polling_conflict: self.webhook_active,
+            pending_update_count: self.pending_update_count,
+            backlog_level,
+            last_error_age_secs,
+            summary_en,
+        }
+    }
+}
+
+/// Wave-20 `setWebhook` options. Defaults match the historical
+/// `set_webhook(url, secret)` call exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetWebhookOptions {
+    /// 1..=100 (Telegram default 40 when omitted).
+    pub max_connections: Option<i64>,
+    /// Drop updates queued before registration (default false:
+    /// never silently lose the owner's pending updates).
+    pub drop_pending_updates: bool,
+    /// Subset of [`ALLOWED_UPDATES`]; `None` = the full list.
+    pub allowed_updates: Option<Vec<String>>,
+}
+
+impl Default for SetWebhookOptions {
+    fn default() -> Self {
+        SetWebhookOptions {
+            max_connections: None,
+            drop_pending_updates: false,
+            allowed_updates: None,
+        }
+    }
+}
+
+/// Local `setWebhook` validation (wave 20): Telegram requires an
+/// HTTPS URL on port 443/80/88/8443 and a 1-256 char
+/// `A-Za-z0-9_-` secret. Refusing locally sends nothing and never
+/// echoes the URL path (it may carry a secret segment).
+pub fn validate_webhook_registration(
+    url: &str,
+    secret_token: &str,
+    options: &SetWebhookOptions,
+) -> Result<(), ApiError> {
+    let invalid = |m: &str| ApiError::InvalidRequest(m.into());
+    if redact_token_like(url) != url {
+        return Err(invalid("webhook url must not contain a bot token"));
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| invalid("webhook url must be https:// (Telegram requirement)"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid(
+            "webhook url must have a plain host without credentials",
+        ));
+    }
+    // Explicit port (after the last ':' outside an IPv6 literal).
+    if !authority.starts_with('[') {
+        if let Some((host, port)) = authority.rsplit_once(':') {
+            if host.is_empty()
+                || !matches!(port.parse::<u32>(), Ok(443 | 80 | 88 | 8443))
+            {
+                return Err(invalid(
+                    "webhook url port must be one of 443, 80, 88, 8443 (Telegram requirement)",
+                ));
+            }
+        }
+    }
+    if secret_token.is_empty()
+        || secret_token.chars().count() > 256
+        || !secret_token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(invalid(
+            "webhook secret must be 1-256 chars of A-Za-z0-9_-",
+        ));
+    }
+    if let Some(max) = options.max_connections {
+        if !(1..=100).contains(&max) {
+            return Err(invalid("webhook max_connections must be 1..=100"));
+        }
+    }
+    if let Some(allowed) = &options.allowed_updates {
+        if allowed.is_empty()
+            || allowed.iter().any(|a| !ALLOWED_UPDATES.contains(&a.as_str()))
+        {
+            return Err(invalid(
+                "webhook allowed_updates must be a non-empty subset of the supported update kinds",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Update kinds this section processes (wave 13 adds edited channel
@@ -1203,19 +1359,41 @@ impl<T: Transport> BotApi<T> {
     /// `X-Telegram-Bot-Api-Secret-Token` header, verified by
     /// [`verify_webhook_secret`] before any update is trusted.
     pub fn set_webhook(&self, url: &str, secret_token: &str) -> Result<bool, ApiError> {
-        if redact_token_like(url) != url {
-            return Err(ApiError::InvalidRequest(
-                "webhook url must not contain a bot token".into(),
-            ));
+        self.set_webhook_with_options(url, secret_token, &SetWebhookOptions::default())
+    }
+
+    /// Wave 20: full `setWebhook` with local validation
+    /// ([`validate_webhook_registration`]) before anything is sent.
+    pub fn set_webhook_with_options(
+        &self,
+        url: &str,
+        secret_token: &str,
+        options: &SetWebhookOptions,
+    ) -> Result<bool, ApiError> {
+        validate_webhook_registration(url, secret_token, options)?;
+        let allowed: Vec<&str> = match &options.allowed_updates {
+            // Dedup, preserving caller order.
+            Some(list) => {
+                let mut seen: Vec<&str> = Vec::new();
+                for item in list {
+                    if !seen.contains(&item.as_str()) {
+                        seen.push(item.as_str());
+                    }
+                }
+                seen
+            }
+            None => ALLOWED_UPDATES.to_vec(),
+        };
+        let mut params = json!({
+            "url": url,
+            "secret_token": secret_token,
+            "allowed_updates": allowed,
+            "drop_pending_updates": options.drop_pending_updates
+        });
+        if let Some(max) = options.max_connections {
+            params["max_connections"] = json!(max);
         }
-        self.call(
-            "setWebhook",
-            json!({
-                "url": url,
-                "secret_token": secret_token,
-                "allowed_updates": ALLOWED_UPDATES
-            }),
-        )
+        self.call("setWebhook", params)
     }
 
     /// Consent-based growth: an invite link (optionally expiring /
@@ -1273,7 +1451,17 @@ impl<T: Transport> BotApi<T> {
     }
 
     pub fn delete_webhook(&self) -> Result<bool, ApiError> {
-        self.call("deleteWebhook", json!({ "drop_pending_updates": false }))
+        self.delete_webhook_with(false)
+    }
+
+    /// Wave 20: `deleteWebhook` with an explicit drop choice. The
+    /// default path keeps pending updates; dropping is a deliberate
+    /// owner decision, never a side effect.
+    pub fn delete_webhook_with(&self, drop_pending_updates: bool) -> Result<bool, ApiError> {
+        self.call(
+            "deleteWebhook",
+            json!({ "drop_pending_updates": drop_pending_updates }),
+        )
     }
 
     /// Delivery-mode readiness: is a webhook registered (polling
@@ -1310,6 +1498,18 @@ impl<T: Transport> BotApi<T> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            has_custom_certificate: result
+                .get("has_custom_certificate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            last_synchronization_error_date: result
+                .get("last_synchronization_error_date")
+                .and_then(Value::as_i64),
+            ip_address_present: result
+                .get("ip_address")
+                .and_then(Value::as_str)
+                .map(|ip| !ip.is_empty())
+                .unwrap_or(false),
         })
     }
 
