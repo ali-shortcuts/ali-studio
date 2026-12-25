@@ -865,7 +865,7 @@ pub struct PushRegistration {
 
 const PUSH_PLATFORMS: &[&str] = &["ANDROID", "IOS", "WEB_PREVIEW"];
 
-fn sanitize_topics(topics: &[String]) -> Vec<String> {
+pub(crate) fn sanitize_topics(topics: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     // Bounded: a registration cannot mint unbounded topics.
     for topic in topics.iter().take(256) {

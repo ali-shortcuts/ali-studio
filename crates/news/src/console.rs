@@ -94,6 +94,24 @@ fn page(title: &str, body: &str) -> String {
     )
 }
 
+/// Reader page shell (wave 20): unlike the console, reader pages
+/// are the installable PWA — manifest link, theme colour, icon and
+/// the push client (which registers the service worker) must be in
+/// every page or install/push silently never happens.
+fn reader_page(title: &str, body: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"theme-color\" content=\"#111111\">\
+         <link rel=\"manifest\" href=\"/reader/manifest.webmanifest\">\
+         <link rel=\"icon\" href=\"/reader/icon.svg\" type=\"image/svg+xml\">\
+         <title>{}</title><style>{PAGE_CSS}</style>\
+         <script src=\"/reader/push-client.js\" defer></script></head>\
+         <body>{body}</body></html>",
+        escape_html(title)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Admin user store (traceability 3.14)
 // ---------------------------------------------------------------------------
@@ -1465,7 +1483,17 @@ pub fn render_reader_html(
                  <label>Cache budget (MB) <input name=\"cacheBudgetMb\" value=\"{}\"></label>\
                  <label>Server URL <input name=\"serverUrl\" value=\"{}\"></label>\
                  <button type=\"submit\">Save settings</button></form>\
-                 <p class=\"muted\">Interface language is English; fa/ps/en selects story content.</p>",
+                 <p class=\"muted\">Interface language is English; fa/ps/en selects story content.</p>\
+                 <section class=\"card\"><h3>Breaking notifications</h3>\
+                 <p class=\"muted\" id=\"push-status\">Checking push status...</p>\
+                 <button type=\"button\" id=\"push-enable\">Enable notifications</button>\
+                 <button type=\"button\" id=\"push-disable\">Disable</button></section>\
+                 <script>document.addEventListener('DOMContentLoaded',function(){{\
+                 var el=document.getElementById('push-status');\
+                 function show(r){{el.textContent=r.detail||r.state;}}\
+                 if(window.NewsPush){{NewsPush.status().then(show).catch(function(){{show({{state:'error'}});}});\
+                 document.getElementById('push-enable').onclick=function(){{NewsPush.enable(['breaking']).then(show);}};\
+                 document.getElementById('push-disable').onclick=function(){{NewsPush.disable().then(show);}};}}}});</script>",
                 escape_html(&s.language),
                 escape_html(&s.theme),
                 s.text_scale,
@@ -1500,7 +1528,7 @@ pub fn render_reader_html(
         }
     }
     body.push_str("</main>");
-    Ok(page("Afghanistan News", &body))
+    Ok(reader_page("Afghanistan News", &body))
 }
 
 // ---------------------------------------------------------------------------

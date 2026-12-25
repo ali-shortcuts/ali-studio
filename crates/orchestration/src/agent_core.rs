@@ -2294,8 +2294,12 @@ fn run_goal_inner(
     let mut outputs: BTreeMap<String, String> = BTreeMap::new();
     let mut recovered = Vec::new();
     let node_ids: HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    // Wave 20 fix: completed outputs belong to the supplied plan
+    // that produced them. A different supplied plan (same objective,
+    // same node ids, different actions) must start fresh instead of
+    // silently reusing stale outputs as if its nodes had run.
     for (id, out) in &checkpoint.completed {
-        if node_ids.contains(id) {
+        if same_supplied && node_ids.contains(id) {
             outputs.insert(id.clone(), out.clone());
             recovered.push(id.clone());
         }
@@ -2563,19 +2567,29 @@ fn run_goal_inner(
         let guide = spec.mode == ExecutionMode::Guide;
         let results: Vec<(PlanNode, Result<String, String>, usize)> =
             std::thread::scope(|scope| {
+                // Retry headroom: every chunk node already reserved
+                // one step/cost in the budget gate; a second attempt
+                // for all of them must also fit, else no retries.
+                let retry_allowed = !guide
+                    && usage.steps + chunk.len() * 2 <= state.budget.max_steps
+                    && usage.cost_units + chunk_cost * 2 <= state.budget.max_cost_units;
                 let handles: Vec<_> = chunk.iter().map(|node| {
                     let prior = &prior;
                     scope.spawn(move || {
                         if guide && node.action.side_effect() != SideEffect::ReadOnly {
                             return (node.clone(), Ok(guide_instruction(node)), 1);
                         }
-                        // One repair retry for transient tool failures.
+                        // One repair retry for transient tool failures,
+                        // only when the budget gate reserved room for it
+                        // (wave 20: a retry must never push usage past
+                        // max_steps / max_cost_units).
+                        let max_attempts = if retry_allowed { 2 } else { 1 };
                         let mut attempt = 0;
                         loop {
                             attempt += 1;
                             match execute_action(spec, &node.action, prior) {
                                 Ok(out) => return (node.clone(), Ok(out), attempt),
-                                Err(_) if attempt < 2 => {}
+                                Err(_) if attempt < max_attempts => {}
                                 Err(e) => return (node.clone(), Err(e), attempt),
                             }
                         }
