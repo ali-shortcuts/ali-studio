@@ -1,0 +1,17 @@
+1
+00:00:00,000 --> 00:00:02,000
+Promo
+
+2
+00:00:02,000 --> 00:00:03,271
+One script in, a vertical video out.
+
+3
+00:00:03,271 --> 00:00:05,000
+Templates, presets and a
+batch queue do the rest.
+
+4
+00:00:05,000 --> 00:00:07,000
+Get started
+

@@ -1,0 +1,118 @@
+[
+  {
+    "details": {
+      "automation_queued": 0,
+      "chat_id": -1001,
+      "kind_code": 1,
+      "next_offset": 102,
+      "scam_flagged": 0,
+      "spam_score": 0,
+      "update_id": 101
+    },
+    "operation": "telegram_ingest_update",
+    "outcome": "ok"
+  },
+  {
+    "details": {
+      "automation_queued": 0,
+      "chat_id": -1001,
+      "kind_code": 1,
+      "next_offset": 103,
+      "scam_flagged": 0,
+      "spam_score": -1,
+      "update_id": 102
+    },
+    "operation": "telegram_ingest_update",
+    "outcome": "ok"
+  },
+  {
+    "details": {
+      "automation_queued": 1,
+      "chat_id": -1001,
+      "kind_code": 1,
+      "next_offset": 104,
+      "scam_flagged": 0,
+      "spam_score": 40,
+      "update_id": 103
+    },
+    "operation": "telegram_ingest_update",
+    "outcome": "ok"
+  },
+  {
+    "details": {
+      "automation_queued": 1,
+      "chat_id": -1001,
+      "kind_code": 1,
+      "next_offset": 105,
+      "scam_flagged": 1,
+      "spam_score": 100,
+      "update_id": 104
+    },
+    "operation": "telegram_ingest_update",
+    "outcome": "ok"
+  },
+  {
+    "details": {
+      "chat_id": -1001,
+      "message_id": {
+        "len": 2,
+        "redacted": true
+      },
+      "score": 100,
+      "update_id": 104
+    },
+    "operation": "telegram_scam_flag_raised",
+    "outcome": "observed"
+  },
+  {
+    "details": {
+      "automation_queued": 0,
+      "chat_id": -1001,
+      "kind_code": 6,
+      "next_offset": 106,
+      "scam_flagged": 0,
+      "spam_score": -1,
+      "update_id": 105
+    },
+    "operation": "telegram_ingest_update",
+    "outcome": "ok"
+  },
+  {
+    "details": {
+      "chat_id": -1001,
+      "update_id": 105
+    },
+    "operation": "telegram_join_request_queued",
+    "outcome": "observed"
+  },
+  {
+    "details": {
+      "body_bytes": 291
+    },
+    "operation": "telegram_webhook_rejected",
+    "outcome": "refused"
+  },
+  {
+    "details": {
+      "chat_id": -1001,
+      "kind_code": 1,
+      "stale": 0,
+      "update_id": 104
+    },
+    "operation": "telegram_ingest_duplicate",
+    "outcome": "skipped"
+  },
+  {
+    "details": {
+      "automation_queued": 0,
+      "chat_id": -1001,
+      "kind_code": 1,
+      "next_offset": 108,
+      "scam_flagged": 0,
+      "spam_score": 0,
+      "update_id": 107
+    },
+    "operation": "telegram_ingest_update",
+    "outcome": "ok"
+  }
+]
