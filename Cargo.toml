@@ -26,3 +26,25 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Release compile-time guard (wave 19 CI): the Windows release build
+# hung for hours at default opt-level=3 / codegen-units=16 on the
+# large const-data crates. Keep optimisation modest, split codegen
+# for bounded parallelism (unbounded rustc parallelism thrashes
+# Windows runner memory), and drop debuginfo/LTO for fast MSVC linking. Runtime-critical crates keep opt-level=2.
+[profile.release]
+opt-level = 2
+codegen-units = 16
+lto = false
+debug = 0
+incremental = false
+
+# Const training-data tables: optimisation buys nothing, costs hours.
+[profile.release.package.agent-brain]
+opt-level = 1
+codegen-units = 16
+
+# Media mega-crate: already built opt-level=0 in packaging/CI.
+[profile.release.package.ali-studio]
+opt-level = 0
+codegen-units = 64
