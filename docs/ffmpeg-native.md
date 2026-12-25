@@ -148,3 +148,22 @@ Compressed-codec decode/encode (H.264/HEVC/VP9/AV1/AAC/Opus)
 remains labelled ffmpeg engine work; no native codec claim is
 made. Real-MP4 proof for the media lane is in
 `evidence/wave18-media/` (see `docs/traceability-media.md`).
+
+## Wave 20 filter conversion (64/64)
+
+Registry: **64 filters, 64 native equivalents, 0 engine-only** —
+wave 18's 62/64 plus the last two: `loudnorm` (native
+BS.1770-style gated measure + peak-safe linear/dynamic gain in
+`engines::wave20::loudnorm_native`; graph execution honours
+`I/TP/LRA/linear` and second-pass `measured_*`; ffmpeg loudnorm
+remains the labelled reference meter, exact R128 is not claimed)
+and `vidstabdetect` (native block-matching translation
+trajectory + smoothed correction transforms in
+`engines::wave20::vidstab_detect`; graph node passes frames
+through and writes transforms to `result=path` in our documented
+text format, deliberately not vid.stab `.trf`; rotation/zoom/
+rolling-shutter stay labelled engine work). Per Ali's wave-20
+rule the GPL vid.stab code and exact loudnorm processing are
+dropped-by-design, replaced by these compatible equivalents —
+not deletion blockers. Compressed-codec decode/encode remains
+labelled ffmpeg engine work. Evidence: `evidence/wave20-media/`.

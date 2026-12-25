@@ -246,6 +246,25 @@ against a mock upstream, maintenance + RPM gating, backup/restore).
 Matrix score unchanged (expansion beyond the original surface);
 no L2 claimed.
 
+## Wave-20 lane C: real-provider paths without a key
+
+Live no-key probes of every native kind + OpenAI-compatible preset
+sample (2026-12-24), shapes replayed as mocks in
+`tests/wave20_real_providers.rs`; full table in
+`docs/gateway-wave20-real-providers.md`. Fixed: Perplexity/GitHub
+Models/DeepInfra/Novita/Databricks preset paths (live 404 / 200-OK
+false success), semantic error classification over raw status
+(auth-on-400 rotates, quota != rate limit, context, server_error,
+Bedrock `x-amzn-errortype`, Google reasons/RetryInfo, `detail`/
+top-level/string/HTML shapes), probe/discovery `classification`
+with false-ok removed, Bedrock `modelSummaries` discovery, media
+passthrough credential failover + translation. Dropped by design
+(not a deletion blocker): Voyage/Jina as chat providers (preset
+retained embeddings-only, `surface` labelled), raw credential-error
+passthrough, `/v1` guessing where no `/v1` exists. **Real-key
+success for every provider remains unproven L2 (rows 91-96)**; no
+real key/account/subscription was used.
+
 ## Gap ownership summary
 
 - **Code (gateway):** no Partial or Gap-code rows remain. Stated

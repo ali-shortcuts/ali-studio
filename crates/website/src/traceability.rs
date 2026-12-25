@@ -35,8 +35,12 @@ pub enum RowStatus {
     ManualAli,
     /// Belongs to a host/other crate lane, not `crates/website`.
     HostLane,
-    /// Deliberately never built (API keys, direct-HTTP replay,
-    /// CAPTCHA/login bypass, Google cookie transplant).
+    /// Dropped by design (Ali, wave 20): an incompatible,
+    /// meaningless, or harmful original part is dropped entirely
+    /// and replaced by a compatible stronger equivalent where one
+    /// exists (named in `rust_impl`). Dropped rows are documented
+    /// here, excluded from the parity denominator, and are NOT
+    /// deletion blockers for the original tools.
     RejectedByDesign,
 }
 
@@ -109,7 +113,7 @@ pub const TRACEABILITY: &[TraceRow] = &[
     row("cli", "bugs export [--json]", "bug-monitor.mjs exportBugMonitor", "depth::export_bugs_to_file atomic private write of sanitized summary", "ops wave17 bug test", S::Implemented, L::FixtureOnly, O::Code),
     row("cli", "connect <site> (browser/guest)", "connection-command.mjs, runtime authorize", "ops::parse_cli/connect args; one_browser::connect_site", "ops/one_browser tests", S::Partial, L::GuestLivePending, O::Code),
     row("cli", "connect --google (manual Path 1)", "connection-command.mjs", "ops parse only; manual sign-in never automated", "ops wave17 cli test", S::Partial, L::LoginManualPending, O::AliManual),
-    row("cli", "connect --cookies (own-site Path 2)", "cookies.mjs, connection-command.mjs", "accounts::validate_cookie_import (validation only, deprecated flow)", "accounts cookie tests", S::Partial, L::LoginManualPending, O::AliManual),
+    row("cli", "connect --cookies (own-site Path 2) DROPPED-BY-DESIGN", "cookies.mjs, connection-command.mjs", "dropped: cookie paste never worked and creates a stealable credential; stronger equivalent = signed-in tab in the one already-open browser (validation code kept only to refuse unsafe imports)", "accounts cookie tests", S::RejectedByDesign, L::NotApplicable, O::ByDesign),
     row("cli", "accounts list|add|rename|enable|disable|set-active", "accounts-cli.mjs, account-management.mjs", "accounts::AccountStore + ops::parse_cli", "accounts/ops tests", S::Implemented, L::FixtureOnly, O::Code),
     row("cli", "accounts remove --confirm --keep/--delete-profile", "accounts-cli.mjs", "ops parse + depth::account_profile_disposition marker-proved delete/keep", "ops wave17 cli test", S::Implemented, L::FixtureOnly, O::Code),
     row("cli", "inspect <site> (selector mapping)", "bin/inspect-controls.mjs", "snapshot/browser-use perception + depth::InspectSession read-only loop (no act step)", "snapshot tests", S::Implemented, L::FixtureOnly, O::Code),
@@ -186,6 +190,8 @@ pub const TRACEABILITY: &[TraceRow] = &[
     row("policy", "CAPTCHA solving / login automation / fake accounts", "README CAPTCHA behaviour", "detect + human pause only", "accounts/one_browser tests", S::RejectedByDesign, L::NotApplicable, O::ByDesign),
     row("policy", "Google cookie transplant", "cookies.mjs", "accounts validation refuses Google cookies", "accounts cookie tests", S::RejectedByDesign, L::NotApplicable, O::ByDesign),
     row("policy", "automatic retry/failover/model substitution", "README deliberate limits", "exactly-once refusal paths", "lib/drivers tests", S::RejectedByDesign, L::NotApplicable, O::ByDesign),
+    row("policy", "second/fresh browser per site DROPPED-BY-DESIGN", "early MaxRouter launch paths", "dropped: a second browser broke every signed-in site (security verification); stronger equivalent = one already-open browser, one persistent tab per site, companion endpoint", "one_browser/companion tests", S::RejectedByDesign, L::NotApplicable, O::ByDesign),
+    row("policy", "guessed selectors for unmapped sites DROPPED-BY-DESIGN", "candidate maps", "dropped: guessing selectors risks typing into wrong controls; stronger equivalent = candidate evidence records + fail-closed dispatch + read-only snapshot until a reviewed map is live-proven", "maps candidate tests", S::RejectedByDesign, L::NotApplicable, O::ByDesign),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -300,6 +306,16 @@ mod wave17_tests {
                 );
             }
         }
+        // Wave 20 (Ali): dropped-by-design rows name a stronger
+        // equivalent or refusal, are owned ByDesign, and never
+        // count as deletion blockers / parity denominator rows.
+        let c = coverage();
+        assert!(c.rejected >= 8);
+        for r in TRACEABILITY.iter().filter(|r| r.status == S::RejectedByDesign) {
+            assert_eq!(r.owner, O::ByDesign, "{}", r.item);
+            assert_eq!(r.live_tier, L::NotApplicable, "{}", r.item);
+        }
+        assert!(TRACEABILITY.iter().any(|r| r.item.contains("connect --cookies") && r.status == S::RejectedByDesign));
         // Every site descriptor still reports live_verified=false.
         assert!(crate::drivers::descriptors().iter().all(|d| !d.live_verified));
     }
