@@ -10,6 +10,10 @@ serde_json.workspace = true
 unified-core = { path = "../core" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
+# Wave 20: native Web Push (VAPID ES256 + RFC 8291 aes128gcm).
+# ring is already in the workspace lockfile via rustls; making it a
+# direct dependency of the news crate adds no new package.
+ring = "0.17"
 
 [dev-dependencies]
 serde_json.workspace = true

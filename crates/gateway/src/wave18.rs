@@ -1081,12 +1081,17 @@ pub fn history_entry(at_ms: u64, action: &str, summary: &str, state: &Value) -> 
 /// Anthropic `{data:[{id}]}`.
 pub fn parse_discovered_models(payload: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for key in ["data", "models"] {
+    // OpenAI/Azure/OpenCode `data`, Gemini/Ollama/Vertex `models`,
+    // Bedrock control-plane `modelSummaries` (wave 20: the Bedrock
+    // listing shape was silently discovered as zero models).
+    for key in ["data", "models", "modelSummaries", "publisherModels"] {
         if let Some(rows) = payload[key].as_array() {
             for row in rows {
                 let id = row["id"]
                     .as_str()
+                    .or_else(|| row["modelId"].as_str())
                     .or_else(|| row["name"].as_str())
+                    .or_else(|| row["model"].as_str())
                     .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string());
                 if let Some(id) = id.filter(|s| !s.is_empty()) {
                     if !out.contains(&id) {
