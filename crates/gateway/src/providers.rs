@@ -258,7 +258,11 @@ pub fn chat_endpoint(
         ProviderKind::OpenAi => {
             if base.ends_with("/v1/chat/completions") || base.ends_with("/chat/completions") {
                 base.to_string()
-            } else if base.ends_with("/v1") {
+            } else if base.ends_with("/v1") || base.ends_with("/openai") {
+                // `/openai` roots are already versioned compat
+                // surfaces (DeepInfra /v1/openai, Novita /v3/openai):
+                // appending /v1 produced /v1/openai/v1/chat/completions
+                // (live no-key probe: 404 detail Not Found, wave 20).
                 format!("{base}/chat/completions")
             } else {
                 format!("{base}/v1/chat/completions")
@@ -455,12 +459,16 @@ pub fn embeddings_endpoint(
             }
         }
         _ => {
-            if base.ends_with("/v1/embeddings") || base.ends_with("/embeddings") {
-                base.to_string()
-            } else if base.ends_with("/v1") {
-                format!("{base}/embeddings")
+            // A preset base may carry the full chat operation
+            // (Perplexity/GitHub Models have no /v1 segment); the
+            // embeddings sibling replaces it, never appends after it.
+            let root = base.strip_suffix("/chat/completions").unwrap_or(base);
+            if root.ends_with("/v1/embeddings") || root.ends_with("/embeddings") {
+                root.to_string()
+            } else if root.ends_with("/v1") || root.ends_with("/openai") {
+                format!("{root}/embeddings")
             } else {
-                format!("{base}/v1/embeddings")
+                format!("{root}/v1/embeddings")
             }
         }
     };
@@ -572,12 +580,23 @@ pub fn models_endpoint(kind: ProviderKind, base_url: &str) -> Option<String> {
         ProviderKind::OpenAi
         | ProviderKind::OpenAiResponses
         | ProviderKind::Anthropic => {
-            if base.ends_with("/v1/models") || base.ends_with("/models") {
-                base.to_string()
-            } else if base.ends_with("/v1") {
-                format!("{base}/models")
+            // Full-operation preset bases (Perplexity/GitHub
+            // .../chat/completions): models is the sibling.
+            let stripped = base
+                .strip_suffix("/chat/completions")
+                .or_else(|| base.strip_suffix("/responses"))
+                .or_else(|| base.strip_suffix("/messages"));
+            let root = stripped.unwrap_or(base);
+            if root.ends_with("/v1/models") || root.ends_with("/models") {
+                root.to_string()
+            } else if stripped.is_some()
+                || root.ends_with("/v1") || root.ends_with("/openai")
+            {
+                // Sibling of the full operation, or of the
+                // versioned root: no second /v1 segment.
+                format!("{root}/models")
             } else {
-                format!("{base}/v1/models")
+                format!("{root}/v1/models")
             }
         }
         _ => return None,
