@@ -918,7 +918,14 @@ pub fn dispatch(
                     &reply.body.to_string(),
                     None,
                 );
-                if reply.status == 400 || reply.status == 422 {
+                // Wave 20: only a genuinely caller-caused 400/422
+                // returns immediately; semantic auth/quota/server
+                // faults carried on 400 (Gemini API_KEY_INVALID)
+                // fail over to the next embedding provider.
+                if matches!(reply.status, 400 | 422)
+                    && matches!(err.kind, crate::errors::ErrorKind::InvalidRequest
+                                | crate::errors::ErrorKind::ContextTooLong)
+                {
                     return Err(err);
                 }
                 last_err = Some(err);

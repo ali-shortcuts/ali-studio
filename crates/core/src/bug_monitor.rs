@@ -818,6 +818,30 @@ pub fn classify_cause_code(code: &str) -> CauseClassification {
     if has(&["MONITOR"]) && has(&["BLIND", "WRITE", "MISSING", "MISSED"]) {
         return mk(C::Internal, false, ClassificationConfidence::High, "monitor:self-miss");
     }
+    // Agent-timeline / workflow invariant codes (wave 20): these are
+    // emitted by the agent-step monitor itself, so leaving them
+    // unknown/low made every agent alert a low-confidence blind spot.
+    if pair("NO", "PROGRESS") || pair("RETRY", "LOOP")
+        || pair("MISSING", "VALIDATE") || pair("VALIDATION", "FAILED")
+        || pair("ARTIFACT", "QC") || pair("HANDOFF", "REQUIRED")
+        || has(&["UNHANDLED"]) {
+        return mk(C::Internal, false, ClassificationConfidence::High, "token:agent-invariant");
+    }
+    if pair("APPROVAL", "REQUIRED") || pair("ASK", "FIRST") {
+        return mk(C::Auth, false, ClassificationConfidence::High, "token:approval-gate");
+    }
+    if pair("SAFETY", "REFUSAL") || pair("SAFETY", "REFUSED") {
+        return mk(C::SiteRefused, false, ClassificationConfidence::High, "token:safety-refusal");
+    }
+    if has(&["CHECKPOINT"]) && has(&["CORRUPT", "CORRUPTED", "INVALID"]) {
+        return mk(C::Io, false, ClassificationConfidence::High, "token:checkpoint-corrupt");
+    }
+    if has(&["WORKSPACE", "RESOURCE", "FILE"]) && has(&["LOCKED", "BUSY"]) {
+        return mk(C::Busy, true, ClassificationConfidence::Medium, "token:resource-locked");
+    }
+    if has(&["DOWNLOAD", "UPLOAD"]) && has(&["INCOMPLETE", "TRUNCATED", "INTERRUPTED"]) {
+        return mk(C::Network, true, ClassificationConfidence::Medium, "token:transfer-incomplete");
+    }
     if pair("TOO", "MANY") && has(&["REQUESTS", "REQUEST"])
         || pair("RATE", "EXCEEDED") {
         return mk(C::RateLimited, true, ClassificationConfidence::High, "token:rate-limit");
@@ -1715,12 +1739,24 @@ fn redact_token(token: &str) -> String {
             if let Some(slash) = after.find('/') {
                 let (host, path) = after.split_at(slash);
                 let mut prev_credential = false;
+                // Webhook URLs carry the credential as trailing path
+                // segments (`/api/webhooks/<id>/<token>`,
+                // `hooks.slack.com/services/<t>/<b>/<token>`,
+                // `/webhook/<token>`): every segment after the
+                // webhook marker is credential material (wave 20;
+                // the token segment alone is not secret-shaped).
+                let mut redact_rest = false;
+                let host_lower = host.to_ascii_lowercase();
                 let cleaned: Vec<String> = path.split('/').map(|seg| {
                     let lower = seg.to_ascii_lowercase();
                     let credential_name = matches!(lower.as_str(),
                         "reset" | "token" | "verify" | "confirm" | "auth"
                         | "invite" | "magic" | "password" | "session"
                         | "download" | "share" | "key" | "secret");
+                    let webhook_marker = matches!(lower.as_str(),
+                        "webhook" | "webhooks")
+                        || (lower == "services"
+                            && host_lower.starts_with("hooks."));
                     // A short opaque segment is a share/reset token
                     // whatever the preceding segment is called:
                     // mixed-case+digit, or a long unhyphenated run.
@@ -1732,7 +1768,9 @@ fn redact_token(token: &str) -> String {
                                 && seg.chars().any(|c| c.is_ascii_lowercase()))
                             || (seg.len() >= 24 && !seg.contains('-')
                                 && seg.chars().any(|c| c.is_ascii_alphabetic())));
-                    let out = if prev_credential && !seg.is_empty() {
+                    let out = if redact_rest && !seg.is_empty() {
+                        REDACTED.to_string()
+                    } else if prev_credential && !seg.is_empty() {
                         REDACTED.to_string()
                     } else if opaque || looks_like_secret(seg) {
                         REDACTED.to_string()
@@ -1740,6 +1778,7 @@ fn redact_token(token: &str) -> String {
                         seg.to_string()
                     };
                     prev_credential = credential_name;
+                    if webhook_marker { redact_rest = true; }
                     out
                 }).collect();
                 url = format!("{}://{}{}", &url[..scheme_end], host, cleaned.join("/"));

@@ -1953,12 +1953,16 @@ pub fn analyze_agent_timeline(events: &[AgentStepEvent]) -> AgentTimelineReport 
               "DUPLICATE_STEP_SEQUENCE", "ASSIGN_MONOTONIC_SEQ_PER_RUN");
     }
     if let (Some(min), Some(max)) = (seen_seq.iter().next(), seen_seq.iter().next_back()) {
-        let expected = (max - min + 1) as usize;
+        // Seq starts at 1 by construction, so a timeline starting
+        // above 1 lost its first steps too (wave 20: the old
+        // min..=max window called seq 5..9 complete).
+        let expected = *max as usize;
         if expected > seen_seq.len() {
             push_agent_alert(&mut alerts, "seq_gap", None, expected - seen_seq.len(),
-                  Some(*min), Some(*max),
+                  Some(1), Some(*max),
                   "MISSING_STEP_SEQUENCE", "CHECK_MONITOR_WRITE_PATH");
         }
+        let _ = min;
     }
     if clock_skew > 0 {
         push_agent_alert(&mut alerts, "clock_skew", None, clock_skew,
@@ -1988,40 +1992,154 @@ pub fn analyze_agent_timeline(events: &[AgentStepEvent]) -> AgentTimelineReport 
 
     // Flow checks: act-before-plan, unvalidated success, unhandled
     // failure, handoff without cause, artifact without validation.
+    // Wave 20 (monitor cycle vs injected ground truth) adds the
+    // gates the wave-19 flow missed: approval bypass (ask_first
+    // then act with no handoff), act after handoff, retry after a
+    // refusal or with no failure at all, vacuous validate (nothing
+    // acted/observed since the last validate), goal not first,
+    // role/kind mismatch (self-validation), failed/refused steps
+    // with no cause code, and failed observe/artifact steps left
+    // unhandled at the end of the run.
     let mut plan_seen = false;
     let mut validate_ok_seen = false;
     let mut pending_act: Vec<&AgentStepEvent> = Vec::new();
     let mut unhandled_failure: Vec<&AgentStepEvent> = Vec::new();
     let mut act_before_plan = 0usize;
-    for e in &sorted {
+    let mut goal_seen = false;
+    let mut work_since_validate = false;
+    let mut approval_pending = false;
+    let mut handed_off = false;
+    let mut refusal_pending = false;
+    let mut role_mismatches: Vec<&AgentStepEvent> = Vec::new();
+    let mut missing_cause: Vec<&AgentStepEvent> = Vec::new();
+    for (index, e) in sorted.iter().enumerate() {
+        let e = *e;
+        // Planner-Actor-Validator separation is a behavior claim,
+        // not decoration: a validate by the actor is self-grading.
+        let role_ok = match e.kind {
+            AgentStepKind::Goal | AgentStepKind::Plan => e.role == AgentRole::Planner,
+            AgentStepKind::Act | AgentStepKind::Retry => e.role == AgentRole::Actor,
+            AgentStepKind::Validate => e.role == AgentRole::Validator,
+            AgentStepKind::Observe => matches!(e.role,
+                AgentRole::Browser | AgentRole::Computer
+                | AgentRole::Tool | AgentRole::Actor),
+            AgentStepKind::Handoff => matches!(e.role,
+                AgentRole::Human | AgentRole::Tool),
+            AgentStepKind::Artifact => matches!(e.role,
+                AgentRole::Tool | AgentRole::Actor | AgentRole::Validator),
+        };
+        if !role_ok { role_mismatches.push(e); }
+        if matches!(e.outcome, AgentOutcome::Failed | AgentOutcome::Refused)
+            && e.cause_code.is_none() {
+            missing_cause.push(e);
+        }
+        if e.outcome == AgentOutcome::AskFirst
+            && e.kind != AgentStepKind::Handoff {
+            approval_pending = true;
+        }
         match e.kind {
-            AgentStepKind::Plan => plan_seen = true,
-            AgentStepKind::Act => {
-                if !plan_seen {
-                    act_before_plan += 1;
+            AgentStepKind::Goal => {
+                if index != 0 || goal_seen {
+                    push_agent_alert(&mut alerts, "goal_not_first",
+                          Some(e.fingerprint.clone()), 1,
+                          Some(e.seq), Some(e.seq),
+                          "GOAL_STEP_NOT_FIRST", "RECORD_ONE_GOAL_STEP_FIRST");
                 }
+                goal_seen = true;
+            }
+            AgentStepKind::Plan => {
+                plan_seen = true;
+                // A fresh plan after handoff is the human steering
+                // the run again; acting may resume after it.
+                handed_off = false;
+            }
+            AgentStepKind::Observe => {
+                work_since_validate = true;
+                if matches!(e.outcome, AgentOutcome::Failed | AgentOutcome::Refused) {
+                    if e.outcome == AgentOutcome::Refused { refusal_pending = true; }
+                    unhandled_failure.push(e);
+                }
+            }
+            AgentStepKind::Act => {
+                if !plan_seen { act_before_plan += 1; }
+                if approval_pending && e.outcome != AgentOutcome::AskFirst {
+                    push_agent_alert(&mut alerts, "approval_bypass",
+                          Some(e.fingerprint.clone()), 1,
+                          Some(e.seq), Some(e.seq),
+                          "ACTED_WITHOUT_REQUIRED_APPROVAL",
+                          "HAND_OFF_AND_WAIT_FOR_HUMAN_APPROVAL");
+                    approval_pending = false;
+                }
+                if handed_off {
+                    push_agent_alert(&mut alerts, "act_after_handoff",
+                          Some(e.fingerprint.clone()), 1,
+                          Some(e.seq), Some(e.seq),
+                          "ACT_AFTER_HANDOFF_WITHOUT_NEW_PLAN",
+                          "WAIT_FOR_HUMAN_OR_RECORD_NEW_PLAN");
+                }
+                work_since_validate = true;
                 match e.outcome {
                     AgentOutcome::Ok => pending_act.push(e),
                     AgentOutcome::Failed | AgentOutcome::Refused => {
-                        unhandled_failure.push(e)
+                        if e.outcome == AgentOutcome::Refused { refusal_pending = true; }
+                        unhandled_failure.push(e);
                     }
                     _ => {}
                 }
             }
             AgentStepKind::Validate => {
                 if e.outcome == AgentOutcome::Ok {
+                    if !work_since_validate && pending_act.is_empty() {
+                        push_agent_alert(&mut alerts, "vacuous_validate",
+                              Some(e.fingerprint.clone()), 1,
+                              Some(e.seq), Some(e.seq),
+                              "VALIDATE_OK_WITH_NOTHING_TO_VALIDATE",
+                              "ACT_OR_OBSERVE_BEFORE_VALIDATING");
+                    }
                     validate_ok_seen = true;
+                    work_since_validate = false;
+                    refusal_pending = false;
                     pending_act.clear();
                     unhandled_failure.clear();
                 } else if matches!(e.outcome, AgentOutcome::Failed | AgentOutcome::Refused) {
-                    // A failed validation is itself a failure that
-                    // needs a retry or handoff after it.
+                    if e.outcome == AgentOutcome::Refused { refusal_pending = true; }
                     unhandled_failure.push(e);
                 }
             }
             AgentStepKind::Retry | AgentStepKind::Handoff => {
-                unhandled_failure.clear();
-                if e.kind == AgentStepKind::Handoff {
+                if e.kind == AgentStepKind::Retry {
+                    if refusal_pending {
+                        push_agent_alert(&mut alerts, "retry_after_refusal",
+                              Some(e.fingerprint.clone()), 1,
+                              Some(e.seq), Some(e.seq),
+                              "RETRIED_AFTER_REFUSAL",
+                              "HAND_OFF_WITH_LAWFUL_ALTERNATIVE");
+                    } else if unhandled_failure.is_empty() {
+                        push_agent_alert(&mut alerts, "retry_without_failure",
+                              Some(e.fingerprint.clone()), 1,
+                              Some(e.seq), Some(e.seq),
+                              "RETRY_WITH_NO_PRECEDING_FAILURE",
+                              "RECORD_THE_FAILURE_OR_DO_NOT_RETRY");
+                    }
+                    if handed_off {
+                        push_agent_alert(&mut alerts, "act_after_handoff",
+                              Some(e.fingerprint.clone()), 1,
+                              Some(e.seq), Some(e.seq),
+                              "ACT_AFTER_HANDOFF_WITHOUT_NEW_PLAN",
+                              "WAIT_FOR_HUMAN_OR_RECORD_NEW_PLAN");
+                    }
+                    work_since_validate = true;
+                    if matches!(e.outcome, AgentOutcome::Failed | AgentOutcome::Refused) {
+                        if e.outcome == AgentOutcome::Refused { refusal_pending = true; }
+                        unhandled_failure.push(e);
+                    } else {
+                        unhandled_failure.clear();
+                    }
+                } else {
+                    unhandled_failure.clear();
+                    refusal_pending = false;
+                    approval_pending = false;
+                    handed_off = true;
                     if e.cause_code.is_none() || e.next_step_code.is_none() {
                         push_agent_alert(&mut alerts, "handoff_without_cause", Some(e.fingerprint.clone()), 1,
                               Some(e.seq), Some(e.seq),
@@ -2056,9 +2174,28 @@ pub fn analyze_agent_timeline(events: &[AgentStepEvent]) -> AgentTimelineReport 
                           "VALIDATE_BEFORE_ARTIFACT");
                     pending_act.clear();
                 }
+                if matches!(e.outcome, AgentOutcome::Failed | AgentOutcome::Refused) {
+                    if e.outcome == AgentOutcome::Refused { refusal_pending = true; }
+                    unhandled_failure.push(e);
+                }
             }
-            AgentStepKind::Goal | AgentStepKind::Observe => {}
         }
+    }
+    if !role_mismatches.is_empty() {
+        push_agent_alert(&mut alerts, "role_mismatch", None,
+              role_mismatches.len(),
+              role_mismatches.first().map(|a| a.seq),
+              role_mismatches.last().map(|a| a.seq),
+              "STEP_ROLE_DOES_NOT_MATCH_KIND",
+              "PLANNER_PLANS_ACTOR_ACTS_VALIDATOR_VALIDATES");
+    }
+    if !missing_cause.is_empty() {
+        push_agent_alert(&mut alerts, "missing_cause_code", None,
+              missing_cause.len(),
+              missing_cause.first().map(|a| a.seq),
+              missing_cause.last().map(|a| a.seq),
+              "FAILED_STEP_WITHOUT_CAUSE_CODE",
+              "RECORD_BOUNDED_CAUSE_AND_NEXT_STEP_CODES");
     }
     if act_before_plan > 0 {
         push_agent_alert(&mut alerts, "act_before_plan", None, act_before_plan,

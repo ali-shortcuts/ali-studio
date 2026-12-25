@@ -4,10 +4,7 @@ name = "unified-engines"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Native Rust pipeline driving detected/bundled FFmpeg and Blender engines as subprocesses (wave 11, lane 17). Standalone crate: not yet a workspace member; the coordinator integrates it."
-
-# Detach from the parent workspace on purpose: this crate is delivered
-# standalone and must build/test on its own until integration.
+description = "Native Rust media layer + labelled subprocess engines (FFmpeg/Blender/whisper) for Ali Studio; workspace member joined to ali-studio via the crates/media bridge manifest (wave 20)."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

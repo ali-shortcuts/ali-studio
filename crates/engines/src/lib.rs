@@ -69,6 +69,7 @@ pub mod subtitles;
 pub mod timeline;
 pub mod wav;
 pub mod wave19;
+pub mod wave20;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -172,7 +173,7 @@ pub fn capability_table(ffmpeg_present: bool, blender_present: bool) -> Vec<Capa
         row("MP4/MOV container probe subset + PNG/JPEG/GIF header dimensions", Execution::NativeRust,
             "Wave 15 native slice (container.rs): brands, duration, track kind/size/codec fourcc, faststart. Full probing stays ffprobe."),
         row("media-engine inventory, bundling audit, conversion roadmap", Execution::NativeRust,
-            "Wave 15/17 (inventory.rs): 10 known engines inventoried (incl. licence-gated Remotion, never invoked), only ffmpeg/ffprobe/blender used; a bundle is claimed only when binaries are really present."),
+            "Wave 15/17/20 (inventory.rs): 13 known engines inventoried (incl. licence-gated Remotion, never invoked; whisper.cpp/faster-whisper/yt-dlp licence-labelled wave 20), ffmpeg/ffprobe/blender/whisper engines used as subprocesses; a bundle is claimed only when binaries are really present."),
         row("timeline interchange authoring (EDL/OTIO/MLT/FCPXML/OBS/VSE documents)", Execution::NativeRust,
             "Wave 16 native slice (timeline.rs): documents authored from supplied clip lists; opening/rendering stays with the editor/engine."),
         row("scene/silence detection over supplied scores/levels + loudness gain decision", Execution::NativeRust,
@@ -194,7 +195,7 @@ pub fn capability_table(ffmpeg_present: bool, blender_present: bool) -> Vec<Capa
         row("native transcode to PNG/PPM sequence, raw RGB24, YUV420P, uncompressed AVI, PCM WAV", Execution::NativeRust,
             "Wave 17: targets needing no compressed codec."),
         row("native audio filters (amix/ducking/acrossfade/atempo WSOLA/echo/EQ/pan/silence trim)", Execution::NativeRust,
-            "Wave 17 (native_audio) on decoded PCM; LUFS loudnorm stays engine."),
+            "Wave 17 (native_audio) on decoded PCM; wave20 loudnorm native equivalent (BS.1770-style gated, labelled estimate)."),
         row("compressed codec decode/encode (H.264/HEVC/VP9/AV1/AAC/Opus/JPEG...)", ff.clone(),
             "Not reimplemented; labelled ffmpeg fallback chosen by native_media::route after capability probe (version + minterpolate + encoders/filters)."),
         row("Blender Python script generation + validation", Execution::NativeRust,
