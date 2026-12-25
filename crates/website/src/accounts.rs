@@ -1477,6 +1477,11 @@ pub fn classify_gate_banner(
             "identity verification",
             "are you a robot",
             "verify you are not a robot",
+            // Wave 20: Duck.ai live-observed challenge wording.
+            "complete the following challenge",
+            "made by a human",
+            "select all squares",
+            "bots use duckduckgo",
         ]
         .iter()
         .any(|p| text.contains(p))
@@ -1491,6 +1496,9 @@ pub fn classify_gate_banner(
             "enter the captcha",
             "checking your browser",
             "are you a robot",
+            "complete the following challenge",
+            "made by a human",
+            "select all squares",
         ]
         .iter()
         .any(|p| text.contains(p));
@@ -2057,6 +2065,13 @@ mod state_machine_tests {
         let login = ev("Session expired. Please sign in to continue.", &["Sign in"]);
         assert_eq!(classify_gate_banner("deepseek", &login).unwrap(), GateClassification::LoginRequired);
         assert_eq!(classify_gate_banner("duckai", &ev("Welcome back", &[])).unwrap(), GateClassification::Clear);
+        // Wave 20 monitor cycle: exact Duck.ai challenge from live
+        // evidence, no verify/continue action (image squares only).
+        let duck = ev(
+            "Unfortunately, bots use DuckDuckGo too. Please complete the following challenge to confirm this prompt was made by a human. Select all squares",
+            &[],
+        );
+        assert_eq!(classify_gate_banner("duckai", &duck).unwrap(), GateClassification::VerificationNeeded);
     }
 
     #[test]

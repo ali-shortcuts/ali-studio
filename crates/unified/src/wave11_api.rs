@@ -58,6 +58,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("/api/v1/monitor/issues", "api_monitor_issues", "monitor"),
     ("/api/v1/telegram/status", "api_telegram_status", "telegram"),
     ("/api/v1/telegram/review-queue", "api_telegram_review_queue", "telegram"),
+    ("/api/v1/telegram/dashboard", "api_telegram_dashboard", "telegram"),
     ("/api/v1/news/headlines", "api_news_headlines", "news"),
     ("/api/v1/news/search", "api_news_search", "news"),
     // Wave 17: news public/admin handlers wired read-only behind the
@@ -1346,6 +1347,8 @@ fn route_inner(
                 "note": "ids, rules and score only; message text is never stored here and nothing auto-reports",
             }))
         }
+        "/api/v1/telegram/dashboard" => ok(
+            super::wave10::telegram_dashboard_json(&admin.data_dir)),
         "/api/v1/news/headlines" => news_page(admin, cfg, query, false),
         "/api/v1/news/search" => news_page(admin, cfg, query, true),
         _ if path.starts_with("/api/v1/news/") => match news_route(path, query, cfg, admin) {
@@ -1567,6 +1570,183 @@ fn route_inner(
     }
 }
 
+
+// --- wave 20: news reader/PWA + mobile API in the unified binary --------
+// Public reader surface (no admin token: it carries only public news
+// data and push registration for the caller's own device), still behind
+// the loopback Host + cross-site Origin gate in main.rs. Web-push
+// subscriptions persist owner-only under the data dir; FCM
+// registrations are process-local (no persistence shape in the news
+// crate yet) and are labelled as such in bootstrap via push status.
+
+pub(crate) fn is_news_public_path(path: &str) -> bool {
+    path == "/reader" || path.starts_with("/reader/")
+        || path.starts_with("/v1/mobile/")
+}
+
+fn news_push_registries(
+    admin: &AdminState,
+) -> Result<(unified_news::webpush::WebPushRegistry,
+             std::sync::MutexGuard<'static, unified_news::api::PushRegistry>),
+            HttpReply> {
+    static FCM: OnceLock<Mutex<unified_news::api::PushRegistry>> = OnceLock::new();
+    let path = data_path(admin, &["news-webpush.json"]);
+    let webpush = match std::fs::read_to_string(&path) {
+        Ok(text) if text.len() <= 4 * 1024 * 1024 =>
+            unified_news::webpush::WebPushRegistry::from_json(&text)
+                .map_err(|_| error_reply(503, "NEWS_PUSH_STORE_UNAVAILABLE",
+                    "web-push subscription store is corrupt; refusing to overwrite it"))?,
+        Ok(_) => return Err(error_reply(503, "NEWS_PUSH_STORE_UNAVAILABLE",
+            "web-push subscription store exceeds the 4 MiB cap")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            unified_news::webpush::WebPushRegistry::new(),
+        Err(_) => return Err(error_reply(503, "NEWS_PUSH_STORE_UNAVAILABLE",
+            "web-push subscription store is unreadable")),
+    };
+    let fcm = FCM.get_or_init(|| Mutex::new(unified_news::api::PushRegistry::new()))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    Ok((webpush, fcm))
+}
+
+fn save_webpush(admin: &AdminState,
+                registry: &unified_news::webpush::WebPushRegistry)
+    -> Result<(), HttpReply> {
+    let text = registry.to_json().map_err(|_| error_reply(
+        503, "NEWS_PUSH_STORE_UNAVAILABLE", "web-push store encode failed"))?;
+    let dir = std::path::PathBuf::from(&admin.data_dir);
+    std::fs::create_dir_all(&dir).map_err(|_| error_reply(
+        503, "NEWS_PUSH_STORE_UNAVAILABLE", "data dir is not writable"))?;
+    let tmp = dir.join(format!(".news-webpush.json.tmp-{}", std::process::id()));
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp).map_err(|_| error_reply(
+            503, "NEWS_PUSH_STORE_UNAVAILABLE", "web-push store write failed"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(text.as_bytes()).map_err(|_| error_reply(
+            503, "NEWS_PUSH_STORE_UNAVAILABLE", "web-push store write failed"))?;
+    }
+    std::fs::rename(&tmp, data_path(admin, &["news-webpush.json"]))
+        .map_err(|_| error_reply(503, "NEWS_PUSH_STORE_UNAVAILABLE",
+            "web-push store replace failed"))
+}
+
+pub(crate) fn news_public_route(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &Value,
+    if_none_match: Option<&str>,
+    admin: &AdminState,
+) -> Option<HttpReply> {
+    if !is_news_public_path(path) {
+        return None;
+    }
+    // PWA assets first (manifest/service worker/push client/offline/icon).
+    if path.starts_with("/reader/") {
+        if let Some(asset) = unified_news::pwa::pwa_asset(path, &[]) {
+            if method != "GET" {
+                return Some(error_reply(405, "METHOD_NOT_ALLOWED",
+                    "reader assets are read-only"));
+            }
+            return Some((200, asset.content_type.to_string(), vec![
+                ("Cache-Control".into(), asset.cache_control.to_string()),
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+            ], asset.body));
+        }
+    }
+    let db = match news_db(admin) {
+        Ok(db) => db,
+        Err(r) => return Some(r),
+    };
+    if path == "/reader" || path.starts_with("/reader/") {
+        if method != "GET" {
+            return Some(error_reply(405, "METHOD_NOT_ALLOWED",
+                "reader pages are read-only"));
+        }
+        let raw = if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{query}")
+        };
+        let route = match unified_news::console::parse_reader_route(&raw) {
+            Ok(r) => r,
+            Err(e) => return Some(error_reply(e.status, e.code, &e.message)),
+        };
+        let pack = unified_news::bundled::bundled_pack();
+        let state = unified_news::console::ReaderState::new();
+        return Some(match unified_news::console::render_reader_html(
+            &db, &pack, &state, &route, unified_core::now_ms()) {
+            Ok(html) => (200, "text/html; charset=utf-8".to_string(), vec![
+                ("Cache-Control".into(), "no-store".into()),
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+                ("Referrer-Policy".into(), "no-referrer".into()),
+            ], html),
+            Err(e) => error_reply(e.status, e.code, &e.message),
+        });
+    }
+    // /v1/mobile/* dispatcher (news crate owns every decision).
+    let env_pairs: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| matches!(k.as_str(),
+            "NEWS_VAPID_PRIVATE_KEY_PKCS8" | "NEWS_VAPID_SUBJECT"
+            | "FCM_SERVICE_ACCOUNT_JSON" | "FCM_PROJECT_ID"
+            | "FCM_CLIENT_EMAIL" | "FCM_PRIVATE_KEY"))
+        .collect();
+    let refs: Vec<(&str, &str)> = env_pairs.iter()
+        .map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let vapid = match unified_news::webpush::VapidKeys::from_env_map(refs.iter().copied()) {
+        Ok(v) => v,
+        Err(e) => return Some(error_reply(503, "NEWS_PUSH_MISCONFIGURED", &e)),
+    };
+    let fcm_configured = match unified_news::fcm::FcmCredentials::from_env_map(
+        refs.iter().copied()) {
+        Ok(v) => v.is_some(),
+        Err(e) => return Some(error_reply(503, "NEWS_PUSH_MISCONFIGURED", &e)),
+    };
+    let pack = unified_news::bundled::bundled_pack();
+    let api = unified_news::mobile::MobileApi {
+        vapid_public_key: vapid.as_ref().map(|v| v.public_key_b64url()),
+        fcm_configured,
+        feed_pack_version: None,
+        feed_count: pack.feeds.len(),
+    };
+    let (mut webpush, mut fcm) = match news_push_registries(admin) {
+        Ok(pair) => pair,
+        Err(r) => return Some(r),
+    };
+    let raw_path = if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    };
+    let headers: Vec<(String, String)> = if_none_match
+        .map(|v| vec![("If-None-Match".to_string(), v.to_string())])
+        .unwrap_or_default();
+    let body_bytes = if matches!(method, "POST" | "DELETE" | "PUT") {
+        serde_json::to_vec(body).ok()
+    } else {
+        None
+    };
+    let request_id = format!("news-{}", unified_core::now_ms());
+    let resp = api.handle(&db, &mut webpush, &mut fcm, method, &raw_path,
+        &headers, body_bytes.as_deref(), unified_core::now_ms(), &request_id);
+    if matches!(method, "POST" | "DELETE") && resp.status < 300 {
+        if let Err(r) = save_webpush(admin, &webpush) {
+            return Some(r);
+        }
+    }
+    let payload = if resp.status == 304 {
+        String::new()
+    } else {
+        resp.body.to_string()
+    };
+    Some((resp.status, "application/json; charset=utf-8".to_string(),
+          resp.headers, payload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1656,6 +1836,6 @@ mod tests {
         ops.sort();
         ops.dedup();
         assert_eq!(ops.len(), ROUTES.len());
-        assert_eq!(ROUTES.len(), 34);
+        assert_eq!(ROUTES.len(), 35);
     }
 }
