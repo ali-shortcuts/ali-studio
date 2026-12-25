@@ -1921,6 +1921,19 @@ pub fn team_plan_nodes(
                 tool.as_str()
             ));
         }
+        // Wave 20 fix: an unavailable tool (no live driver in this
+        // core, host section not bound) must fail closed here, at
+        // plan time, not become a node that only fails mid-run or,
+        // worse, looks executable in the plan. NeedsApproval stays a
+        // node: agent_core's approval/sensitive gates pause it.
+        if let AccessDecision::Unavailable { tool, limit: reason } = decision {
+            return Err(format!(
+                "step {} owner {} tool {} unavailable in this core: {reason}",
+                s.key,
+                s.owner,
+                tool.as_str()
+            ));
+        }
         nodes.push(
             PlanNode::new(&s.key, &s.title, s.depends_on.clone(), action)
                 .with_role(s.owner.core_role()),
