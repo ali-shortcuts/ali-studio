@@ -60,6 +60,13 @@
 //!   warn-escalation proposals for human review, review-queue
 //!   aging, ingestion health/pending aging and suppressed-duplicate
 //!   surfacing — plus [`mock_depth`], the mock end-to-end proof.
+//! - wave-20 depth: validated webhook registration options
+//!   (HTTPS/port/secret/max-connections/allowed-updates, explicit
+//!   drop-pending), sanitized webhook health, media albums
+//!   (`sendMediaGroup` mixing rules) + sanitized `getFile` (the
+//!   token-bearing download path is never carried), dashboard
+//!   webhook/schedule/reporting sections, and [`mock_wave20`], the
+//!   mock end-to-end proof. Mock-proven only.
 //! - [`readiness`] — wave-12 readiness self-check: token presence
 //!   (boolean only), bot identity, polling/webhook 409 conflict,
 //!   journal writability, ingestion/human-review state and bot-admin
@@ -83,6 +90,7 @@ pub mod media;
 pub mod antispam;
 pub mod mock_depth;
 pub mod mock_live;
+pub mod mock_wave20;
 pub mod options;
 pub mod automation;
 pub mod bot_api;
@@ -106,14 +114,18 @@ pub use automation::{
     MAX_RULES,
 };
 pub use bot_api::{
-    ApiError, BackoffPolicy, BotApi, HttpTransport, InvalidUpdateElement, MockTransport,
-    MultipartCall, SendRateLimiter, Transport, UpdatesBatch, WebhookInfo, ALLOWED_UPDATES,
+    validate_webhook_registration, ApiError, BackoffPolicy, BotApi, HttpTransport,
+    InvalidUpdateElement, MockTransport, MultipartCall, SendRateLimiter, SetWebhookOptions,
+    Transport, UpdatesBatch, WebhookHealth, WebhookInfo, ALLOWED_UPDATES,
 };
+pub use mock_wave20::run_mock_wave20;
 pub use dashboard::{
     dashboard_snapshot, mock_dashboard, mock_media_completeness, render_dashboard_html,
     DashboardInputs,
 };
-pub use media::{sanitize_filename, MediaKind, MediaSource, SendMediaOptions};
+pub use media::{
+    sanitize_filename, FileInfo, MediaGroupItem, MediaKind, MediaSource, SendMediaOptions,
+};
 pub use schedule::{
     ExecuteOutcome, Occurrence, OccurrenceStatus, Recurrence, Schedule, ScheduleRule,
     ScheduleState, ScheduledAction,

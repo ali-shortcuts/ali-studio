@@ -292,6 +292,130 @@ impl<T: Transport> BotApi<T> {
     }
 }
 
+/// One item of a media album (`sendMediaGroup`, wave 20).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaGroupItem {
+    pub kind: MediaKind,
+    pub source: MediaSource,
+    pub caption: Option<String>,
+    pub has_spoiler: bool,
+}
+
+/// Sanitized `getFile` result (wave 20). Telegram's `file_path` is
+/// deliberately *not* carried: the download URL built from it embeds
+/// the bot token, so no log/dashboard/monitor surface may hold it.
+/// Only identity, size and path presence are exposed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileInfo {
+    pub file_id: String,
+    pub file_unique_id: String,
+    pub file_size: Option<i64>,
+    pub has_file_path: bool,
+}
+
+impl<T: Transport> BotApi<T> {
+    /// Send an album of 2-10 items to one of the owner's chats
+    /// (Bot API `sendMediaGroup`). Mixing rules enforced locally:
+    /// documents only with documents, audio only with audio,
+    /// photo/video may mix; animation/voice cannot be grouped.
+    /// Every item's source/caption is validated before sending;
+    /// a refusal sends nothing. Returns one message per item and
+    /// fails closed if Telegram returns a different count.
+    pub fn send_media_group(
+        &self,
+        chat_id: i64,
+        items: &[MediaGroupItem],
+        disable_notification: bool,
+        reply_to_message_id: Option<i64>,
+    ) -> Result<Vec<Message>, ApiError> {
+        if chat_id == 0 {
+            return Err(ApiError::InvalidRequest("chat_id must not be 0".into()));
+        }
+        if !(2..=10).contains(&items.len()) {
+            return Err(ApiError::InvalidRequest(
+                "media group must contain 2-10 items".into(),
+            ));
+        }
+        if reply_to_message_id.is_some_and(|id| id <= 0) {
+            return Err(ApiError::InvalidRequest(
+                "reply_to_message_id must be positive".into(),
+            ));
+        }
+        let family = |kind: MediaKind| match kind {
+            MediaKind::Photo | MediaKind::Video => "photo/video",
+            MediaKind::Document => "document",
+            MediaKind::Audio => "audio",
+            MediaKind::Animation | MediaKind::Voice => "ungroupable",
+        };
+        let first_family = family(items[0].kind);
+        if first_family == "ungroupable"
+            || items.iter().any(|item| family(item.kind) != first_family)
+        {
+            return Err(ApiError::InvalidRequest(
+                "media group items must be all photo/video, all document, or all audio"
+                    .into(),
+            ));
+        }
+        let mut media = Vec::with_capacity(items.len());
+        for item in items {
+            validate_caption(item.caption.as_deref())?;
+            let value = validate_source(&item.source)?;
+            let mut entry = json!({ "type": item.kind.label(), "media": value });
+            if let Some(caption) = &item.caption {
+                entry["caption"] = json!(caption);
+            }
+            if item.has_spoiler
+                && matches!(item.kind, MediaKind::Photo | MediaKind::Video)
+            {
+                entry["has_spoiler"] = json!(true);
+            }
+            media.push(entry);
+        }
+        let mut params = json!({ "chat_id": chat_id, "media": media });
+        if disable_notification {
+            params["disable_notification"] = json!(true);
+        }
+        if let Some(reply) = reply_to_message_id {
+            params["reply_parameters"] = json!({ "message_id": reply });
+        }
+        let messages: Vec<Message> = self.call_json("sendMediaGroup", params)?;
+        if messages.len() != items.len() {
+            return Err(ApiError::Malformed(format!(
+                "sendMediaGroup: expected {} messages, got {}",
+                items.len(),
+                messages.len()
+            )));
+        }
+        Ok(messages)
+    }
+
+    /// `getFile` metadata for a `file_id` the bot already knows,
+    /// sanitized (see [`FileInfo`]): the token-bearing download
+    /// path never leaves this call.
+    pub fn get_file(&self, file_id: &str) -> Result<FileInfo, ApiError> {
+        let file_id = validate_source(&MediaSource::FileId(file_id.to_string()))?;
+        let result: Value = self.call_json("getFile", json!({ "file_id": file_id }))?;
+        Ok(FileInfo {
+            file_id: result
+                .get("file_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&file_id)
+                .to_string(),
+            file_unique_id: result
+                .get("file_unique_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            file_size: result.get("file_size").and_then(Value::as_i64),
+            has_file_path: result
+                .get("file_path")
+                .and_then(Value::as_str)
+                .map(|p| !p.is_empty())
+                .unwrap_or(false),
+        })
+    }
+}
+
 fn apply_options_json(params: &mut Value, kind: MediaKind, options: &SendMediaOptions) {
     if let Some(caption) = &options.caption {
         params["caption"] = json!(caption);

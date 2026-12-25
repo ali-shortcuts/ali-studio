@@ -13,9 +13,12 @@
 
 use crate::analytics::Analytics;
 use crate::automation::ReviewQueueStats;
+use crate::bot_api::WebhookInfo;
 use crate::ingestion::IngestHealth;
 use crate::model::ManagedChat;
 use crate::readiness::ReadinessReport;
+use crate::reporting::{CaseStatus, ReportCase};
+use crate::schedule::{OccurrenceStatus, Schedule};
 use serde_json::{json, Value};
 
 /// Everything the dashboard renders, supplied by the caller from the
@@ -28,6 +31,13 @@ pub struct DashboardInputs<'a> {
     pub review: Option<ReviewQueueStats>,
     pub ingestion: Option<&'a IngestHealth>,
     pub readiness: Option<&'a ReadinessReport>,
+    /// Wave 20: sanitized webhook state (never the URL/secret).
+    pub webhook: Option<&'a WebhookInfo>,
+    /// Wave 20: scheduled-automation rules/occurrences (counts).
+    pub schedule: Option<&'a Schedule>,
+    /// Wave 20: Reporting Center cases (status counts only; no
+    /// evidence text or target details on the dashboard).
+    pub report_cases: Option<&'a [ReportCase]>,
     /// True for the deterministic mock scenario; labelled everywhere.
     pub mock: bool,
     pub now_unix: i64,
@@ -139,6 +149,51 @@ pub fn dashboard_snapshot(inputs: &DashboardInputs) -> Value {
                 "nextStep": c.next_step,
             })).collect::<Vec<_>>(),
         })),
+        // Wave 20 sections: webhook health, schedule, reporting.
+        "webhook": inputs.webhook.map(|w| {
+            let health = w.health(inputs.now_unix);
+            json!({
+                "active": w.webhook_active,
+                "pollingConflict": health.polling_conflict,
+                "pendingUpdateCount": w.pending_update_count,
+                "backlogLevel": health.backlog_level,
+                "lastErrorAgeSecs": health.last_error_age_secs,
+                "hasCustomCertificate": w.has_custom_certificate,
+                "maxConnections": w.max_connections,
+                "allowedUpdates": w.allowed_updates,
+                "summary": health.summary_en,
+            })
+        }),
+        "schedule": inputs.schedule.map(|s| {
+            let count = |status: OccurrenceStatus| {
+                s.occurrences().iter().filter(|o| o.status == status).count()
+            };
+            json!({
+                "rules": s.rules().len(),
+                "pendingApproval": count(OccurrenceStatus::PendingApproval),
+                "approved": count(OccurrenceStatus::Approved),
+                "executed": count(OccurrenceStatus::Executed),
+                "rejected": count(OccurrenceStatus::Rejected),
+                "expired": count(OccurrenceStatus::Expired),
+                "failed": count(OccurrenceStatus::Failed),
+            })
+        }),
+        "reporting": inputs.report_cases.map(|cases| {
+            let count = |status: CaseStatus| {
+                cases.iter().filter(|c| c.status == status).count()
+            };
+            json!({
+                "cases": cases.len(),
+                "draft": count(CaseStatus::Draft),
+                "ready": count(CaseStatus::Ready),
+                "submitted": count(CaseStatus::Submitted),
+                "underReview": count(CaseStatus::UnderReview),
+                "actionTaken": count(CaseStatus::ActionTaken),
+                "rejected": count(CaseStatus::Rejected),
+                "note": "Evidence bundles for Telegram's official report flow; \
+                         a ban is Telegram's decision, never guaranteed.",
+            })
+        }),
         "totals": {
             "chats": inputs.chats.len(),
             "members": inputs.chats.iter().map(|c| c.member_count).sum::<i64>(),
@@ -158,6 +213,9 @@ pub fn dashboard_snapshot(inputs: &DashboardInputs) -> Value {
             "reviewQueue": inputs.review.is_some(),
             "ingestion": inputs.ingestion.is_some(),
             "readiness": inputs.readiness.is_some(),
+            "webhook": inputs.webhook.is_some(),
+            "schedule": inputs.schedule.is_some(),
+            "reporting": inputs.report_cases.is_some(),
             "realTelegramProven": inputs.readiness
                 .map(|r| r.real_telegram_proven).unwrap_or(false),
         },
@@ -207,6 +265,39 @@ fn next_steps(inputs: &DashboardInputs) -> Vec<String> {
                 .into(),
         ),
         _ => {}
+    }
+    if let Some(webhook) = inputs.webhook {
+        if webhook.webhook_active && webhook.pending_update_count > 100 {
+            steps.push(format!(
+                "Webhook backlog is severe ({} pending updates): check the receiver \
+                 is reachable over HTTPS and answering 200.",
+                webhook.pending_update_count
+            ));
+        } else if webhook.webhook_active && webhook.last_error_message.is_some() {
+            steps.push(
+                "The webhook recorded a delivery error; check the receiver, or delete \
+                 the webhook to return to polling."
+                    .into(),
+            );
+        }
+    }
+    if let Some(schedule) = inputs.schedule {
+        let pending = schedule.pending().len();
+        if pending > 0 {
+            steps.push(format!(
+                "{pending} scheduled occurrence(s) wait for your approval; \
+                 nothing sends without it."
+            ));
+        }
+    }
+    if let Some(cases) = inputs.report_cases {
+        let ready = cases.iter().filter(|c| c.status == CaseStatus::Ready).count();
+        if ready > 0 {
+            steps.push(format!(
+                "{ready} evidence case(s) are ready to submit through Telegram's \
+                 official report flow."
+            ));
+        }
     }
     if inputs.mock {
         steps.push("This is mock data; connect a real bot for live numbers.".into());
@@ -333,8 +424,52 @@ pub fn render_dashboard_html(inputs: &DashboardInputs) -> String {
     }
     if let Some(ingestion) = snap.get("ingestion").filter(|v| !v.is_null()) {
         html.push_str(&format!(
-            "<section class=\"card\"><h2>Ingestion</h2><p>{}</p></section>",
+            "<section class=\"card\"><h2>Ingestion</h2><p>{}</p>",
             text(&ingestion["summary"]),
+        ));
+        if let Some(warnings) = ingestion["warnings"].as_array() {
+            if !warnings.is_empty() {
+                html.push_str("<ul>");
+                for warning in warnings {
+                    html.push_str(&format!("<li>{}</li>", text(warning)));
+                }
+                html.push_str("</ul>");
+            }
+        }
+        html.push_str("</section>");
+    }
+    if let Some(webhook) = snap.get("webhook").filter(|v| !v.is_null()) {
+        html.push_str(&format!(
+            "<section class=\"card\"><h2>Webhook</h2><p>{}</p>\
+             <p>Pending updates: {} (backlog: {})</p></section>",
+            text(&webhook["summary"]),
+            text(&webhook["pendingUpdateCount"]),
+            text(&webhook["backlogLevel"]),
+        ));
+    }
+    if let Some(schedule) = snap.get("schedule").filter(|v| !v.is_null()) {
+        html.push_str(&format!(
+            "<section class=\"card\"><h2>Scheduled automation</h2>\
+             <p>Rules: {} · Waiting for approval: {} · Executed: {} · Failed: {}</p>\
+             <p>Occurrences only ever propose; nothing sends without human approval.</p></section>",
+            text(&schedule["rules"]),
+            text(&schedule["pendingApproval"]),
+            text(&schedule["executed"]),
+            text(&schedule["failed"]),
+        ));
+    }
+    if let Some(reporting) = snap.get("reporting").filter(|v| !v.is_null()) {
+        html.push_str(&format!(
+            "<section class=\"card\"><h2>Reporting Center</h2>\
+             <p>Cases: {} · Draft: {} · Ready: {} · Submitted: {} · Under review: {} · \
+             Action taken: {}</p><p>{}</p></section>",
+            text(&reporting["cases"]),
+            text(&reporting["draft"]),
+            text(&reporting["ready"]),
+            text(&reporting["submitted"]),
+            text(&reporting["underReview"]),
+            text(&reporting["actionTaken"]),
+            text(&reporting["note"]),
         ));
     }
     if let Some(readiness) = snap.get("readiness").filter(|v| !v.is_null()) {
@@ -455,6 +590,9 @@ pub fn mock_dashboard() -> Result<(Value, String, Value), String> {
         review: Some(review),
         ingestion: None,
         readiness: Some(&readiness),
+        webhook: None,
+        schedule: None,
+        report_cases: None,
         mock: true,
         now_unix: now,
     };

@@ -34,7 +34,7 @@
 //! proof; `real_telegram_proven` is reported false.
 
 use crate::automation::{AutomationEngine, Rule, RuleAction, Trigger};
-use crate::bot_api::{BotApi, Transport};
+use crate::bot_api::{BotApi, SetWebhookOptions, Transport};
 use crate::ingestion::{
     AutomationApproval, FileStore, IngestConfig, IngestError, Ingestor, MonitorSink,
     WebhookReceiver, WebhookSecret, MAX_WEBHOOK_BODY_BYTES, WEBHOOK_SECRET_ENV,
@@ -92,10 +92,13 @@ unified telegram ingest|webhook|review — update ingestion + human review (Bot 
       UNIFIED_TELEGRAM_WEBHOOK_PRESENTED_SECRET env. Never flags.
   unified telegram webhook info [--json]
       is a webhook registered (polling would get 409), backlog, last error
-  unified telegram webhook set --url=https://HOST/PATH [--json]
-      register webhook with the env secret (URL path is never echoed)
-  unified telegram webhook delete [--json]
-      unregister webhook (pending updates kept) so polling can resume
+  unified telegram webhook set --url=https://HOST/PATH [--max-connections=N] [--drop-pending] [--json]
+      register webhook with the env secret (URL path is never echoed;
+      HTTPS on port 443/80/88/8443; pending updates kept unless
+      --drop-pending is given explicitly)
+  unified telegram webhook delete [--drop-pending] [--json]
+      unregister webhook so polling can resume (pending updates
+      kept unless --drop-pending is given explicitly)
   unified telegram review list [--all] [--json]
       pending automation proposals, scam flags and join requests
       (ids/scores/codes only; --all also shows decided items)
@@ -594,6 +597,11 @@ fn webhook_info<T: Transport>(
     v["last_error_message"] = json!(info.last_error_message);
     v["max_connections"] = json!(info.max_connections);
     v["allowed_updates"] = json!(info.allowed_updates);
+    v["has_custom_certificate"] = json!(info.has_custom_certificate);
+    let health = info.health(ctx.now_unix);
+    v["backlog_level"] = json!(health.backlog_level);
+    v["last_error_age_secs"] = json!(health.last_error_age_secs);
+    v["health_summary"] = json!(health.summary_en);
     v["note"] = json!(if info.webhook_active {
         "a webhook is registered: getUpdates polling will be refused with 409 \
          until it is deleted (unified telegram webhook delete)"
@@ -633,13 +641,20 @@ fn webhook_set<T: Transport>(
             "webhook set needs the secret in {WEBHOOK_SECRET_ENV} (environment only, never a flag)"
         ))
     })?;
+    let options = SetWebhookOptions {
+        max_connections: opts.i64("max-connections")?,
+        drop_pending_updates: opts.has("drop-pending"),
+        allowed_updates: None,
+    };
     let api = require_api(ctx, api, "webhook set")?;
-    api.set_webhook(url, secret.expose_for_set_webhook())
+    api.set_webhook_with_options(url, secret.expose_for_set_webhook(), &options)
         .map_err(|e| fail(format!("setWebhook failed: {e}")))?;
     let mut v = base(ctx, "webhook set");
     v["webhook_active"] = json!(true);
     v["url_host"] = json!(host);
     v["secret_configured"] = json!(true);
+    v["max_connections"] = json!(options.max_connections);
+    v["pending_updates_dropped"] = json!(options.drop_pending_updates);
     v["note"] = json!(
         "webhook registered with the env secret; Telegram will echo it in the \
          X-Telegram-Bot-Api-Secret-Token header. Polling now gets 409 until \
@@ -654,15 +669,22 @@ fn webhook_delete<T: Transport>(
     api: Option<&BotApi<T>>,
 ) -> CliResult {
     if !opts.pos.is_empty() {
-        return Err(usage("usage: unified telegram webhook delete [--json]"));
+        return Err(usage(
+            "usage: unified telegram webhook delete [--drop-pending] [--json]",
+        ));
     }
+    let drop_pending = opts.has("drop-pending");
     let api = require_api(ctx, api, "webhook delete")?;
-    api.delete_webhook()
+    api.delete_webhook_with(drop_pending)
         .map_err(|e| fail(format!("deleteWebhook failed: {e}")))?;
     let mut v = base(ctx, "webhook delete");
     v["webhook_active"] = json!(false);
-    v["pending_updates_dropped"] = json!(false);
-    v["note"] = json!("webhook unregistered, pending updates kept; polling can resume");
+    v["pending_updates_dropped"] = json!(drop_pending);
+    v["note"] = json!(if drop_pending {
+        "webhook unregistered and pending updates dropped (explicit --drop-pending); polling can resume"
+    } else {
+        "webhook unregistered, pending updates kept; polling can resume"
+    });
     Ok(v)
 }
 

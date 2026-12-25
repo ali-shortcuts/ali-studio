@@ -414,9 +414,95 @@ pub(crate) fn telegram_admin_json(data_dir: &str) -> Value {
     if let Ok(t) = telegram_trend_json(data_dir, None) {
         v["analytics_rollup"] = t["rollup"].clone();
     }
+    v["dashboard"] = telegram_dashboard_json(data_dir);
     v["official_route_guidance"] = json!(OFFICIAL_ROUTE_GUIDANCE);
     v["webchat"] = json!("/chat/");
     v
+}
+
+
+/// Wave 20 dashboard inputs from live local state: registered chats,
+/// observed-event analytics + ingestion health (journal), schedule
+/// state file when present, and Reporting Center cases. Webhook info
+/// is fetched live only when the token is configured AND
+/// UNIFIED_TELEGRAM_DASHBOARD_LIVE=1, so the admin page never makes a
+/// surprise network call; otherwise the section is honestly absent.
+/// Readiness stays absent here (it performs live Bot API checks; the
+/// telegram CLI readiness command owns that). No token/message text.
+fn telegram_dashboard_inputs<'a>(
+    data_dir: &str,
+    store: &'a TelegramStore,
+    analytics: Option<&'a Analytics>,
+    ingestion: Option<&'a unified_telegram::ingestion::IngestHealth>,
+    schedule: Option<&'a unified_telegram::Schedule>,
+    webhook: Option<&'a unified_telegram::WebhookInfo>,
+) -> unified_telegram::DashboardInputs<'a> {
+    let _ = data_dir;
+    unified_telegram::DashboardInputs {
+        chats: &store.chats,
+        analytics,
+        review: None,
+        ingestion,
+        readiness: None,
+        webhook,
+        schedule,
+        report_cases: Some(&store.cases),
+        mock: false,
+        now_unix: now_unix(),
+    }
+}
+
+fn load_telegram_schedule(data_dir: &str)
+    -> Option<unified_telegram::Schedule> {
+    let path = std::path::Path::new(data_dir).join("telegram-schedule.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    if text.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let state: unified_telegram::ScheduleState =
+        serde_json::from_str(&text).ok()?;
+    unified_telegram::Schedule::import_state(state).ok()
+}
+
+pub(crate) fn telegram_dashboard_json(data_dir: &str) -> Value {
+    let store = load_store(data_dir).unwrap_or_default();
+    let ingestor = telegram_ingestor(data_dir).ok();
+    let health = ingestor.as_ref().map(|ing| ing.health(now_unix()));
+    let schedule = load_telegram_schedule(data_dir);
+    let live = std::env::var("UNIFIED_TELEGRAM_DASHBOARD_LIVE")
+        .map(|v| v == "1").unwrap_or(false);
+    let (configured, _) = token_state();
+    let webhook = if live && configured {
+        bot_api().ok().and_then(|api| api.get_webhook_info().ok())
+    } else {
+        None
+    };
+    let inputs = telegram_dashboard_inputs(
+        data_dir, &store,
+        ingestor.as_ref().map(|ing| ing.analytics()),
+        health.as_ref(), schedule.as_ref(), webhook.as_ref());
+    let mut snap = unified_telegram::dashboard_snapshot(&inputs);
+    snap["webhookLiveChecked"] = json!(live && configured);
+    snap["webhookNote"] = json!(if webhook.is_some() {
+        "sanitized live webhook info (URL/secret never shown)"
+    } else if live && configured {
+        "live webhook check failed or unavailable; section absent, not faked"
+    } else {
+        "webhook section absent: set UNIFIED_TELEGRAM_DASHBOARD_LIVE=1 with the token configured for a live sanitized check"
+    });
+    snap
+}
+
+pub(crate) fn telegram_dashboard_html(data_dir: &str) -> String {
+    let store = load_store(data_dir).unwrap_or_default();
+    let ingestor = telegram_ingestor(data_dir).ok();
+    let health = ingestor.as_ref().map(|ing| ing.health(now_unix()));
+    let schedule = load_telegram_schedule(data_dir);
+    let inputs = telegram_dashboard_inputs(
+        data_dir, &store,
+        ingestor.as_ref().map(|ing| ing.analytics()),
+        health.as_ref(), schedule.as_ref(), None);
+    unified_telegram::render_dashboard_html(&inputs)
 }
 
 // ---------------------------------------------------------------------------
@@ -1795,7 +1881,7 @@ pub(crate) const CLI_COMMANDS: &[(&str, &str, &[&str])] = &[
      &["parse", "fetch", "feeds", "bundled", "classify", "opml-import", "opml-export", "search", "help"]),
     ("scanner", "scanner: scan/audit/catalog/checks/resolve/suite/registry/options",
      &["scan", "audit", "catalog", "checks", "resolve", "suite",
-       "registry", "options", "help"]),
+       "registry", "options", "apk", "help"]),
     ("completion", "shell completion script (bash|zsh|fish|powershell)", &[]),
     ("about", "version, config/data paths, capability count", &[]),
     ("embed", "embeddings via the gateway", &[]),
@@ -3230,6 +3316,8 @@ unified scanner suite <host> [--ports=80,443] [--udp-ports=53,123]
                 [--no-discovery] [--no-http] [--no-dns] [--jarm]
                 [--templates] [--subdomains=www,api]
                 [--passive-subdomains] [--authorized]
+unified scanner apk <file.apk>      APK static analysis (JSON only, offline;
+                never executes or extracts; signatures not verified)
 unified scanner registry [--json]   IANA protocol/service coverage (offline)
 unified scanner options [--json]    options inventory + agent scenarios (offline)
   Suite output is one JSON schema. Only the explicitly named host is
@@ -3482,6 +3570,22 @@ pub(crate) fn scanner_cli(args: &[String], bugs: &BugMonitor) -> i32 {
                     }
                 }
                 Err(e) => { eprintln!("scanner: suite failed: {e}"); 1 }
+            }
+        }
+        "apk" => {
+            let Some(path) = opts.pos.first() else {
+                return usage_err("scanner", "apk needs a file path", SCANNER_HELP);
+            };
+            if opts.pos.len() > 1 {
+                return usage_err("scanner", "apk takes exactly one file path", SCANNER_HELP);
+            }
+            // JSON is the single APK output schema (wave 20).
+            match unified_scanner::apk::analyze_apk_path(std::path::Path::new(path)) {
+                Ok(report) => match serde_json::to_string_pretty(&report) {
+                    Ok(json) => { println!("{json}"); 0 }
+                    Err(e) => { eprintln!("scanner: apk JSON failed: {e}"); 1 }
+                },
+                Err(e) => { eprintln!("scanner: apk analysis failed: {e}"); 1 }
             }
         }
         "registry" => {
@@ -3852,6 +3956,12 @@ mod tests {
         let admin = telegram_admin_json(&dir);
         assert!(admin["ingest_health"].is_object(), "{admin}");
         assert!(admin["analytics_rollup"].is_object(), "{admin}");
+        // Wave 20 dashboard inputs wired: reporting + ingestion
+        // sections present, webhook honestly absent offline.
+        assert!(admin["dashboard"]["reporting"].is_object(), "{admin}");
+        assert_eq!(admin["dashboard"]["completeness"]["reporting"], json!(true));
+        assert!(admin["dashboard"]["webhook"].is_null(), "{admin}");
+        assert!(telegram_dashboard_html(&dir).contains("Telegram"));
         // Dry-run carries validation + pure explanation; a zero link
         // limit is reported invalid instead of matching everyone.
         let dry = automation_dry_run("see https://example.com now", -1001, 1, 1,
@@ -4158,6 +4268,13 @@ mod tests {
             &["unified", "scanner", "scan", "127.0.0.1", "--ports=abc,99999"]), &bugs), 2,
             "invalid ports are usage errors, never silently dropped");
         assert_eq!(scanner_cli(&argv(&["unified", "scanner", "bogus"]), &bugs), 2);
+        // Wave 20 APK wiring: usage without a path, honest failure
+        // for a missing file (JSON report on success is scanner-crate
+        // proven; CLI never fabricates one).
+        assert_eq!(scanner_cli(&argv(&["unified", "scanner", "apk"]), &bugs), 2);
+        assert_eq!(scanner_cli(&argv(
+            &["unified", "scanner", "apk", "/nonexistent/nope.apk"]), &bugs), 1);
+        assert!(SCANNER_HELP.contains("scanner apk"));
         assert!(parse_ports(Some("80,443")).is_ok());
         assert!(parse_ports(Some("0")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
