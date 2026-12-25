@@ -32,6 +32,7 @@
 //! Monitor events carry operation codes only, never input values.
 
 pub mod behavior;
+pub mod matrix_coverage;
 pub mod depth;
 pub mod depth13;
 pub mod depth14;

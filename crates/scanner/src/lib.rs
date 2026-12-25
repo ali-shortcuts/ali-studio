@@ -1,8 +1,10 @@
 //! Scanner section (mr-scanner core role), native Rust.
 //! DNS resolution, TCP connect probing, HTTP banner grab, confidence
-//! scoring (log-odds, in the spirit of ConfidenceEngineV3). The Android
+//! scoring (log-odds, in the spirit of ConfidenceEngineV3), and the
+//! APK static analyser equivalent ([`apk`], wave 20). The Android
 //! app stays a separate client; cellular/zero-rating probes are
 //! Android-only and honestly out of scope for the desktop core.
+pub mod apk;
 pub mod audit;
 pub mod catalog;
 pub mod checks;
