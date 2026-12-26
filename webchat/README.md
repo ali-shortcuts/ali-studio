@@ -134,3 +134,16 @@ card stays local-only and says so.
 - Real gateway tool-call passthrough per provider/model is unproven here.
 - Website models appear only if `/v1/models` exposes them.
 - Cross-origin base URL use needs gateway CORS (same-origin needs none).
+
+## Wave 21 UI fixes
+
+Agent-mode Send (toast no longer eats clicks; tool-rejection retries
+without tools), doctor `{en,fa}` details, Sections object-map rows,
+pipeline result rendering (elapsed progress, runs polling, pending
+result survives Refresh), progressive Console cards, authenticated
+Telegram dashboard button, bundled news sources fetch, browser-saved
+scanner history merged with backend history, internal predecessor
+names cleaned from all display text, single admin-token gate per
+screen with locked actions, Settings dialog sticky head/actions,
+Skills registry totals from payload counts (120-card render cap),
+mobile bottom nav fits all 8 sections, suggestion chips send.

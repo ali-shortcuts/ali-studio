@@ -110,8 +110,11 @@ trap 'rm -rf "$STAGE"' EXIT INT TERM
 mkdir -p "$STAGE/$PKG_NAME"
 cp "$BIN" "$STAGE/$PKG_NAME/unified"
 if [ "${UNIFIED_STRIP:-1}" != 0 ] && command -v strip >/dev/null 2>&1; then
-    strip "$STAGE/$PKG_NAME/unified"
-    echo "Stripped packaged binary copy (UNIFIED_STRIP=0 to keep symbols)."
+    if strip "$STAGE/$PKG_NAME/unified" 2>/dev/null; then
+        echo "Stripped packaged binary copy (UNIFIED_STRIP=0 to keep symbols)."
+    else
+        echo "package: strip failed; packaging unstripped binary copy" >&2
+    fi
 fi
 cp "$INSTALLER_DIR/install.sh" "$INSTALLER_DIR/uninstall.sh" \
    "$INSTALLER_DIR/README.md" "$STAGE/$PKG_NAME/"
@@ -142,6 +145,16 @@ if grep -nE 'v[0-9]+\.[0-9]+\.[0-9]+' \
 fi
 grep -q "VERSION=\"$VERSION\"" "$STAGE/$PKG_NAME/install.sh" || {
     echo "rebuild: FAIL installer VERSION is not $VERSION" >&2; exit 1; }
+# Bare three-number version fields (e.g. "plugin_version": "0.1.0" or
+# "version": "0.1.0") are user-visible too and must be two numbers; the
+# v-prefixed grep above cannot see them. Dependency version tables in
+# THIRD-PARTY-NOTICES.md are not product versions and stay exempt.
+if grep -nE '"(plugin_)?version"[[:space:]]*:[[:space:]]*"v?[0-9]+\.[0-9]+\.[0-9]+"' \
+        "$STAGE/$PKG_NAME/install.sh" "$STAGE/$PKG_NAME/uninstall.sh" \
+        "$STAGE/$PKG_NAME/README.md" "$STAGE/$PKG_NAME/webchat/"*; then
+    echo "rebuild: FAIL three-number version field found above (must be two numbers)" >&2
+    exit 1
+fi
 
 TARBALL="$OUT_DIR/$PKG_NAME.tar.gz"
 TMP_TARBALL="$OUT_DIR/.$PKG_NAME.tar.gz.tmp.$$"

@@ -36,13 +36,26 @@ pub fn parse_timestamp(s: &str) -> EResult<u64> {
         _ => return Err(err(format!("bad timestamp: {s}"))),
     };
     let parse = |v: &str| -> EResult<u64> {
+        // Digits only: u64::from_str would also accept a leading '+'.
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(err(format!("bad timestamp number in {s}")));
+        }
         v.parse::<u64>().map_err(|_| err(format!("bad timestamp number in {s}")))
     };
     let (h, m, sec) = (parse(h)?, parse(m)?, parse(sec)?);
     if m >= 60 || sec >= 60 {
         return Err(err(format!("minutes/seconds out of range: {s}")));
     }
-    Ok(((h * 60 + m) * 60 + sec) * 1000 + parse(frac)?)
+    // Checked: an absurd hour count must be an error, not an
+    // overflow panic (debug) or a wrapped small timestamp (release).
+    let frac_ms = parse(frac)?;
+    h.checked_mul(60)
+        .and_then(|v| v.checked_add(m))
+        .and_then(|v| v.checked_mul(60))
+        .and_then(|v| v.checked_add(sec))
+        .and_then(|v| v.checked_mul(1000))
+        .and_then(|v| v.checked_add(frac_ms))
+        .ok_or_else(|| err(format!("timestamp out of range: {s}")))
 }
 
 pub fn format_timestamp(ms: u64, vtt: bool) -> String {
@@ -54,15 +67,38 @@ pub fn format_timestamp(ms: u64, vtt: bool) -> String {
 }
 
 fn parse_cues(text: &str, vtt: bool) -> EResult<Vec<Cue>> {
+    // A BOM is common in both SRT and WebVTT files; strip it once.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut lines = normalized.lines().peekable();
+    let all_lines: Vec<&str> = normalized.lines().collect();
+    let mut start_at = 0usize;
     if vtt {
-        // Optional BOM, then the WEBVTT header line is required.
-        let first = lines.next().unwrap_or("").trim_start_matches('\u{feff}');
-        if !first.starts_with("WEBVTT") {
+        // The signature is exactly "WEBVTT", optionally followed by
+        // a space/tab and header text -- "WEBVTTXYZ" is not a header.
+        let first = all_lines.first().copied().unwrap_or("");
+        let signature_ok = first == "WEBVTT"
+            || first.starts_with("WEBVTT ")
+            || first.starts_with("WEBVTT\t");
+        if !signature_ok {
             return Err(err("WebVTT input must start with WEBVTT header"));
         }
+        start_at = 1;
+        // Header metadata (Kind:/Language:/...) runs until the first
+        // blank line. Only consume it when a blank line really ends
+        // the header block, so a cue straight after the signature
+        // (no blank line) is still parsed as a cue.
+        let mut probe = start_at;
+        while probe < all_lines.len() && !all_lines[probe].trim().is_empty() {
+            probe += 1;
+        }
+        if probe > start_at
+            && probe < all_lines.len()
+            && !all_lines[start_at..probe].iter().any(|l| l.contains("-->"))
+        {
+            start_at = probe;
+        }
     }
+    let lines = all_lines[start_at..].iter().copied();
     let mut cues = Vec::new();
     let mut block: Vec<&str> = Vec::new();
     let flush = |block: &mut Vec<&str>, cues: &mut Vec<Cue>| -> EResult<()> {
@@ -71,24 +107,38 @@ fn parse_cues(text: &str, vtt: bool) -> EResult<Vec<Cue>> {
         }
         let joined = block.join("\n");
         block.clear();
-        if vtt && (joined.starts_with("NOTE") || joined.starts_with("STYLE")
-            || joined.starts_with("REGION"))
-        {
-            return Ok(()); // metadata blocks, not cues
+        if vtt {
+            // Metadata blocks: the keyword must be the whole first
+            // line or be followed by space/tab, so a cue identifier
+            // like "NOTEBOOK" or "STYLE-guide" stays a cue.
+            let first = joined.lines().next().unwrap_or("");
+            let is_metadata = ["NOTE", "STYLE", "REGION"].iter().any(|kw| {
+                first == *kw
+                    || first.starts_with(&format!("{kw} "))
+                    || first.starts_with(&format!("{kw}\t"))
+            });
+            if is_metadata {
+                return Ok(());
+            }
         }
         let mut blines = joined.lines();
         let mut timing = None;
         let mut text_lines: Vec<&str> = Vec::new();
+        let mut identifier_lines = 0usize;
         for line in blines.by_ref() {
             if line.contains("-->") {
                 timing = Some(line.to_string());
                 text_lines.extend(blines.by_ref());
                 break;
             }
-            // SRT numeric index / WebVTT cue identifier: skip one
-            // leading non-timing line only.
-            if timing.is_none() && text_lines.is_empty() {
-                continue;
+            // SRT numeric index / WebVTT cue identifier: at most one
+            // leading non-timing line; more is a malformed block,
+            // not silently dropped garbage.
+            identifier_lines += 1;
+            if identifier_lines > 1 {
+                return Err(err(format!(
+                    "cue block has more than one line before its timing line: {joined:?}"
+                )));
             }
         }
         let timing = timing.ok_or_else(|| err(format!("cue block lacks timing line: {joined:?}")))?;
@@ -167,11 +217,18 @@ pub fn shift(cues: &[Cue], delta_ms: i64) -> (Vec<Cue>, usize) {
     let mut out = Vec::new();
     let mut dropped = 0;
     for cue in cues {
-        let start = cue.start_ms as i64 + delta_ms;
-        let end = cue.end_ms as i64 + delta_ms;
+        // i128: cue times near u64::MAX and extreme deltas must not
+        // wrap (as i64 cast) or overflow-panic.
+        let mut start = cue.start_ms as i128 + delta_ms as i128;
+        let mut end = cue.end_ms as i128 + delta_ms as i128;
         if end <= 0 {
             dropped += 1;
             continue;
+        }
+        if end > u64::MAX as i128 {
+            // Anchor at the representable end, preserving duration.
+            start -= end - u64::MAX as i128;
+            end = u64::MAX as i128;
         }
         out.push(Cue {
             start_ms: start.max(0) as u64,
@@ -188,6 +245,9 @@ pub fn validate(cues: &[Cue]) -> Vec<String> {
     for (i, cue) in cues.iter().enumerate() {
         if cue.end_ms <= cue.start_ms {
             problems.push(format!("cue {}: end not after start", i + 1));
+        }
+        if cue.text.trim().is_empty() {
+            problems.push(format!("cue {}: empty text", i + 1));
         }
         if i > 0 {
             let prev = &cues[i - 1];

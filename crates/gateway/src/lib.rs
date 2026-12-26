@@ -860,6 +860,71 @@ enum SkipKind {
     BudgetExhausted,
 }
 
+/// Keep the 429-class error with the earliest `Retry-After`:
+/// when every provider is rate-limited, retrying at the earliest
+/// provider's reset can succeed, so a later provider's longer
+/// wait must not overwrite it.
+fn keep_earliest_retry(slot: &mut Option<GatewayError>, err: GatewayError) {
+    let keep = match slot {
+        None => true,
+        Some(prev) => {
+            err.retry_after_secs.unwrap_or(u64::MAX)
+                < prev.retry_after_secs.unwrap_or(u64::MAX)
+        }
+    };
+    if keep {
+        *slot = Some(err);
+    }
+}
+
+/// Final failover error selection, shared by the sequential and
+/// hedged loops. Mixed failures keep the documented precedence
+/// (last attempted, then quota, then circuit-open, then
+/// rate-limited), but an all-429 outcome stays 429 with the
+/// earliest `Retry-After`: a circuit-open skip or a spent
+/// failover budget must not flatten it to 503/502 and drop the
+/// backoff the providers asked for.
+fn select_failover_error(
+    last_err: Option<GatewayError>,
+    quota_err: Option<GatewayError>,
+    overloaded_err: Option<GatewayError>,
+    limited_err: Option<GatewayError>,
+) -> GatewayError {
+    let mut earliest_429: Option<GatewayError> = None;
+    if let Some(e) = quota_err.clone() {
+        keep_earliest_retry(&mut earliest_429, e);
+    }
+    if let Some(e) = limited_err.clone() {
+        keep_earliest_retry(&mut earliest_429, e);
+    }
+    match &last_err {
+        None => {
+            if let Some(e) = earliest_429 {
+                return e;
+            }
+        }
+        Some(e) if e.effective_code() == "failover_budget_exhausted" => {
+            if let Some(e429) = earliest_429 {
+                return e429;
+            }
+        }
+        _ => {}
+    }
+    if let Some(e) = last_err {
+        return e;
+    }
+    if let Some(e) = quota_err {
+        return e;
+    }
+    if let Some(e) = overloaded_err {
+        return e;
+    }
+    if let Some(e) = limited_err {
+        return e;
+    }
+    GatewayError::upstream("all_providers_failed")
+}
+
 /// One prepared hedged attempt (wave 14): gates passed, credential
 /// leased, bucket charged, budget claimed. Owned by the attempt
 /// thread while it calls upstream, returned to the coordinator
@@ -3505,6 +3570,14 @@ impl Gateway {
             let registry = self.routing.lock().unwrap();
             let pressure = registry.pressure_at(&p.id, now);
             if pressure.is_blocking() {
+                // Preserve the upstream Retry-After that armed
+                // this pressure: the remaining wait, not a
+                // fabricated 5s default.
+                let retry_secs = registry
+                    .quota(&p.id)
+                    .and_then(|q| q.rate_limited_until_ms)
+                    .map(|until| until.saturating_sub(now).div_ceil(1000).max(1))
+                    .unwrap_or(5);
                 drop(registry);
                 self.limiter.record_rejection_at(
                     api_key, Some(&p.id), ratelimit::now_ms_monotonic());
@@ -3512,7 +3585,7 @@ impl Gateway {
                     (
                         SkipKind::RateLimited,
                         GatewayError::rate_limited(
-                            &format!("provider {}", p.id), 5),
+                            &format!("provider {}", p.id), retry_secs),
                     )
                 } else {
                     (
@@ -3617,8 +3690,8 @@ impl Gateway {
                     Ok(gate) => gate,
                     Err((kind, error)) => {
                         match kind {
-                            SkipKind::Quota => quota_err = Some(error),
-                            SkipKind::RateLimited => limited_err = Some(error),
+                            SkipKind::Quota => keep_earliest_retry(&mut quota_err, error),
+                            SkipKind::RateLimited => keep_earliest_retry(&mut limited_err, error),
                             SkipKind::Overloaded => overloaded_err = Some(error),
                             SkipKind::BudgetExhausted => last_err = Some(error),
                         }
@@ -3631,32 +3704,25 @@ impl Gateway {
             match provider_result {
                 ProviderResult::Served(outcome) => return Ok(outcome),
                 ProviderResult::ReturnImmediately(e) => return Err(e),
-                ProviderResult::SkippedRateLimited(e) => limited_err = Some(e),
-                ProviderResult::SkippedQuota(e) => quota_err = Some(e),
+                ProviderResult::SkippedRateLimited(e) => keep_earliest_retry(&mut limited_err, e),
+                ProviderResult::SkippedQuota(e) => keep_earliest_retry(&mut quota_err, e),
                 ProviderResult::Failed(e) => {
                     if e.kind == ErrorKind::RateLimited {
-                        limited_err = Some(e);
+                        keep_earliest_retry(&mut limited_err, e);
                     } else if e.kind == ErrorKind::QuotaExceeded {
-                        quota_err = Some(e);
+                        keep_earliest_retry(&mut quota_err, e);
                     } else {
                         last_err = Some(e);
                     }
                 }
             }
         }
-        if let Some(e) = last_err {
-            return Err(e);
-        }
-        if let Some(e) = quota_err {
-            return Err(e);
-        }
-        if let Some(e) = overloaded_err {
-            return Err(e);
-        }
-        if let Some(e) = limited_err {
-            return Err(e);
-        }
-        Err(GatewayError::upstream("all_providers_failed"))
+        Err(select_failover_error(
+            last_err,
+            quota_err,
+            overloaded_err,
+            limited_err,
+        ))
     }
 
     /// Hedged buffered routing (wave 14): same wrapper accounting
@@ -3969,9 +4035,9 @@ impl Gateway {
                                 break;
                             }
                             Err((kind, error)) => match kind {
-                                SkipKind::Quota => quota_err = Some(error),
+                                SkipKind::Quota => keep_earliest_retry(&mut quota_err, error),
                                 SkipKind::RateLimited => {
-                                    limited_err = Some(error)
+                                    keep_earliest_retry(&mut limited_err, error)
                                 }
                                 SkipKind::Overloaded => {
                                     overloaded_err = Some(error)
@@ -4146,9 +4212,9 @@ impl Gateway {
                         self.record_provider_failure(
                             &prepared.provider, &attempt);
                         if attempt.error.kind == ErrorKind::RateLimited {
-                            limited_err = Some(attempt.error);
+                            keep_earliest_retry(&mut limited_err, attempt.error);
                         } else if attempt.error.kind == ErrorKind::QuotaExceeded {
-                            quota_err = Some(attempt.error);
+                            keep_earliest_retry(&mut quota_err, attempt.error);
                         } else {
                             last_err = Some(attempt.error);
                         }
@@ -4168,19 +4234,12 @@ impl Gateway {
                     ("model", Self::monitor_model(&req.model)),
                 ],
             );
-            if let Some(e) = last_err {
-                return Err(e);
-            }
-            if let Some(e) = quota_err {
-                return Err(e);
-            }
-            if let Some(e) = overloaded_err {
-                return Err(e);
-            }
-            if let Some(e) = limited_err {
-                return Err(e);
-            }
-            Err(GatewayError::upstream("all_providers_failed"))
+            Err(select_failover_error(
+                last_err,
+                quota_err,
+                overloaded_err,
+                limited_err,
+            ))
         })
     }
 
@@ -4450,9 +4509,9 @@ impl Gateway {
                                 break;
                             }
                             Err((kind, error)) => match kind {
-                                SkipKind::Quota => quota_err = Some(error),
+                                SkipKind::Quota => keep_earliest_retry(&mut quota_err, error),
                                 SkipKind::RateLimited => {
-                                    limited_err = Some(error)
+                                    keep_earliest_retry(&mut limited_err, error)
                                 }
                                 SkipKind::Overloaded => {
                                     overloaded_err = Some(error)
@@ -4868,11 +4927,17 @@ impl Gateway {
                                 if attempt_error.error.kind
                                     == ErrorKind::RateLimited
                                 {
-                                    limited_err = Some(attempt_error.error);
+                                    keep_earliest_retry(
+                                        &mut limited_err,
+                                        attempt_error.error,
+                                    );
                                 } else if attempt_error.error.kind
                                     == ErrorKind::QuotaExceeded
                                 {
-                                    quota_err = Some(attempt_error.error);
+                                    keep_earliest_retry(
+                                        &mut quota_err,
+                                        attempt_error.error,
+                                    );
                                 } else {
                                     last_err = Some(attempt_error.error);
                                 }
@@ -4919,19 +4984,12 @@ impl Gateway {
                     ("model", Self::monitor_model(&req.model)),
                 ],
             );
-            if let Some(e) = last_err {
-                return Err(e);
-            }
-            if let Some(e) = quota_err {
-                return Err(e);
-            }
-            if let Some(e) = overloaded_err {
-                return Err(e);
-            }
-            if let Some(e) = limited_err {
-                return Err(e);
-            }
-            Err(GatewayError::upstream("all_providers_failed"))
+            Err(select_failover_error(
+                last_err,
+                quota_err,
+                overloaded_err,
+                limited_err,
+            ))
         })
     }
 
@@ -5369,7 +5427,29 @@ impl Gateway {
             stop = StopReason::ToolUse;
         }
         let finish_reason = stop.to_openai().to_string();
-        let usage = resp.usage.unwrap_or_else(|| self.estimate_usage(req, &resp));
+        // Reported usage wins per side; a zero side beside real
+        // input/output is a missing count, not a free request —
+        // estimate only that side instead of billing 0 or
+        // discarding the reported side.
+        let usage = match resp.usage {
+            Some(mut usage) => {
+                let has_output = !resp.text.is_empty()
+                    || !resp.tool_calls.is_empty()
+                    || resp.refusal.as_deref().is_some_and(|r| !r.is_empty())
+                    || resp.reasoning.as_deref().is_some_and(|r| !r.is_empty());
+                if usage.prompt_tokens == 0 || (usage.completion_tokens == 0 && has_output) {
+                    let estimated = self.estimate_usage(req, &resp);
+                    if usage.prompt_tokens == 0 {
+                        usage.prompt_tokens = estimated.prompt_tokens;
+                    }
+                    if usage.completion_tokens == 0 && has_output {
+                        usage.completion_tokens = estimated.completion_tokens;
+                    }
+                }
+                usage
+            }
+            None => self.estimate_usage(req, &resp),
+        };
         ChatOutcome {
             text: resp.text,
             provider: provider.to_string(),
@@ -7023,6 +7103,14 @@ impl Gateway {
                 let mut resp = GatewayResponse::json(
                     200, &outcome.render_client(parsed.encoding_format));
                 resp.headers.push(("x-provider".into(), outcome.provider_id.clone()));
+                if outcome.usage.estimated {
+                    // Estimated counts are labelled, never passed
+                    // off as provider-reported usage.
+                    resp.headers.push((
+                        "x-unified-usage-estimated".into(),
+                        "true".into(),
+                    ));
+                }
                 resp.headers.extend(headers);
                 resp
             }
@@ -7120,6 +7208,7 @@ impl Gateway {
         let resp = transport.map_err(|e| self.transport_error(e).error)?;
         Ok(embeddings::UpstreamReply {
             status: resp.status,
+            retry_after_secs: resp.retry_after_secs(),
             body: serde_json::from_str::<Value>(&resp.body)
                 .unwrap_or_else(|_| json!({})),
         })
@@ -7754,6 +7843,14 @@ impl Gateway {
     /// required (or a virtual key is presented) the caller must
     /// authenticate and the list is filtered to allowed models.
     fn models_visible(&self, api_key: Option<&str>) -> Result<Value, GatewayResponse> {
+        self.models_visible_protocol(api_key, "openai")
+    }
+
+    fn models_visible_protocol(
+        &self,
+        api_key: Option<&str>,
+        protocol: &str,
+    ) -> Result<Value, GatewayResponse> {
         if self.virtual_keys_required
             || api_key
                 .as_deref()
@@ -7763,7 +7860,7 @@ impl Gateway {
                 let mut e = GatewayError::authentication(
                     "a valid virtual key is required");
                 e.code = Some("virtual_key_required".into());
-                return Err(GatewayResponse::error("openai", &e));
+                return Err(GatewayResponse::error(protocol, &e));
             };
             let identity = api_key
                 .as_deref()
@@ -7776,7 +7873,7 @@ impl Gateway {
                     message: "a valid virtual key is required".into(),
                 })
                 .and_then(|key| store.authenticate(key, virtual_keys::now_secs()))
-                .map_err(|denial| GatewayResponse::error("openai", &denial_error(&denial)))?;
+                .map_err(|denial| GatewayResponse::error(protocol, &denial_error(&denial)))?;
             let mut models = self.models();
             if let Some(data) = models["data"].as_array_mut() {
                 data.retain(|row| {
@@ -7869,7 +7966,7 @@ impl Gateway {
             Ok(parsed) => parsed,
             Err(e) => return GatewayResponse::error("anthropic", &e),
         };
-        let models = match self.models_visible(api_key) {
+        let models = match self.models_visible_protocol(api_key, "anthropic") {
             Ok(models) => models,
             Err(resp) => return resp,
         };
@@ -8053,6 +8150,17 @@ impl Gateway {
         } else {
             self.candidates_for(&model, Some(&affinity_req))
         };
+        if candidates.is_empty() && !model.is_empty() {
+            // A named model no provider serves is a 404, never a
+            // silent reroute to an arbitrary provider (which would
+            // bill/serve the wrong model). Only a model-less media
+            // request (e.g. moderations default) may fall back.
+            self.release_virtual_key(authorized);
+            return GatewayResponse::error(
+                "openai",
+                &GatewayError::model_not_found(&model),
+            );
+        }
         if candidates.is_empty() {
             candidates = self.effective_providers().into_iter()
                 .filter(|p| p.enabled
@@ -8077,6 +8185,10 @@ impl Gateway {
             }
         };
         let mut last: Option<GatewayResponse> = None;
+        // All-429 media failover keeps 429 + earliest Retry-After
+        // (see select_failover_error for the chat loops).
+        let mut earliest_429: Option<(u64, GatewayResponse)> = None;
+        let mut saw_non_429_failure = false;
         let mut attempts = 0usize;
         for provider in &candidates {
             let kind = providers::ProviderKind::parse(&provider.kind);
@@ -8125,6 +8237,7 @@ impl Gateway {
             let url = self.apply_path_prefix(&provider.id, url);
             let proxy = self.resolve_proxy(&provider.id, &url);
             if let Err(e) = self.check_egress(&url, proxy.as_ref()) {
+                saw_non_429_failure = true;
                 last = Some(GatewayResponse::error("openai", &e.error));
                 continue;
             }
@@ -8154,8 +8267,13 @@ impl Gateway {
                             | "upstream_server_error" | "model_not_found"));
                     let mut out_headers =
                         vec![("x-provider".into(), provider.id.clone())];
-                    if let Some(retry) = resp.header("retry-after") {
-                        out_headers.push(("retry-after".into(), retry.to_string()));
+                    // Preserve Retry-After in every spelling the
+                    // transport understands (delta, HTTP-date,
+                    // retry-after-ms), normalized to seconds.
+                    if let Some(secs) = resp.retry_after_secs() {
+                        out_headers.push(("Retry-After".into(), secs.to_string()));
+                    } else if let Some(retry) = resp.header("retry-after") {
+                        out_headers.push(("Retry-After".into(), retry.to_string()));
                     }
                     let is_text = resp.content_type()
                         .map(|ct| ct.starts_with("application/json")
@@ -8188,24 +8306,57 @@ impl Gateway {
                     // never the provider's raw 401 blaming the
                     // caller; other statuses keep verbatim
                     // passthrough of the last provider reply.
-                    last = Some(match &classified {
+                    let failure = match &classified {
                         Some(e) if matches!(e.effective_code(),
                             "upstream_auth" | "insufficient_quota"
                             | "upstream_server_error") => {
                             let mut r = GatewayResponse::error("openai", e);
-                            r.headers = out_headers;
+                            // Merge, never overwrite: the classified
+                            // error's Retry-After (e.g. from a
+                            // Google retryDelay body) must survive
+                            // alongside x-provider.
+                            for h in out_headers {
+                                if !r.headers.iter().any(|(n, _)| {
+                                    n.eq_ignore_ascii_case(&h.0)
+                                }) {
+                                    r.headers.push(h);
+                                }
+                            }
                             r
                         }
                         _ => out,
-                    });
+                    };
+                    if failure.status == 429 {
+                        let retry = failure
+                            .headers
+                            .iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))
+                            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                            .unwrap_or(u64::MAX);
+                        if earliest_429
+                            .as_ref()
+                            .is_none_or(|(prev, _)| retry < *prev)
+                        {
+                            earliest_429 = Some((retry, failure.clone()));
+                        }
+                    } else {
+                        saw_non_429_failure = true;
+                    }
+                    last = Some(failure);
                 }
                 Err(e) => {
+                    saw_non_429_failure = true;
                     last = Some(GatewayResponse::error(
                         "openai", &self.transport_error(e).error));
                 }
             }
         }
         self.release_virtual_key(authorized);
+        if !saw_non_429_failure {
+            if let Some((_, resp)) = earliest_429 {
+                return resp;
+            }
+        }
         last.unwrap_or_else(|| GatewayResponse::error("openai",
             &GatewayError::upstream("media passthrough failed on every provider")))
     }
@@ -9485,13 +9636,53 @@ impl Gateway {
                 started.elapsed().as_secs_f64() * 1000.0);
             return resp;
         }
+        // Invalid-JSON errors render in the route's own protocol
+        // shape (Anthropic clients must not get an OpenAI error
+        // envelope, Gemini clients a Google one), and a data-plane
+        // POST with an empty or non-object body is a 400 here
+        // rather than a downstream "model is required" guess.
+        let data_plane_post = method == "POST"
+            && matches!(clean,
+                "/v1/chat/completions" | "/chat/completions"
+                | "/v1/messages" | "/messages"
+                | "/v1/messages/count_tokens" | "/messages/count_tokens"
+                | "/v1/responses" | "/responses"
+                | "/v1/embeddings" | "/embeddings")
+            || (method == "POST" && clean.starts_with("/v1beta/models/"));
+        let invalid_body = |message: String| -> GatewayResponse {
+            let err = GatewayError::invalid("body", message);
+            if clean.starts_with("/v1beta/") {
+                GatewayResponse::json(
+                    400,
+                    &ingress_extras::gemini_error(400, &err.message),
+                )
+            } else if matches!(clean,
+                "/v1/messages" | "/messages"
+                | "/v1/messages/count_tokens" | "/messages/count_tokens")
+            {
+                GatewayResponse::error("anthropic", &err)
+            } else {
+                GatewayResponse::error("openai", &err)
+            }
+        };
         if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            if data_plane_post {
+                return invalid_body(
+                    "request body is empty; a JSON object is required".into(),
+                );
+            }
             return self.handle_http(method, path, headers, &json!({}));
         }
         match serde_json::from_slice::<Value>(raw) {
-            Ok(body) => self.handle_http(method, path, headers, &body),
-            Err(e) => GatewayResponse::error("openai", &GatewayError::invalid(
-                "body", format!("request body is not valid JSON: {e}"))),
+            Ok(body) => {
+                if data_plane_post && !body.is_object() {
+                    return invalid_body(
+                        "request body must be a JSON object".into(),
+                    );
+                }
+                self.handle_http(method, path, headers, &body)
+            }
+            Err(e) => invalid_body(format!("request body is not valid JSON: {e}")),
         }
     }
 
@@ -9566,19 +9757,48 @@ impl Gateway {
                             "instance_id": self.ha.lock().unwrap().instance_id}),
                 )
             }
-            ("GET", "/metrics") => GatewayResponse {
-                status: 200,
-                content_type: "text/plain; version=0.0.4; charset=utf-8".into(),
-                headers: Vec::new(),
-                body: ingress_extras::prometheus_metrics(&self.routing_snapshot())
-                    + &self.metrics.lock().unwrap().prometheus(now_ms()),
-                body_bytes: None,
-            },
+            ("GET", "/metrics") => {
+                // Metrics name providers/models/counters: when
+                // admin auth is configured it is required here
+                // too (a scraper presents the admin token). With
+                // no admin auth configured the standalone server
+                // restricts this route to loopback peers; library
+                // embedders must do the same or configure a token.
+                if self.admin_token.is_some()
+                    || self.oidc.lock().unwrap().is_some()
+                {
+                    if let Err(resp) = self.check_admin(method, headers) {
+                        return resp;
+                    }
+                }
+                GatewayResponse {
+                    status: 200,
+                    content_type: "text/plain; version=0.0.4; charset=utf-8".into(),
+                    headers: Vec::new(),
+                    body: ingress_extras::prometheus_metrics(
+                        &self.routing_snapshot())
+                        + &self.metrics.lock().unwrap().prometheus(now_ms()),
+                    body_bytes: None,
+                }
+            }
             ("GET", "/v1beta/models") => {
                 match self.models_visible(api_key.as_deref()) {
                     Ok(models) => GatewayResponse::json(
                         200, &ingress_extras::gemini_models(&models)),
-                    Err(resp) => resp,
+                    Err(resp) => {
+                        let message = serde_json::from_str::<Value>(&resp.body)
+                            .ok()
+                            .and_then(|v| {
+                                v["error"]["message"].as_str().map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "gateway error".to_string());
+                        let mut out = GatewayResponse::json(
+                            resp.status,
+                            &ingress_extras::gemini_error(resp.status, &message),
+                        );
+                        out.headers = resp.headers;
+                        out
+                    }
                 }
             }
             ("POST", _) if path.starts_with("/v1beta/models/") => {

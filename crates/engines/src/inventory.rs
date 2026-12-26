@@ -127,6 +127,15 @@ pub struct BundleAudit {
 fn licence_text_in(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
     entries.flatten().any(|e| {
+        // A directory named LICENSE or an empty file is not
+        // licence text beside the binary.
+        let is_text_file = e
+            .metadata()
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if !is_text_file {
+            return false;
+        }
         let name = e.file_name().to_string_lossy().to_ascii_lowercase();
         name.starts_with("license")
             || name.starts_with("licence")
@@ -149,16 +158,16 @@ pub fn audit_bundle_dir(dir: &Path) -> BundleAudit {
     }
     let licence = exists && licence_text_in(dir);
     let mut entries = Vec::new();
-    for name in ["ffmpeg", "ffprobe", "blender"] {
+    for name in ["ffmpeg", "ffprobe", "blender", "whisper-cli", "faster-whisper-sidecar"] {
         // Platform executable name first, bare name as fallback so a
         // bundle assembled for the other platform is still audited
         // honestly instead of reported missing.
         let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
         let mut path = dir.join(&exe);
-        let mut meta = std::fs::metadata(&path).ok().filter(|m| m.is_file());
+        let mut meta = std::fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() > 0);
         if meta.is_none() && exe != name {
             let bare = dir.join(name);
-            if let Some(m) = std::fs::metadata(&bare).ok().filter(|m| m.is_file()) {
+            if let Some(m) = std::fs::metadata(&bare).ok().filter(|m| m.is_file() && m.len() > 0) {
                 path = bare;
                 meta = Some(m);
             }

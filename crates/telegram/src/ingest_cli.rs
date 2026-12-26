@@ -164,7 +164,11 @@ impl IngestCliContext {
 type CliResult = Result<Value, (i32, String)>;
 
 fn usage(msg: impl Into<String>) -> (i32, String) {
-    (2, msg.into())
+    // Usage errors echo caller-supplied flag/command names; redact
+    // token-shaped text and flatten control characters so a crafted
+    // argument cannot leak a secret or forge extra log lines.
+    let msg = redact_token_like(&msg.into());
+    (2, msg.chars().map(|c| if c.is_control() { ' ' } else { c }).collect())
 }
 fn fail(msg: impl Into<String>) -> (i32, String) {
     (1, redact_token_like(&msg.into()))
@@ -229,7 +233,10 @@ fn parse_opts(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Res
                 Some((n, v)) => (n, Some(v.to_string())),
                 None => (flag, None),
             };
-            if name.contains("token") || name.contains("secret") || name.contains("password") {
+            let lowered = name.to_ascii_lowercase();
+            if lowered.contains("token") || lowered.contains("secret")
+                || lowered.contains("password") || lowered.contains("api-key")
+                || lowered.contains("api_key") || lowered.contains("apikey") {
                 return Err(usage(format!(
                     "--{name} is refused: secrets come only from the environment \
                      ({TOKEN_ENV}, {WEBHOOK_SECRET_ENV}, {WEBHOOK_PRESENTED_ENV}), \
@@ -1023,11 +1030,11 @@ pub fn run_ingest_cli<T: Transport>(
             webhook_info(ctx, &opts, api)
         }
         ("webhook", "set") => {
-            let opts = parse_opts(&tail, &["url"], &["json"])?;
+            let opts = parse_opts(&tail, &["url", "max-connections"], &["json", "drop-pending"])?;
             webhook_set(ctx, &opts, api)
         }
         ("webhook", "delete") => {
-            let opts = parse_opts(&tail, &[], &["json"])?;
+            let opts = parse_opts(&tail, &[], &["json", "drop-pending"])?;
             webhook_delete(ctx, &opts, api)
         }
         ("review", "list") => {

@@ -256,12 +256,18 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    // Byte-wise: a corrupt stored hash with multi-byte characters
+    // must fail closed, not panic on a char-boundary slice.
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+    bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(text, 16).ok()
+        })
         .collect()
 }
 
@@ -431,6 +437,13 @@ impl CompanionAuth {
         bound_port: u16,
     ) -> Result<(), AuthRejection> {
         self.reload_if_changed();
+        // Duplicate auth-relevant headers are ambiguous (which
+        // token/host did the sender mean?): refuse, never pick one.
+        for name in ["host", TOKEN_HEADER, "origin", "sec-fetch-site"] {
+            if headers.iter().filter(|(n, _)| n == name).count() > 1 {
+                return Err(AuthRejection::new(403, "duplicate_header"));
+            }
+        }
         let get = |name: &str| {
             headers
                 .iter()
@@ -476,6 +489,16 @@ impl CompanionAuth {
         };
 
         let presented = get(TOKEN_HEADER).unwrap_or_default();
+        // A pairing code is 39 chars; anything far longer is not
+        // one and must not be hashed/copied unbounded.
+        if presented.len() > 128 {
+            self.failures += 1;
+            if self.failures >= MAX_FAILURES {
+                self.locked_until = Some(Instant::now() + LOCKOUT);
+                self.failures = 0;
+            }
+            return Err(AuthRejection::new(401, "bad_token"));
+        }
         let presented_hash = sha256(normalize_code(&presented).as_bytes());
         if presented.is_empty() || !ct_eq(&presented_hash, &stored_hash) {
             self.failures += 1;
@@ -509,8 +532,12 @@ impl CompanionAuth {
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
+    // Remove any stale tmp file first: a pre-existing file keeps
+    // its old permissions (and a planted symlink would redirect
+    // the write), so the state file must be created fresh.
+    let _ = std::fs::remove_file(path);
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

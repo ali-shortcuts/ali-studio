@@ -316,9 +316,41 @@ pub struct OptionDiff {
 
 /// A complete, validated set of option values for this section.
 /// Missing keys (from a partial stored profile) read as defaults.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OptionSet {
     values: BTreeMap<String, OptionValue>,
+}
+
+// Manual Deserialize: the derive would accept unknown ids and
+// out-of-range values, bypassing every validation `set`/`from_json`
+// enforce. Stored state must fail closed on load.
+impl<'de> Deserialize<'de> for OptionSet {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            values: BTreeMap<String, OptionValue>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if raw.values.len() > REGISTRY.len() {
+            return Err(serde::de::Error::custom("too many option values"));
+        }
+        let mut set = OptionSet::defaults();
+        for (id, value) in raw.values {
+            let spec = spec(&id)
+                .ok_or_else(|| serde::de::Error::custom(format!("unknown option {id:?}")))?;
+            validate_value(spec, &value).map_err(serde::de::Error::custom)?;
+            set.values.insert(id, value);
+        }
+        let problems = set.validate();
+        if problems.is_empty() {
+            Ok(set)
+        } else {
+            Err(serde::de::Error::custom(problems.join("; ")))
+        }
+    }
 }
 
 impl Default for OptionSet {
@@ -432,13 +464,22 @@ impl OptionSet {
     }
 
     /// Apply another set's non-default values over this one, atomically.
+    /// Cross-field rules are judged on the end state only: an overlay
+    /// that switches polling to webhook passes through an invalid
+    /// intermediate if applied one value at a time.
     pub fn merge_overlay(&mut self, overlay: &OptionSet) -> Result<usize, String> {
         let mut trial = self.clone();
         let mut applied = 0usize;
         for diff in overlay.diff() {
             let value = overlay.get(&diff.id).expect("diff id resolves");
-            trial.set(&diff.id, value)?;
+            let spec = spec(&diff.id).expect("diff id resolves");
+            validate_value(spec, &value)?;
+            trial.values.insert(diff.id, value);
             applied += 1;
+        }
+        let problems = trial.validate();
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
         }
         *self = trial;
         Ok(applied)
@@ -522,11 +563,24 @@ impl OptionSet {
         if values.len() > REGISTRY.len() {
             return Err("too many option values".into());
         }
+        // Apply every value first, then judge cross-field rules on
+        // the end state: a stored webhook profile (polling off,
+        // webhook on) is valid even though the intermediate state
+        // with neither source enabled is not.
         let mut set = Self::defaults();
         for (id, value) in values {
-            set.set_json(id, value)?;
+            let spec = spec(id).ok_or_else(|| format!("unknown option {id:?}"))?;
+            let value = OptionValue::from_json(value)
+                .ok_or_else(|| format!("option {id} must be bool, int or text"))?;
+            validate_value(spec, &value)?;
+            set.values.insert(id.clone(), value);
         }
-        Ok(set)
+        let problems = set.validate();
+        if problems.is_empty() {
+            Ok(set)
+        } else {
+            Err(problems.join("; "))
+        }
     }
 
     pub fn from_json_str(text: &str) -> Result<Self, String> {
@@ -585,10 +639,37 @@ fn valid_profile_name(name: &str) -> bool {
 
 /// Named user profiles over this section's options. Names are plain
 /// labels; profile values go through the same validation as any set.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct OptionProfiles {
     active: Option<String>,
     profiles: BTreeMap<String, OptionSet>,
+}
+
+// Manual Deserialize for the same reason as OptionSet: profile
+// names, the profile cap and the active pointer must validate.
+impl<'de> Deserialize<'de> for OptionProfiles {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            active: Option<String>,
+            profiles: BTreeMap<String, OptionSet>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if raw.profiles.len() > 64 {
+            return Err(serde::de::Error::custom("at most 64 option profiles"));
+        }
+        let mut out = OptionProfiles::new();
+        for (name, set) in raw.profiles {
+            out.add(&name, set).map_err(serde::de::Error::custom)?;
+        }
+        if let Some(active) = raw.active {
+            out.set_active(&active).map_err(serde::de::Error::custom)?;
+        }
+        Ok(out)
+    }
 }
 
 impl OptionProfiles {
@@ -835,7 +916,7 @@ static REGISTRY: &[OptionSpec] = &[
     b("automation.keyword_rules_enabled", "automation", "Keyword rules enabled", "Include the keyword rule in generated rule templates.", true, true, "OptionSet::rule_templates"),
     t("automation.keywords", "automation", "Automation keywords", "Comma-separated keywords for the generated keyword rule. A keyword that looks like a bot token is refused.", "", 2000, true, "OptionSet::rule_templates (automation::Rule)"),
     i("automation.link_limit", "automation", "Link limit per message", "Messages with at least this many links match the generated link rule.", 3, 1, 50, true, "OptionSet::rule_templates (Trigger::LinkCount)"),
-    i("automation.flood_limit_per_minute", "automation", "Flood limit per minute", "Messages per minute from one sender that match the generated flood rule.", 10, 1, 600, true, "OptionSet::rule_templates (Trigger::Flood)"),
+    i("automation.flood_limit_per_minute", "automation", "Flood limit per minute", "Messages per minute from one sender that match the generated flood rule.", 10, 1, 512, true, "OptionSet::rule_templates (Trigger::Flood)"),
     i("automation.spam_score_threshold", "automation", "Automation spam threshold", "Anti-spam score at or above which the generated score rule matches.", 40, 1, 100, true, "OptionSet::rule_templates (Trigger::SpamScoreAtLeast)"),
     c("automation.default_action", "automation", "Default rule action", "Action on generated rules. Restrict and ban are only ever proposals for human review.", "queue_review", &["queue_review", "warn", "delete", "propose_restrict", "propose_ban"], true, "OptionSet::rule_templates (automation::RuleAction)"),
     i("automation.max_rules", "automation", "Max automation rules", "Most rules one engine may hold, never above the engine hard cap.", 200, 1, 200, true, "OptionSet::rule_count_allowed (automation::MAX_RULES)"),
@@ -850,10 +931,10 @@ static REGISTRY: &[OptionSpec] = &[
     b("automation.webhook_enabled", "automation", "Webhook enabled", "Receive updates by webhook with secret-token validation. Cannot run together with polling.", false, true, "OptionSet::ingest_source"),
     c("automation.token_source", "automation", "Bot token source", "The bot token comes only from the environment or secure config. Its value is never an option and never stored here.", "environment", &["environment", "secure_config"], true, "OptionSet::token_env_name (model::TOKEN_ENV)"),
     b("analytics.enabled", "analytics", "Analytics enabled", "Master switch for analytics digests and section building.", true, true, "OptionSet::analytics_active + digest_sections"),
-    i("analytics.retention_days", "analytics", "Analytics retention (days)", "Daily analytics buckets kept, never above the retention hard cap.", 180, 1, 3650, true, "OptionSet::retention_cutoff_unix (analytics::DAILY_RETENTION_DAYS)"),
-    i("analytics.member_history_max", "analytics", "Member history cap", "Member-count snapshots kept per chat, never above the hard cap.", 512, 1, 100000, true, "OptionSet::member_history_cap (analytics::MAX_MEMBER_HISTORY)"),
-    i("analytics.tracked_polls_max", "analytics", "Tracked polls cap", "Polls tracked per chat, never above the hard cap.", 512, 1, 100000, true, "OptionSet::tracked_polls_cap (analytics::MAX_TRACKED_POLLS)"),
-    i("analytics.trend_window_days", "analytics", "Trend window (days)", "Look-back window for trend and attention notes.", 7, 1, 365, true, "OptionSet::trend_window_start_unix"),
+    i("analytics.retention_days", "analytics", "Analytics retention (days)", "Daily analytics buckets kept, never above the retention hard cap.", 180, 1, 180, true, "OptionSet::retention_cutoff_unix (analytics::DAILY_RETENTION_DAYS)"),
+    i("analytics.member_history_max", "analytics", "Member history cap", "Member-count snapshots kept per chat, never above the hard cap.", 512, 1, 512, true, "OptionSet::member_history_cap (analytics::MAX_MEMBER_HISTORY)"),
+    i("analytics.tracked_polls_max", "analytics", "Tracked polls cap", "Polls tracked per chat, never above the hard cap.", 512, 1, 512, true, "OptionSet::tracked_polls_cap (analytics::MAX_TRACKED_POLLS)"),
+    i("analytics.trend_window_days", "analytics", "Trend window (days)", "Look-back window for trend and attention notes, never beyond retained daily buckets.", 7, 1, 180, true, "OptionSet::trend_window_start_unix"),
     c("analytics.anomaly_sensitivity", "analytics", "Anomaly sensitivity", "Reserved. Anomaly and attention notes use fixed figure-backed rules today.", "normal", &["low", "normal", "high"], false, ""),
     b("analytics.digest_enabled", "analytics", "Analytics digest enabled", "Include the daily analytics digest in generated schedule rules.", false, true, "OptionSet::schedule_templates"),
     i("analytics.digest_hour_utc", "analytics", "Digest hour (UTC)", "UTC hour the daily analytics digest is proposed. A human still approves each occurrence.", 8, 0, 23, true, "OptionSet::schedule_templates (schedule::Recurrence::Daily)"),
@@ -867,8 +948,8 @@ static REGISTRY: &[OptionSpec] = &[
     i("moderation.flag_threshold", "moderation", "Anti-spam flag threshold", "Score at or above which a message is flagged for human review. Never an automatic ban.", 40, 1, 100, true, "OptionSet::is_flagged (antispam::SpamScore)"),
     c("moderation.new_member_link_policy", "moderation", "New member link policy", "What happens when a new member posts more links than allowed. Restriction stays a human decision.", "queue_review", &["queue_review", "warn", "delete", "allow"], true, "OptionSet::new_member_link_decision"),
     i("moderation.max_links_new_member", "moderation", "Max links for new members", "Links a new member may post before the link policy applies.", 1, 0, 50, true, "OptionSet::new_member_link_decision"),
-    i("moderation.duplicate_text_threshold", "moderation", "Duplicate text threshold", "Repeats of identical text that count as duplicate flooding.", 3, 2, 1000, true, "OptionSet::duplicate_decision"),
-    i("moderation.flood_messages_per_minute", "moderation", "Flood messages per minute", "Messages per minute from one sender that count as flooding.", 10, 1, 600, true, "OptionSet::flood_decision"),
+    i("moderation.duplicate_text_threshold", "moderation", "Duplicate text threshold", "Repeats of identical text that count as duplicate flooding.", 3, 2, 512, true, "OptionSet::duplicate_decision"),
+    i("moderation.flood_messages_per_minute", "moderation", "Flood messages per minute", "Messages per minute from one sender that count as flooding.", 10, 1, 512, true, "OptionSet::flood_decision"),
     i("moderation.send_rate_per_chat_per_minute", "moderation", "Sends per chat per minute", "Bot sends allowed to one chat per minute before deferring. This only slows the owner's bot down.", 20, 1, 60, true, "OptionSet::send_rate_limiter (bot_api::SendRateLimiter)"),
     i("moderation.send_min_interval_ms", "moderation", "Minimum send interval (ms)", "Minimum gap between bot sends to the same chat.", 1000, 0, 60000, true, "OptionSet::send_rate_limiter"),
     i("moderation.global_sends_per_second", "moderation", "Global sends per second", "Bot sends allowed across all chats per second before deferring.", 30, 1, 100, true, "OptionSet::send_rate_limiter"),
@@ -887,7 +968,7 @@ static REGISTRY: &[OptionSpec] = &[
     i("reporting.max_text_chars", "reporting", "Max evidence text characters", "Characters accepted per evidence item, never above the hard cap.", 4096, 1, 4096, true, "OptionSet::evidence_text_allowed (evidence::MAX_TEXT_CHARS)"),
     b("reporting.require_message_link", "reporting", "Require message link", "Evidence must include at least one message permalink before it counts as ready.", false, true, "OptionSet::evidence_ready"),
     b("reporting.duplicate_check", "reporting", "Duplicate case check", "Warn about existing cases for the same target or evidence before submitting. Warning only; a human decides.", true, true, "OptionSet::duplicate_cases (reporting::find_duplicates)"),
-    i("reporting.flag_threshold", "reporting", "Scam flag threshold", "Anti-scam flag score at or above which a message is queued for review.", 40, 1, 1000, true, "OptionSet::flag_decision (reporting::FLAG_THRESHOLD)"),
+    i("reporting.flag_threshold", "reporting", "Scam flag threshold", "Anti-scam flag score at or above which a message is queued for review.", 40, 1, 100, true, "OptionSet::flag_decision (reporting::FLAG_THRESHOLD)"),
     b("reporting.auto_flag_scam_phrases", "reporting", "Flag scam phrases", "Run anti-scam phrase flagging in administered chats. Flags queue human review; nothing is auto-reported.", true, true, "OptionSet::flag_text (reporting::flag_message)"),
     b("reporting.official_route_only", "reporting", "Official route only", "Reserved invariant. Reports go once, truthfully, through Telegram's official route; mass and fake reporting do not exist here.", true, false, ""),
     i("reporting.case_sla_days", "reporting", "Case SLA (days)", "Age after which an open reporting case counts as overdue.", 7, 1, 3650, true, "OptionSet::case_overdue"),
@@ -1078,7 +1159,7 @@ impl OptionSet {
     }
 
     pub fn review_overdue(&self, created_unix: i64, now_unix: i64) -> bool {
-        now_unix - created_unix > self.get_int("automation.review_sla_hours") * 3600
+        now_unix.saturating_sub(created_unix) > self.get_int("automation.review_sla_hours").saturating_mul(3600)
     }
 
     pub fn to_ingest_config(&self) -> crate::ingestion::IngestConfig {
@@ -1112,7 +1193,7 @@ impl OptionSet {
         let days = self
             .get_int("analytics.retention_days")
             .min(crate::analytics::DAILY_RETENTION_DAYS);
-        now_unix - days * 86_400
+        now_unix.saturating_sub(days.saturating_mul(86_400))
     }
 
     pub fn member_history_cap(&self) -> usize {
@@ -1126,7 +1207,7 @@ impl OptionSet {
     }
 
     pub fn trend_window_start_unix(&self, now_unix: i64) -> i64 {
-        now_unix - self.get_int("analytics.trend_window_days") * 86_400
+        now_unix.saturating_sub(self.get_int("analytics.trend_window_days").saturating_mul(86_400))
     }
 
     /// Digest section ids enabled by these options, in display order.
@@ -1154,10 +1235,29 @@ impl OptionSet {
         }
     }
 
-    /// Local hour for a UTC hour under the configured offset.
+    /// Local hour at the *start* of a UTC hour under the
+    /// configured offset. For a time inside the hour use
+    /// [`OptionSet::local_hour_at`]: with a sub-hour offset such
+    /// as Kabul (+270 minutes), 00:45 UTC is already 05:15 local,
+    /// while the start of that UTC hour is 04:30 local.
     pub fn local_hour(&self, utc_hour: i64) -> i64 {
-        let offset_hours = self.get_int("analytics.timezone_offset_minutes").div_euclid(60);
-        (utc_hour + offset_hours).rem_euclid(24)
+        self.local_hour_at(utc_hour, 0)
+    }
+
+    /// Local minute of day (0..1440) for a UTC minute of day,
+    /// keeping sub-hour timezone offsets exact.
+    pub fn local_minutes_of_day(&self, utc_minutes_of_day: i64) -> i64 {
+        (utc_minutes_of_day.rem_euclid(1_440)
+            + self.get_int("analytics.timezone_offset_minutes"))
+        .rem_euclid(1_440)
+    }
+
+    /// Local hour (0..24) for a UTC time of day, keeping sub-hour
+    /// timezone offsets exact instead of dropping their minutes.
+    pub fn local_hour_at(&self, utc_hour: i64, utc_minute: i64) -> i64 {
+        self.local_minutes_of_day(
+            utc_hour.rem_euclid(24) * 60 + utc_minute.rem_euclid(60),
+        ) / 60
     }
 
     pub fn is_flagged(&self, score: &crate::antispam::SpamScore) -> bool {
@@ -1281,11 +1381,11 @@ impl OptionSet {
     }
 
     pub fn case_overdue(&self, created_unix: i64, now_unix: i64, terminal: bool) -> bool {
-        !terminal && now_unix - created_unix > self.get_int("reporting.case_sla_days") * 86_400
+        !terminal && now_unix.saturating_sub(created_unix) > self.get_int("reporting.case_sla_days").saturating_mul(86_400)
     }
 
     pub fn case_retention_cutoff_unix(&self, now_unix: i64) -> i64 {
-        now_unix - self.get_int("reporting.retention_days") * 86_400
+        now_unix.saturating_sub(self.get_int("reporting.retention_days").saturating_mul(86_400))
     }
 
     fn schedule_rule(
@@ -1304,7 +1404,7 @@ impl OptionSet {
             recurrence,
             enabled: true,
             expires_at_unix: if expiry_days > 0 {
-                start_unix + expiry_days * 86_400
+                start_unix.saturating_add(expiry_days.saturating_mul(86_400))
             } else {
                 0
             },
@@ -1421,7 +1521,7 @@ impl OptionSet {
     }
 
     pub fn approval_expired(&self, approved_unix: i64, now_unix: i64) -> bool {
-        now_unix - approved_unix > self.get_int("schedules.approval_ttl_hours") * 3600
+        now_unix.saturating_sub(approved_unix) > self.get_int("schedules.approval_ttl_hours").saturating_mul(3600)
     }
 
     pub fn schedule_send_allowed(&self, utc_hour: u32) -> bool {
@@ -1530,5 +1630,66 @@ mod wired_tests {
         assert!(set
             .set("moderation.backoff_base_secs", OptionValue::Int(120))
             .is_err());
+    }
+
+    #[test]
+    fn cross_field_valid_set_survives_json_roundtrip_and_overlay() {
+        // Webhook mode is a valid end state reached via set_many; the
+        // stored form must reload even though applying the diff one
+        // value at a time passes through "neither source enabled".
+        let mut set = OptionSet::defaults();
+        set.set_many(&[
+            ("automation.polling_enabled", OptionValue::Bool(false)),
+            ("automation.webhook_enabled", OptionValue::Bool(true)),
+            ("moderation.backoff_base_secs", OptionValue::Int(120)),
+            ("moderation.backoff_cap_secs", OptionValue::Int(120)),
+        ])
+        .unwrap();
+        let back = OptionSet::from_json(&set.to_json()).unwrap();
+        assert_eq!(back, set);
+        let mut merged = OptionSet::defaults();
+        merged.merge_overlay(&set).unwrap();
+        assert_eq!(merged, set);
+    }
+
+    #[test]
+    fn option_ranges_end_at_their_hard_caps() {
+        // No accepted value may sit above the cap its getter
+        // enforces (accepted-but-dead values lied in the UI).
+        for (id, hard_cap) in [
+            ("analytics.retention_days", crate::analytics::DAILY_RETENTION_DAYS),
+            ("analytics.member_history_max", crate::analytics::MAX_MEMBER_HISTORY as i64),
+            ("analytics.tracked_polls_max", crate::analytics::MAX_TRACKED_POLLS as i64),
+            ("analytics.trend_window_days", crate::analytics::DAILY_RETENTION_DAYS),
+            ("reporting.flag_threshold", 100),
+            ("automation.flood_limit_per_minute", 512),
+            ("moderation.flood_messages_per_minute", 512),
+            ("moderation.duplicate_text_threshold", 512),
+        ] {
+            assert_eq!(spec(id).unwrap().max, Some(hard_cap), "{id}");
+            let mut set = OptionSet::defaults();
+            assert!(
+                set.set(id, OptionValue::Int(hard_cap + 1)).is_err(),
+                "{id} accepted a dead value above its hard cap"
+            );
+            assert!(set.set(id, OptionValue::Int(hard_cap)).is_ok(), "{id} at cap");
+        }
+    }
+
+    #[test]
+    fn local_hour_keeps_sub_hour_timezone_offsets() {
+        // Kabul is UTC+4:30 (the 270-minute default).
+        let set = OptionSet::defaults();
+        assert_eq!(set.local_hour(0), 4, "00:00 UTC is 04:30 local");
+        assert_eq!(set.local_hour_at(0, 29), 4);
+        assert_eq!(set.local_hour_at(0, 30), 5, "00:30 UTC is 05:00 local");
+        assert_eq!(set.local_hour_at(0, 45), 5);
+        assert_eq!(set.local_minutes_of_day(45), 5 * 60 + 15);
+        assert_eq!(set.local_hour_at(23, 45), 4, "wraps past midnight");
+        // A negative sub-hour offset borrows from the previous hour.
+        let mut set = OptionSet::defaults();
+        set.set("analytics.timezone_offset_minutes", OptionValue::Int(-90)).unwrap();
+        assert_eq!(set.local_hour_at(0, 15), 22, "00:15 UTC is 22:45 local");
+        assert_eq!(set.local_hour_at(1, 30), 0);
     }
 }

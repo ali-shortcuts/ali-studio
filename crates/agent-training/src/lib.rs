@@ -24,7 +24,7 @@ pub mod retrieval;
 pub mod routing;
 
 pub use eval::{run_eval, EvalReport, Scores, EVAL_SCOPE};
-pub use memory::{DistilledSkill, RunRecord, SkillStore, StepRecord};
+pub use memory::{DistilledSkill, RunRecord, SkillStore, StepRecord, MAX_RUNS, MAX_STORE_BYTES};
 pub use pack::{pack_sections, render_system_prompt, render_system_prompt_with_examples, HONEST_LABEL, PACK_VERSION};
 pub use policy::{planner_policy, should_ask, verifier_policy};
 pub use retrieval::retrieve;
@@ -291,7 +291,8 @@ mod tests {
             s.record(RunRecord {
                 section: "core".into(), request_summary: "status check".into(),
                 skills: vec!["core.status".into()], tools: vec!["unified_status".into()],
-                plan: vec!["Read status".into()], verification: "Status compared before and after.".into(),
+                plan: vec!["Read status".into(), "Compare sections".into(), "Report".into()],
+                verification: "Status compared before and after.".into(),
                 verified: true, evidence: "status ok".into(),
                 reward: 1.0, predicted_section: Some("core".into()), steps: vec![],
             }).unwrap();
@@ -508,5 +509,265 @@ mod tests {
         dead.tools = vec!["unified_models".to_string()];
         let dead_report = run_eval(&eval_tasks()[..1], &[dead]);
         assert_eq!(dead_report.after.tool_validity, 0.0);
+    }
+
+    #[test]
+    fn regression_tokens_keep_news_status_and_refuse_synonym() {
+        // Stemming must not destroy section/vocabulary words that
+        // legitimately end in 's': "news" -> "new" made the literal
+        // section name unrecognisable to baseline_plan and lost the
+        // section bonus in retrieval; "status" -> "statu" never
+        // matched the synonym lexicon's "status" output. The
+        // lexicon key "refuses" was likewise dead, because tokens()
+        // stems it to "refuse" before synonyms() ever sees it.
+        let toks = retrieval::tokens("news status");
+        assert!(toks.contains("news"), "{toks:?}");
+        assert!(toks.contains("status"), "{toks:?}");
+        assert_eq!(eval::baseline_plan("news briefing").section, "news");
+        assert!(retrieval::expanded_tokens("refuses").contains("website"));
+        // Ordinary plurals still stem.
+        assert!(retrieval::tokens("captions headlines").contains("caption"));
+        // Persian negation words were recognised, but the rival
+        // keyword table was English-only, so a fa hard negative
+        // never actually negated its rival section.
+        #[cfg(feature = "fa-training-data")]
+        assert!(retrieval::negated_sections("نه تلگرام خبرها را جمع کن")
+            .contains("telegram"));
+        // Curriculum stage labels must name the wave-19 wide modes
+        // that stage_examples actually includes at each difficulty.
+        let labels: Vec<&str> = modes::curriculum_stages().iter().map(|(_, l)| *l).collect();
+        for mode in ["wide_specialist", "wide_protocol", "wide_safety"] {
+            assert!(labels.iter().any(|l| l.contains(mode)), "{mode} in {labels:?}");
+        }
+    }
+
+    #[test]
+    fn regression_should_ask_covers_policy_without_substring_false_positives() {
+        // planner_policy().ask_before names overwrite/uninstall,
+        // sign-in, account change and switching provider, but
+        // should_ask recognised none of those phrasings.
+        for action in [
+            "overwrite the file",
+            "uninstall the app",
+            "sign in to the account",
+            "switch provider",
+            "account change",
+        ] {
+            assert!(should_ask(action), "{action}");
+        }
+        // Substring matching also fired on harmless read-only
+        // classes ("pay" in payload, "post" in postpone,
+        // "send" in sender).
+        for action in ["read payload status", "postpone the reading", "list senders"] {
+            assert!(!should_ask(action), "{action}");
+        }
+    }
+
+    #[test]
+    fn regression_nonfinite_weights_stay_bounded() {
+        // Documented clamp [0.1, 2.5] must hold for NaN inputs too:
+        // f64::clamp propagates NaN, so NaN gamma/final reward used
+        // to yield NaN example weights.
+        let w = modes::credit_assignment(&[(true, 1.0), (false, -1.0)], f64::NAN, f64::NAN);
+        assert_eq!(w.len(), 2);
+        assert!(w.iter().all(|x| x.is_finite() && (0.1..=2.5).contains(x)), "{w:?}");
+        // An unvalidated example weight of +inf used to overflow
+        // the i64 retrieval score (panic in debug builds).
+        let mut ex = routing_examples()[0].clone();
+        ex.weight = f64::INFINITY;
+        let request = ex.request.clone();
+        let examples = [ex];
+        let scored = retrieval::retrieve_scored(&request, &examples, 1);
+        assert_eq!(scored.len(), 1);
+        assert!(scored[0].0.abs() < 1000, "score {}", scored[0].0);
+    }
+
+    #[test]
+    fn regression_skill_store_never_overwrites_corrupt_file() {
+        // A corrupt store file used to load as empty, and the next
+        // record() silently overwrote it, destroying the history.
+        let dir = std::env::temp_dir().join(format!("agent-training-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skills.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let run = RunRecord {
+            section: "news".into(), request_summary: "briefing".into(),
+            skills: vec!["news.fetch".into()], tools: vec!["news_fetch".into()],
+            plan: vec!["Fetch".into(), "Classify".into(), "Summarise".into()],
+            verification: "Claims traced to fetched sources.".into(),
+            verified: true, evidence: "3 items".into(),
+            reward: 0.0, predicted_section: None, steps: vec![],
+        };
+        let mut store = SkillStore::with_path(&path);
+        assert!(store.record(run.clone()).is_err(), "corrupt store must fail closed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+        assert!(store.runs.is_empty(), "failed record must not linger in memory");
+        // Persist failure (parent is a regular file) must also roll
+        // back, so a caller retry cannot duplicate the run.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let mut store2 = SkillStore::with_path(blocker.join("skills.json"));
+        assert!(store2.record(run).is_err());
+        assert!(store2.runs.is_empty(), "persist error left a phantom run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_distilled_groups_and_ids_do_not_collide() {
+        // ["a,b"] and ["a","b"] used to share the comma-joined group
+        // key, merging two different patterns into one skill.
+        let mut store = SkillStore::new();
+        let run = |skills: Vec<&str>| RunRecord {
+            section: "news".into(), request_summary: "same request".into(),
+            skills: skills.iter().map(|s| s.to_string()).collect(),
+            tools: vec!["news_fetch".into()],
+            plan: vec!["Fetch".into(), "Classify".into(), "Summarise".into()],
+            verification: "Claims traced to fetched sources.".into(),
+            verified: true, evidence: "3 items".into(),
+            reward: 0.0, predicted_section: None, steps: vec![],
+        };
+        for _ in 0..3 {
+            store.record(run(vec!["news.a,news.b"])).unwrap();
+            store.record(run(vec!["news.a", "news.b"])).unwrap();
+        }
+        let d = store.distilled();
+        assert_eq!(d.len(), 2, "distinct skill sets merged: {d:?}");
+        assert_ne!(d[0].id, d[1].id, "distilled ids collide");
+        assert!(d.iter().all(|s| s.example_requests.len() == 1),
+            "duplicate example requests kept: {d:?}");
+        // A verified run with no plan/skills/tools/request can never
+        // become a valid routing example; refuse it at record time.
+        let mut bad = run(vec!["news.fetch"]);
+        bad.plan.clear();
+        assert!(store.record(bad).is_err());
+        let mut bad = run(vec!["news.fetch"]);
+        bad.request_summary = "  ".into();
+        assert!(store.record(bad).is_err());
+    }
+
+    #[test]
+    fn regression_validate_examples_closes_schema_holes() {
+        let base = routing_examples()[0].clone();
+        let mut ex = base.clone();
+        ex.id = " ".into();
+        assert!(!validate_examples(&[ex]).is_empty(), "blank id accepted");
+        let mut ex = base.clone();
+        ex.plan[0] = "   ".into();
+        assert!(!validate_examples(&[ex]).is_empty(), "blank plan step accepted");
+        let mut ex = base.clone();
+        ex.tools.push(ex.tools[0].clone());
+        assert!(!validate_examples(&[ex]).is_empty(), "duplicate tool accepted");
+        // Ambiguous/refusal/clarify rows teach asking first; with
+        // ask_first=false they teach the opposite of their mode.
+        for mode in ["ambiguous", "refusal_safety", "wide_clarify", "wide_safety"] {
+            let mut ex = base.clone();
+            ex.mode = mode.into();
+            ex.ask_first = false;
+            assert!(!validate_examples(&[ex]).is_empty(), "{mode} without ask_first accepted");
+        }
+        // Request length is characters, not bytes: 4 Persian chars
+        // are 8 bytes but still a too-short request.
+        let mut ex = base.clone();
+        ex.lang = "fa".into();
+        ex.request = "\u{62e}\u{628}\u{631}\u{647}".into();
+        assert!(!validate_examples(&[ex]).is_empty(), "4-char fa request accepted");
+        // lang=fa with a pure-ASCII request is a mislabelled row.
+        let mut ex = base;
+        ex.lang = "fa".into();
+        assert!(!validate_examples(&[ex]).is_empty(), "fa label on ASCII request accepted");
+    }
+
+    #[test]
+    fn regression_negation_and_policy_and_store_fail_closed() {
+        // The negation window inserted EVERY section keyword in
+        // the next 4 tokens, so the positive task after the rival
+        // ("no scanner, check telegram") was negated too.
+        let neg = retrieval::negated_sections("No scanner check the telegram channel");
+        assert!(neg.contains("scanner"), "{neg:?}");
+        assert!(!neg.contains("telegram"), "positive section negated: {neg:?}");
+        let neg = retrieval::negated_sections("Not news show telegram analytics");
+        assert!(neg.contains("news") && !neg.contains("telegram"), "{neg:?}");
+        // fa news synonym emitted "feeds", which tokens() stems to
+        // "feed" in every example, so that half never matched.
+        #[cfg(feature = "fa-training-data")]
+        assert!(retrieval::expanded_tokens("\u{62e}\u{628}\u{631}").contains("feed"));
+        // should_ask missed plain destructive/external/spending
+        // verbs and camelCase action classes.
+        for action in [
+            "remove the old files", "revoke the token", "purchase credits",
+            "buy a licence", "charge the card", "upload the report",
+            "transfer the funds", "truncate the table", "drop table users",
+            "change password", "grant access", "ambiguous goal",
+            "deleteFiles", "exceeding budget",
+        ] {
+            assert!(should_ask(action), "{action}");
+        }
+        // Read-only noun uses must not ask.
+        for action in ["read email status", "list uploads", "show transfer history",
+                       "battery charge status"] {
+            assert!(!should_ask(action), "{action}");
+        }
+        // A verified run that can never become a valid routing
+        // example (unknown section/tool, foreign skill, duplicate
+        // or too-short fields) must be refused at record time,
+        // not distilled into a dead-tool lesson.
+        let good = RunRecord {
+            section: "news".into(), request_summary: "morning briefing".into(),
+            skills: vec!["news.fetch".into()], tools: vec!["news_fetch".into()],
+            plan: vec!["Fetch".into(), "Classify".into(), "Summarise".into()],
+            verification: "Claims traced to fetched sources.".into(),
+            verified: true, evidence: "3 items".into(),
+            reward: 0.0, predicted_section: None, steps: vec![],
+        };
+        let mut store = SkillStore::new();
+        store.record(good.clone()).unwrap();
+        for mutate in [
+            |r: &mut RunRecord| r.section = "banana".into(),
+            |r: &mut RunRecord| r.tools = vec!["made_up_tool".into()],
+            |r: &mut RunRecord| r.tools = vec!["news_classify".into()],
+            |r: &mut RunRecord| r.skills = vec!["telegram.post".into()],
+            |r: &mut RunRecord| r.tools.push("news_fetch".into()),
+            |r: &mut RunRecord| r.plan.truncate(2),
+            |r: &mut RunRecord| r.request_summary = "short".into(),
+            |r: &mut RunRecord| r.verification = "checked".into(),
+            |r: &mut RunRecord| r.predicted_section = Some("banana".into()),
+        ] {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            assert!(store.record(bad).is_err(), "invalid verified run accepted");
+        }
+        assert_eq!(store.runs.len(), 1);
+        // Error-driven generation: duplicate failures must not
+        // duplicate training rows, a refusal/clarify seed must not
+        // lend its plan to a normal failure, and a too-short
+        // request is refused instead of generating an invalid row.
+        let examples = routing_examples();
+        let failure = modes::RoutingFailure {
+            request: "Collect reporting into a briefing".into(),
+            expected_section: "news".into(),
+            predicted_section: "telegram".into(),
+        };
+        let gen = modes::error_driven_examples(
+            &[failure.clone(), failure.clone()], &examples).unwrap();
+        assert_eq!(gen.len(), 1, "duplicate failure duplicated: {gen:?}");
+        assert_eq!(validate_examples(&gen), Vec::<String>::new());
+        let short = modes::RoutingFailure {
+            request: "news?".into(),
+            expected_section: "news".into(),
+            predicted_section: "telegram".into(),
+        };
+        assert!(modes::error_driven_examples(&[short], &examples).is_err());
+        // Eval completeness: a required keyword tokens() drops
+        // (2-letter "ai") could never be hit, capping the score.
+        let task = routing::EvalTask {
+            id: "kw".into(), request: "news briefing".into(),
+            expected_section: "news".into(),
+            required_plan_keywords: vec!["ai".into()],
+        };
+        let mut seed = examples.iter().find(|e| e.section == "news").unwrap().clone();
+        seed.plan = vec!["Fetch ai feeds".into(), "Classify".into(), "Summarise".into()];
+        let report = run_eval(&[task], &[seed]);
+        assert_eq!(report.after.plan_completeness, 1.0, "{:?}", report.after);
     }
 }

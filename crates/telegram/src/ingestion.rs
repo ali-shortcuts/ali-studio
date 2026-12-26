@@ -81,6 +81,14 @@ pub const WEBHOOK_SECRET_HEADER: &str = "X-Telegram-Bot-Api-Secret-Token";
 /// Largest webhook body accepted. Real Bot API updates are far smaller;
 /// anything bigger is rejected before parsing.
 pub const MAX_WEBHOOK_BODY_BYTES: usize = 1_048_576;
+/// Most entries in each sender-context map (recent senders, joined
+/// senders, text fingerprints). Past the cap the stalest entry is
+/// evicted, so distinct-sender floods cannot grow memory without
+/// bound inside the scoring window.
+pub const MAX_SENDER_CONTEXT_ENTRIES: usize = 8_192;
+/// Most timestamps kept per sender/fingerprint (flood and
+/// duplicate thresholds are capped at this in the options registry).
+pub const MAX_CONTEXT_TIMESTAMPS: usize = 512;
 
 // ---------------------------------------------------------------------------
 // Configuration and small public types
@@ -375,6 +383,36 @@ pub struct IngestHealth {
     pub pending: PendingSummary,
     pub warnings_en: Vec<String>,
     pub summary_en: String,
+}
+
+impl IngestHealth {
+    /// Wave-21 one-line health status for CLI/doctor wording:
+    /// `ok`, `attention` (warnings or items waiting over 24h) or
+    /// `waiting` (items pending for a human, nothing wrong). Never
+    /// a placeholder — the figures travel with the status.
+    pub fn status_en(&self) -> String {
+        let pending_total = self.pending.automation_pending
+            .saturating_add(self.pending.scam_pending)
+            .saturating_add(self.pending.join_requests_pending);
+        if !self.warnings_en.is_empty() || self.pending.pending_over_24h > 0 {
+            format!(
+                "attention: {} warning(s), {} item(s) waiting for a human \
+                 ({} over 24 hours). {}",
+                self.warnings_en.len(),
+                pending_total,
+                self.pending.pending_over_24h,
+                self.summary_en
+            )
+        } else if pending_total > 0 {
+            format!(
+                "waiting: {pending_total} item(s) wait for a human; \
+                 ingestion itself is healthy. {}",
+                self.summary_en
+            )
+        } else {
+            format!("ok: ingestion healthy, nothing waiting. {}", self.summary_en)
+        }
+    }
 }
 
 /// Result of a human automation-review approval.
@@ -674,7 +712,9 @@ impl IngestStore for MemoryStore {
         Ok(())
     }
     fn compact(&mut self, mut snapshot: IngestSnapshot) -> Result<u64, IngestError> {
-        snapshot.generation = self.generation + 1;
+        snapshot.generation = self.generation.checked_add(1).ok_or_else(|| {
+            IngestError::Store("journal generation exhausted".to_string())
+        })?;
         self.generation = snapshot.generation;
         self.snapshot = Some(snapshot);
         if !self.keep_journal_on_compact {
@@ -684,26 +724,138 @@ impl IngestStore for MemoryStore {
     }
 }
 
+/// Largest journal/snapshot accepted on load. Loading is bounded
+/// (streamed, never an unbounded read into memory): a hostile or
+/// runaway state file fails closed instead of exhausting memory.
+/// Write caps are smaller, so a journal this build wrote can
+/// always be loaded and compacted again.
+pub const MAX_JOURNAL_LOAD_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_SNAPSHOT_LOAD_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_JOURNAL_WRITE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SNAPSHOT_WRITE_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest single journal line accepted or written. A real entry
+/// carries ids/counts/codes only and is far smaller.
+pub const MAX_JOURNAL_LINE_BYTES: usize = 1024 * 1024;
+/// Most journal entries replayed on load.
+pub const MAX_JOURNAL_ENTRIES: usize = 1_000_000;
+
+/// Open a state file without following a symlink/reparse point at
+/// the final component: a planted link must never redirect a
+/// journal append, snapshot read or lock onto another file.
+fn open_nofollow(
+    path: &Path,
+    opts: &mut std::fs::OpenOptions,
+) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+        const O_NOFOLLOW: i32 = 0o400_000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the link itself, then
+        // refuse it below instead of following it.
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state path is not a plain file (symlink refused)",
+        ));
+    }
+    Ok(file)
+}
+
+fn owner_only(opts: &mut std::fs::OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let _ = opts;
+}
+
 /// File-backed journal + snapshot in one directory
 /// (`journal.jsonl`, `snapshot.json`), fsynced on every commit.
-/// Directory/file permissions are owner-only on Unix where created.
+///
+/// One live `FileStore` per directory, enforced by an exclusive
+/// lock file held for the store's lifetime: two processes (or two
+/// stores in one process) appending/compacting the same journal
+/// would interleave generations and break exactly-once, so the
+/// second opener fails closed. Symlinked state files/directory,
+/// group/other-accessible directories and oversized state files
+/// are likewise refused. Directory/file permissions are
+/// owner-only on Unix.
 #[derive(Debug)]
 pub struct FileStore {
     dir: PathBuf,
     generation: u64,
+    /// Held only for its lock; released when the store drops.
+    _lock: std::fs::File,
 }
 
 impl FileStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<FileStore, IngestError> {
         let dir = dir.as_ref().to_path_buf();
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(IngestError::Store(
+                    "journal directory is a symlink, refusing to follow it".to_string(),
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(IngestError::Store(
+                    "journal directory path exists and is not a directory".to_string(),
+                ));
+            }
+            _ => {}
+        }
         std::fs::create_dir_all(&dir)
             .map_err(|e| IngestError::Store(format!("cannot create journal directory: {e}")))?;
+        // Re-check after creation (a link could have raced in).
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            _ => {
+                return Err(IngestError::Store(
+                    "journal directory is not a plain directory".to_string(),
+                ))
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let mode = std::fs::metadata(&dir)
+                .map(|m| m.permissions().mode())
+                .unwrap_or(0o777);
+            if mode & 0o077 != 0 {
+                return Err(IngestError::Store(
+                    "journal directory must be owner-only (mode 0700)".to_string(),
+                ));
+            }
         }
-        Ok(FileStore { dir, generation: 0 })
+        // Exclusive lock, fail closed if another store holds it.
+        let lock_path = dir.join(".journal.lock");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        owner_only(&mut opts);
+        let lock = open_nofollow(&lock_path, &mut opts).map_err(|e| {
+            IngestError::Store(format!("cannot open journal lock file: {e}"))
+        })?;
+        lock.try_lock().map_err(|e| {
+            IngestError::Store(format!(
+                "journal directory is already in use by another process or store; \
+                 refusing a second writer ({e})"
+            ))
+        })?;
+        Ok(FileStore { dir, generation: 0, _lock: lock })
     }
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -724,62 +876,145 @@ impl FileStore {
         }
         Ok(())
     }
+    /// Bounded read of one state file; `Ok(None)` when absent.
+    fn read_bounded(
+        &self,
+        path: &Path,
+        cap: u64,
+        label: &str,
+    ) -> Result<Option<Vec<u8>>, IngestError> {
+        use std::io::Read;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        let file = match open_nofollow(path, &mut opts) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(IngestError::Store(format!("cannot read {label}: {e}")));
+            }
+        };
+        if file.metadata().map(|m| m.len()).unwrap_or(0) > cap {
+            return Err(IngestError::Store(format!(
+                "{label} exceeds the {cap}-byte load cap, refusing to load it"
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.take(cap + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| IngestError::Store(format!("cannot read {label}: {e}")))?;
+        if bytes.len() as u64 > cap {
+            return Err(IngestError::Store(format!(
+                "{label} exceeds the {cap}-byte load cap, refusing to load it"
+            )));
+        }
+        Ok(Some(bytes))
+    }
 }
 
 impl IngestStore for FileStore {
     fn load(&mut self) -> Result<LoadedState, IngestError> {
-        let snapshot = match std::fs::read_to_string(self.snapshot_path()) {
-            Ok(text) => Some(serde_json::from_str::<IngestSnapshot>(&text).map_err(|e| {
+        let snapshot = match self.read_bounded(
+            &self.snapshot_path(),
+            MAX_SNAPSHOT_LOAD_BYTES,
+            "snapshot",
+        )? {
+            Some(bytes) => Some(serde_json::from_slice::<IngestSnapshot>(&bytes).map_err(|e| {
                 IngestError::Store(format!("snapshot is corrupt, refusing to guess: {e}"))
             })?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(IngestError::Store(format!("cannot read snapshot: {e}"))),
+            None => None,
         };
         let gen = snapshot.as_ref().map(|s| s.generation).unwrap_or(0);
         self.generation = gen;
         let mut entries = Vec::new();
         let mut repair_newline = false;
-        match std::fs::read(self.journal_path()) {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                let ends_with_newline = bytes.last() == Some(&b'\n') || bytes.is_empty();
-                let lines: Vec<&str> = text.lines().collect();
-                let mut valid_bytes = 0usize;
-                for (i, line) in lines.iter().enumerate() {
+        // Stream the journal line by line under byte/entry caps
+        // instead of reading it whole into memory.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        match open_nofollow(&self.journal_path(), &mut opts) {
+            Ok(file) => {
+                if file.metadata().map(|m| m.len()).unwrap_or(0)
+                    > MAX_JOURNAL_LOAD_BYTES
+                {
+                    return Err(IngestError::Store(format!(
+                        "journal exceeds the {MAX_JOURNAL_LOAD_BYTES}-byte load cap, \
+                         refusing to load it"
+                    )));
+                }
+                use std::io::{BufRead, Read};
+                let mut reader = std::io::BufReader::new(file);
+                let mut total_bytes: u64 = 0;
+                let mut valid_bytes: u64 = 0;
+                let mut line_no: usize = 0;
+                loop {
+                    let mut chunk = Vec::new();
+                    let read = reader
+                        .by_ref()
+                        .take(MAX_JOURNAL_LINE_BYTES as u64 + 2)
+                        .read_until(b'\n', &mut chunk)
+                        .map_err(|e| {
+                            IngestError::Store(format!("cannot read journal: {e}"))
+                        })?;
+                    if read == 0 {
+                        break;
+                    }
+                    line_no += 1;
+                    total_bytes = total_bytes.saturating_add(read as u64);
+                    if total_bytes > MAX_JOURNAL_LOAD_BYTES {
+                        return Err(IngestError::Store(format!(
+                            "journal exceeds the {MAX_JOURNAL_LOAD_BYTES}-byte load cap, \
+                             refusing to load it"
+                        )));
+                    }
+                    let ends_with_newline = chunk.last() == Some(&b'\n');
+                    if chunk.len() > MAX_JOURNAL_LINE_BYTES + 1 {
+                        return Err(IngestError::Store(format!(
+                            "journal line {line_no} exceeds the \
+                             {MAX_JOURNAL_LINE_BYTES}-byte line cap, refusing to guess"
+                        )));
+                    }
+                    let line = String::from_utf8_lossy(&chunk);
+                    let line = line.trim_end_matches(['\n', '\r']);
                     if line.trim().is_empty() {
-                        valid_bytes += line.len() + 1;
+                        valid_bytes += read as u64;
                         continue;
                     }
                     match serde_json::from_str::<JournalLine>(line) {
                         Ok(parsed) => {
-                            valid_bytes += line.len() + 1;
-                            if i + 1 == lines.len() && !ends_with_newline {
-                                // Complete record, torn only before its
-                                // newline: it parses, so it counts as
-                                // committed; repair the terminator so the
-                                // next append starts on a fresh line.
+                            valid_bytes += read as u64;
+                            if !ends_with_newline {
+                                // Complete record, torn only before
+                                // its newline: it parses, so it
+                                // counts as committed; repair the
+                                // terminator so the next append
+                                // starts on a fresh line.
                                 repair_newline = true;
                             }
                             if parsed.generation >= gen {
+                                if entries.len() >= MAX_JOURNAL_ENTRIES {
+                                    return Err(IngestError::Store(format!(
+                                        "journal holds more than {MAX_JOURNAL_ENTRIES} \
+                                         entries, refusing to load it"
+                                    )));
+                                }
                                 entries.push(parsed.entry);
                             }
                         }
                         Err(e) => {
-                            let is_last = i + 1 == lines.len();
-                            if is_last && !ends_with_newline {
-                                // Torn tail from a crash mid-append: the
-                                // commit never returned, so the update
-                                // was never applied. Truncate it so the
-                                // next append starts clean.
-                                let f = std::fs::OpenOptions::new()
-                                    .write(true)
-                                    .open(self.journal_path())
+                            if !ends_with_newline {
+                                // Torn tail from a crash mid-append:
+                                // the commit never returned, so the
+                                // update was never applied. Truncate
+                                // it so the next append starts clean.
+                                let mut wopts = std::fs::OpenOptions::new();
+                                wopts.write(true);
+                                let f = open_nofollow(&self.journal_path(), &mut wopts)
                                     .map_err(|e| {
                                         IngestError::Store(format!(
                                             "cannot repair torn journal tail: {e}"
                                         ))
                                     })?;
-                                f.set_len(valid_bytes as u64).map_err(|e| {
+                                f.set_len(valid_bytes).map_err(|e| {
                                     IngestError::Store(format!(
                                         "cannot repair torn journal tail: {e}"
                                     ))
@@ -792,8 +1027,7 @@ impl IngestStore for FileStore {
                                 break;
                             }
                             return Err(IngestError::Store(format!(
-                                "journal line {} is corrupt, refusing to guess: {e}",
-                                i + 1
+                                "journal line {line_no} is corrupt, refusing to guess: {e}"
                             )));
                         }
                     }
@@ -803,9 +1037,9 @@ impl IngestStore for FileStore {
             Err(e) => return Err(IngestError::Store(format!("cannot read journal: {e}"))),
         }
         if repair_newline {
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(self.journal_path())
+            let mut opts = std::fs::OpenOptions::new();
+            opts.append(true);
+            let mut f = open_nofollow(&self.journal_path(), &mut opts)
                 .map_err(|e| IngestError::Store(format!("cannot repair journal: {e}")))?;
             f.write_all(b"\n")
                 .map_err(|e| IngestError::Store(format!("cannot repair journal: {e}")))?;
@@ -823,18 +1057,29 @@ impl IngestStore for FileStore {
         let mut text = serde_json::to_string(&line)
             .map_err(|e| IngestError::Store(format!("cannot serialize journal entry: {e}")))?;
         text.push('\n');
+        if text.len() > MAX_JOURNAL_LINE_BYTES {
+            return Err(IngestError::Store(format!(
+                "journal entry exceeds the {MAX_JOURNAL_LINE_BYTES}-byte line cap; \
+                 nothing was committed"
+            )));
+        }
         let path = self.journal_path();
-        let existed = path.exists();
+        let existed = std::fs::symlink_metadata(&path).is_ok();
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&path)
+        owner_only(&mut opts);
+        let mut f = open_nofollow(&path, &mut opts)
             .map_err(|e| IngestError::Store(format!("cannot open journal: {e}")))?;
+        let current = f
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|e| IngestError::Store(format!("cannot stat journal: {e}")))?;
+        if current.saturating_add(text.len() as u64) > MAX_JOURNAL_WRITE_BYTES {
+            return Err(IngestError::Store(format!(
+                "journal reached the {MAX_JOURNAL_WRITE_BYTES}-byte write cap; \
+                 compact it before committing more (nothing was committed)"
+            )));
+        }
         f.write_all(text.as_bytes())
             .map_err(|e| IngestError::Store(format!("cannot append to journal: {e}")))?;
         f.sync_all()
@@ -846,38 +1091,61 @@ impl IngestStore for FileStore {
     }
 
     fn compact(&mut self, mut snapshot: IngestSnapshot) -> Result<u64, IngestError> {
-        snapshot.generation = self.generation + 1;
+        snapshot.generation = self.generation.checked_add(1).ok_or_else(|| {
+            IngestError::Store("journal generation exhausted".to_string())
+        })?;
         let text = serde_json::to_string(&snapshot)
             .map_err(|e| IngestError::Store(format!("cannot serialize snapshot: {e}")))?;
-        let tmp = self.dir.join("snapshot.json.tmp");
-        {
+        if text.len() as u64 > MAX_SNAPSHOT_WRITE_BYTES {
+            return Err(IngestError::Store(format!(
+                "snapshot exceeds the {MAX_SNAPSHOT_WRITE_BYTES}-byte write cap; \
+                 journal left untouched"
+            )));
+        }
+        // Unique create_new temp: the fixed snapshot.json.tmp name
+        // let a pre-planted symlink redirect the snapshot write,
+        // and concurrent compactions clobber each other.
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self.dir.join(format!(
+            "snapshot.json.tmp.{}-{n}",
+            std::process::id()
+        ));
+        let write_tmp = |tmp: &Path| -> Result<(), IngestError> {
             let mut opts = std::fs::OpenOptions::new();
-            opts.create(true).write(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
+            opts.create_new(true).write(true);
+            owner_only(&mut opts);
             let mut f = opts
-                .open(&tmp)
+                .open(tmp)
                 .map_err(|e| IngestError::Store(format!("cannot write snapshot: {e}")))?;
             f.write_all(text.as_bytes())
                 .map_err(|e| IngestError::Store(format!("cannot write snapshot: {e}")))?;
             f.sync_all()
                 .map_err(|e| IngestError::Store(format!("cannot sync snapshot: {e}")))?;
+            Ok(())
+        };
+        if let Err(e) = write_tmp(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, self.snapshot_path())
-            .map_err(|e| IngestError::Store(format!("cannot install snapshot: {e}")))?;
-        self.sync_dir()?;
-        // Snapshot is durable: from here, old journal lines are covered
-        // by generation filtering even if truncation below fails or the
-        // process crashes first.
+        if let Err(e) = std::fs::rename(&tmp, self.snapshot_path()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(IngestError::Store(format!(
+                "cannot install snapshot: {e}"
+            )));
+        }
+        // The snapshot is installed from this instant: adopt its
+        // generation before any fallible step, or a sync failure
+        // would leave later commits stamped with the old generation
+        // and filtered out as already-covered on reload.
         self.generation = snapshot.generation;
+        self.sync_dir()?;
         let journal = self.journal_path();
-        if journal.exists() {
-            let f = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&journal)
+        if std::fs::symlink_metadata(&journal).is_ok() {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true);
+            let f = open_nofollow(&journal, &mut opts)
                 .map_err(|e| IngestError::Store(format!("cannot truncate journal: {e}")))?;
             f.set_len(0)
                 .map_err(|e| IngestError::Store(format!("cannot truncate journal: {e}")))?;
@@ -1013,6 +1281,72 @@ impl Default for SenderContext {
     }
 }
 
+/// Evict the stalest entry when a timestamp map is at its cap and
+/// `key` is new. Time-based pruning alone cannot bound these maps:
+/// distinct senders inside one scoring window (or with future
+/// timestamps) never age out.
+fn make_room_times<K: Copy + Eq + std::hash::Hash>(
+    map: &mut HashMap<K, Vec<i64>>,
+    key: K,
+) {
+    if map.contains_key(&key) || map.len() < MAX_SENDER_CONTEXT_ENTRIES {
+        return;
+    }
+    if let Some(victim) = map
+        .iter()
+        .min_by_key(|(_, times)| times.iter().max().copied().unwrap_or(i64::MIN))
+        .map(|(k, _)| *k)
+    {
+        map.remove(&victim);
+    }
+}
+
+fn make_room_joined(map: &mut HashMap<(i64, i64), i64>, key: (i64, i64)) {
+    if map.contains_key(&key) || map.len() < MAX_SENDER_CONTEXT_ENTRIES {
+        return;
+    }
+    // The longest-joined sender is the least likely to still be a
+    // new member, so it goes first.
+    if let Some(victim) = map.iter().min_by_key(|(_, at)| **at).map(|(k, _)| *k) {
+        map.remove(&victim);
+    }
+}
+
+fn push_timestamp(times: &mut Vec<i64>, at_unix: i64) {
+    times.push(at_unix);
+    if times.len() > MAX_CONTEXT_TIMESTAMPS {
+        times.retain(|t| *t > at_unix.saturating_sub(3_600));
+        // A flood inside the window must not grow the vec without
+        // bound: keep the newest timestamps.
+        if times.len() > MAX_CONTEXT_TIMESTAMPS {
+            times.drain(..times.len() - MAX_CONTEXT_TIMESTAMPS);
+        }
+    }
+}
+
+/// Cap a restored timestamp map (saved state is untrusted): newest
+/// entries win, each timestamp list keeps its newest values.
+fn cap_restored_times<K: Copy + Eq + std::hash::Hash + Ord>(
+    entries: Vec<(K, Vec<i64>)>,
+) -> HashMap<K, Vec<i64>> {
+    let mut entries: Vec<(K, Vec<i64>)> = entries
+        .into_iter()
+        .map(|(key, mut times)| {
+            times.sort_unstable();
+            if times.len() > MAX_CONTEXT_TIMESTAMPS {
+                times.drain(..times.len() - MAX_CONTEXT_TIMESTAMPS);
+            }
+            (key, times)
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.1.iter().max().cmp(&a.1.iter().max()).then(a.0.cmp(&b.0))
+    });
+    entries.dedup_by_key(|e| e.0);
+    entries.truncate(MAX_SENDER_CONTEXT_ENTRIES);
+    entries.into_iter().collect()
+}
+
 impl SenderContext {
     fn score_context(
         &self,
@@ -1027,12 +1361,12 @@ impl SenderContext {
             if let Some(times) = self.recent.get(&(chat_id, sender)) {
                 last_minute = times
                     .iter()
-                    .filter(|t| **t > at_unix - 60 && **t <= at_unix)
+                    .filter(|t| **t > at_unix.saturating_sub(60) && **t <= at_unix)
                     .count() as u32;
             }
             if let Some(joined) = self.joined_at.get(&(chat_id, sender)) {
-                new_member = at_unix - *joined >= 0
-                    && at_unix - *joined <= new_member_window_secs;
+                new_member = at_unix.saturating_sub(*joined) >= 0
+                    && at_unix.saturating_sub(*joined) <= new_member_window_secs;
             }
         }
         let duplicates = fingerprint
@@ -1040,7 +1374,7 @@ impl SenderContext {
             .map(|times| {
                 times
                     .iter()
-                    .filter(|t| **t > at_unix - 3_600 && **t <= at_unix)
+                    .filter(|t| **t > at_unix.saturating_sub(3_600) && **t <= at_unix)
                     .count() as u32
             })
             .unwrap_or(0);
@@ -1055,6 +1389,7 @@ impl SenderContext {
     fn apply_record(&mut self, record: &IngestRecord) {
         if let Some(chat_id) = record.chat_id {
             for user in &record.joined_user_ids {
+                make_room_joined(&mut self.joined_at, (chat_id, *user));
                 self.joined_at.insert((chat_id, *user), record.at_unix);
             }
             for user in &record.left_user_ids {
@@ -1062,18 +1397,18 @@ impl SenderContext {
             }
             if record.context_message {
                 if let Some(sender) = record.sender_id {
-                    let times = self.recent.entry((chat_id, sender)).or_default();
-                    times.push(record.at_unix);
-                    if times.len() > 512 {
-                        times.retain(|t| *t > record.at_unix - 3_600);
-                    }
+                    make_room_times(&mut self.recent, (chat_id, sender));
+                    push_timestamp(
+                        self.recent.entry((chat_id, sender)).or_default(),
+                        record.at_unix,
+                    );
                 }
                 if let Some(fp) = record.text_fingerprint {
-                    let times = self.fingerprints.entry((chat_id, fp)).or_default();
-                    times.push(record.at_unix);
-                    if times.len() > 512 {
-                        times.retain(|t| *t > record.at_unix - 3_600);
-                    }
+                    make_room_times(&mut self.fingerprints, (chat_id, fp));
+                    push_timestamp(
+                        self.fingerprints.entry((chat_id, fp)).or_default(),
+                        record.at_unix,
+                    );
                 }
             }
         }
@@ -1084,11 +1419,11 @@ impl SenderContext {
     /// window relative to the newest event seen. Only sweeps when the
     /// maps are large, so the common path stays O(1).
     fn prune(&mut self, now_unix: i64) {
-        if self.recent.len() + self.fingerprints.len() < 4_096 {
+        if self.recent.len() + self.fingerprints.len() + self.joined_at.len() < 4_096 {
             return;
         }
-        let cutoff = now_unix - 3_600;
-        let joined_cutoff = now_unix - self.new_member_window_secs.max(3_600);
+        let cutoff = now_unix.saturating_sub(3_600);
+        let joined_cutoff = now_unix.saturating_sub(self.new_member_window_secs.max(3_600));
         self.joined_at.retain(|_, at| *at > joined_cutoff);
         self.recent.retain(|_, times| {
             times.retain(|t| *t > cutoff);
@@ -1303,7 +1638,8 @@ fn classify(update: &Update, now_unix: i64) -> Classified<'_> {
             c.sender_id = ans.user.as_ref().map(|u| u.id);
         }
         c.poll_id = Some(ans.poll_id.clone());
-        c.poll_votes = 1;
+        // Empty option_ids is a retracted vote, not a vote.
+        c.poll_votes = u64::from(!ans.option_ids.is_empty());
     }
     if let Some(cm) = &update.chat_member {
         if c.kind == UpdateKind::Other {
@@ -1311,14 +1647,8 @@ fn classify(update: &Update, now_unix: i64) -> Classified<'_> {
             c.sender_id = Some(cm.new_chat_member.user.id);
         }
         note_at(cm.date, &mut first_at);
-        let was_in = matches!(
-            cm.old_chat_member.status.as_str(),
-            "member" | "administrator" | "creator" | "restricted"
-        );
-        let is_in = matches!(
-            cm.new_chat_member.status.as_str(),
-            "member" | "administrator" | "creator" | "restricted"
-        );
+        let was_in = cm.old_chat_member.is_in_chat();
+        let is_in = cm.new_chat_member.is_in_chat();
         if let Some(r) = recorded.as_mut() {
             if !was_in && is_in {
                 r.joins += 1;
@@ -1476,38 +1806,73 @@ impl<S: IngestStore> Ingestor<S> {
                 )));
             }
             ingestor.next_offset = snapshot.next_offset.max(0);
-            // Sanitize: only positive ids can ever have been committed.
+            // Sanitize: only positive ids can ever have been
+            // committed, and only the dedup retention is kept
+            // (older ids fold into the horizon watermark).
             ingestor.processed = snapshot
                 .processed_ids
                 .into_iter()
                 .filter(|id| *id > 0)
                 .collect();
             ingestor.dedup_horizon = snapshot.dedup_horizon.filter(|h| *h > 0);
+            while ingestor.processed.len() > ingestor.config.dedup_retention {
+                if let Some(oldest) = ingestor.processed.iter().next().copied() {
+                    ingestor.processed.remove(&oldest);
+                    ingestor.dedup_horizon =
+                        Some(ingestor.dedup_horizon.map_or(oldest, |h| h.max(oldest)));
+                } else {
+                    break;
+                }
+            }
             ingestor.analytics = Analytics::import_state(snapshot.analytics);
+            let mut automation_items = snapshot.automation_items;
+            automation_items.sort_by_key(|i| {
+                i.status != crate::automation::ReviewStatus::Pending
+            });
+            automation_items.truncate(100_000);
             ingestor.engine.restore_state(
-                snapshot.automation_items,
+                automation_items,
                 snapshot.automation_next_id,
                 snapshot.warnings,
             );
-            ingestor.scam_queue.items = snapshot.scam_items;
-            ingestor.join_requests = snapshot.join_requests;
+            // Queues and sender context from saved state are
+            // capped like the live paths cap them; pending human
+            // work is kept ahead of decided history.
+            const MAX_RESTORED_QUEUE_ITEMS: usize = 100_000;
+            let mut scam_items = snapshot.scam_items;
+            scam_items.sort_by_key(|i| {
+                i.state != crate::reporting::ReviewState::Pending
+            });
+            scam_items.truncate(MAX_RESTORED_QUEUE_ITEMS);
+            ingestor.scam_queue.items = scam_items;
+            let mut join_requests = snapshot.join_requests;
+            join_requests.truncate(MAX_RESTORED_QUEUE_ITEMS);
+            ingestor.join_requests = join_requests;
+            let mut joined: Vec<((i64, i64), i64)> = snapshot
+                .joined_at
+                .into_iter()
+                .map(|(c, u, t)| ((c, u), t))
+                .collect();
+            joined.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            joined.dedup_by_key(|e| e.0);
+            joined.truncate(MAX_SENDER_CONTEXT_ENTRIES);
             ingestor.context = SenderContext {
                 new_member_window_secs: ingestor.config.new_member_window_secs,
-                recent: snapshot
-                    .recent_messages
-                    .into_iter()
-                    .map(|(c, u, t)| ((c, u), t))
-                    .collect(),
-                joined_at: snapshot
-                    .joined_at
-                    .into_iter()
-                    .map(|(c, u, t)| ((c, u), t))
-                    .collect(),
-                fingerprints: snapshot
-                    .fingerprints
-                    .into_iter()
-                    .map(|(c, fp, t)| ((c, fp), t))
-                    .collect(),
+                recent: cap_restored_times(
+                    snapshot
+                        .recent_messages
+                        .into_iter()
+                        .map(|(c, u, t)| ((c, u), t))
+                        .collect(),
+                ),
+                joined_at: joined.into_iter().collect(),
+                fingerprints: cap_restored_times(
+                    snapshot
+                        .fingerprints
+                        .into_iter()
+                        .map(|(c, fp, t)| ((c, fp), t))
+                        .collect(),
+                ),
             };
             ingestor.stats = snapshot.stats;
         }
@@ -1609,7 +1974,7 @@ impl<S: IngestStore> Ingestor<S> {
 
     /// Wave-16 pending-work aging across the human queues.
     pub fn pending_summary(&self, now_unix: i64) -> PendingSummary {
-        let age = |at: i64| (now_unix - at).max(0);
+        let age = |at: i64| now_unix.saturating_sub(at).max(0);
         let mut out = PendingSummary::default();
         for i in self.engine.queue.pending() {
             out.automation_pending += 1;
@@ -1657,8 +2022,8 @@ impl<S: IngestStore> Ingestor<S> {
                 "{} webhook deliveries rejected for a missing/wrong secret; nothing was stored for them.",
                 st.webhook_rejected));
         }
-        let total_seen = st.processed + st.duplicates;
-        if total_seen >= 20 && st.duplicates * 2 > total_seen {
+        let total_seen = st.processed.saturating_add(st.duplicates);
+        if total_seen >= 20 && st.duplicates.saturating_mul(2) > total_seen {
             warnings.push(format!(
                 "Most deliveries are duplicates ({} of {}); polling and webhook may both be active, or the offset is not being confirmed.",
                 st.duplicates, total_seen));
@@ -3477,5 +3842,94 @@ mod tests {
                 "context_message":true,"bot_status":null}"#,
         ).unwrap();
         assert!(old.automation_items.is_empty() && !old.automation_suppressed_duplicate);
+    }
+
+    #[test]
+    fn file_store_lock_symlink_and_load_caps_fail_closed() {
+        let dir = temp_dir("lock");
+        let first = FileStore::open(&dir).unwrap();
+        // A second writer on the same journal is refused while the
+        // first store lives, and allowed after it drops.
+        assert!(FileStore::open(&dir).is_err(),
+            "second FileStore on one journal must fail closed");
+        drop(first);
+        drop(FileStore::open(&dir).unwrap());
+
+        // Symlinked journal/snapshot files are never followed.
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, b"keep me").unwrap();
+            std::os::unix::fs::symlink(&victim, dir.join("journal.jsonl")).unwrap();
+            let mut store = FileStore::open(&dir).unwrap();
+            assert!(store.load().is_err(), "symlinked journal must be refused");
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+            drop(store);
+            std::fs::remove_file(dir.join("journal.jsonl")).unwrap();
+            std::os::unix::fs::symlink(&victim, dir.join("snapshot.json")).unwrap();
+            let mut store = FileStore::open(&dir).unwrap();
+            assert!(store.load().is_err(), "symlinked snapshot must be refused");
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+            drop(store);
+            std::fs::remove_file(dir.join("snapshot.json")).unwrap();
+            // A symlinked journal directory is refused outright.
+            let link = temp_dir("lock-link");
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            assert!(FileStore::open(&link).is_err());
+            let _ = std::fs::remove_file(&link);
+        }
+
+        // Oversized state fails closed on load instead of being
+        // read into memory without bound.
+        let snap = std::fs::File::create(dir.join("snapshot.json")).unwrap();
+        snap.set_len(MAX_SNAPSHOT_LOAD_BYTES + 1).unwrap();
+        drop(snap);
+        let mut store = FileStore::open(&dir).unwrap();
+        assert!(store.load().is_err(), "oversized snapshot must be refused");
+        drop(store);
+        std::fs::remove_file(dir.join("snapshot.json")).unwrap();
+        std::fs::write(
+            dir.join("journal.jsonl"),
+            vec![b'x'; MAX_JOURNAL_LINE_BYTES + 2],
+        )
+        .unwrap();
+        let mut store = FileStore::open(&dir).unwrap();
+        assert!(store.load().is_err(), "oversized journal line must be refused");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sender_context_maps_are_capped() {
+        let mut ctx = SenderContext::default();
+        for user in 0..(MAX_SENDER_CONTEXT_ENTRIES as i64 + 5) {
+            ctx.apply_record(&IngestRecord {
+                update_id: user + 1,
+                kind: UpdateKind::Message,
+                chat_id: Some(CHAT),
+                message_id: Some(user + 1),
+                sender_id: Some(user),
+                at_unix: NOW,
+                recorded: None,
+                spam_score: None,
+                signal_codes: vec![],
+                automation_decision: None,
+                automation_item: None,
+                automation_items: vec![],
+                automation_suppressed_duplicate: false,
+                warning_for: None,
+                scam_item: None,
+                scam_score: 0,
+                join_request: None,
+                joined_user_ids: vec![user],
+                left_user_ids: vec![],
+                text_fingerprint: Some(user as u64),
+                context_message: true,
+                bot_status: None,
+            });
+        }
+        assert!(ctx.recent.len() <= MAX_SENDER_CONTEXT_ENTRIES, "{}", ctx.recent.len());
+        assert!(ctx.joined_at.len() <= MAX_SENDER_CONTEXT_ENTRIES);
+        assert!(ctx.fingerprints.len() <= MAX_SENDER_CONTEXT_ENTRIES);
     }
 }

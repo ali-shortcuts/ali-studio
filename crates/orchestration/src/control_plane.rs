@@ -153,7 +153,10 @@ pub fn control_plane_summary() -> ControlPlaneSummary {
         capabilities: catalog.len(),
         by_area,
         by_live_tier,
-        binary_reachable: catalog.iter().filter(|e| e.surface.contains("binary")).count(),
+        binary_reachable: catalog
+            .iter()
+            .filter(|e| matches!(e.surface.as_str(), "binary" | "crate+binary"))
+            .count(),
         role_templates: crate::templates::builtin_templates().len(),
         dag_patterns: 6,
         join_modes: 4,
@@ -162,23 +165,51 @@ pub fn control_plane_summary() -> ControlPlaneSummary {
 
 /// Validate catalog invariants; used by tests and available to the
 /// binary doctor. Returns every problem found, not just the first.
+/// The known Matrix module areas; an entry outside them is a
+/// cataloguing error, not a new area invented by a typo.
+pub const KNOWN_AREAS: [&str; 6] = [
+    "control-plane",
+    "task-dag",
+    "agent-factory",
+    "model-gateway",
+    "verifier",
+    "memory",
+];
+
 pub fn validate_catalog(catalog: &[CapabilityEntry]) -> Vec<String> {
     let mut problems = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for e in catalog {
-        if e.id.is_empty()
-            || !e
-                .id
+        // Strict kebab-case: starts and ends alphanumeric, single
+        // hyphens only ("-x", "x-", "x--y" are not ids).
+        let kebab = !e.id.is_empty()
+            && e.id.len() <= 64
+            && e.id
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        {
+            && e.id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && e.id.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+            && !e.id.contains("--");
+        if !kebab {
             problems.push(format!("capability id '{}' is not kebab-case", e.id));
         }
         if !seen.insert(e.id.clone()) {
             problems.push(format!("duplicate capability id '{}'", e.id));
         }
-        if e.summary.trim().is_empty() {
-            problems.push(format!("capability '{}' has no summary", e.id));
+        if !KNOWN_AREAS.contains(&e.area.as_str()) {
+            problems.push(format!(
+                "capability '{}' has unknown area '{}'",
+                e.id, e.area
+            ));
+        }
+        if e.summary.trim().is_empty()
+            || e.summary.chars().count() > 512
+            || e.summary.chars().any(|c| c.is_control())
+        {
+            problems.push(format!(
+                "capability '{}' summary must be one line of at most 512 chars",
+                e.id
+            ));
         }
         if !matches!(e.surface.as_str(), "crate" | "binary" | "crate+binary") {
             problems.push(format!(
@@ -235,7 +266,9 @@ pub fn run_control_command(args: &[String]) -> ControlCommandOutput {
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
-            "--help" | "-h" => {
+            // Help is only help when it stands alone; "--help
+            // --bogus" must not mask the unknown flag.
+            "--help" | "-h" if args.len() == 1 => {
                 return ControlCommandOutput {
                     exit_code: 0,
                     stdout: CONTROL_COMMAND_HELP.to_string(),
@@ -245,12 +278,18 @@ pub fn run_control_command(args: &[String]) -> ControlCommandOutput {
             "--json" => json = true,
             "--area" => match args.get(i + 1) {
                 Some(value) => {
+                    if area.is_some() {
+                        return usage_error("--area given more than once");
+                    }
                     area = Some(value.clone());
                     i += 1;
                 }
                 None => return usage_error("--area needs a value"),
             },
             _ if arg.starts_with("--area=") => {
+                if area.is_some() {
+                    return usage_error("--area given more than once");
+                }
                 area = Some(arg["--area=".len()..].to_string());
             }
             _ => return usage_error(&format!("unknown argument '{arg}'")),

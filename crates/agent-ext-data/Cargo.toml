@@ -1,0 +1,12 @@
+[package]
+name = "agent-ext-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room native Rust document/data tools for agents: CSV/JSON/XML/HTML table extraction, schema inference, filter/query/aggregate/join, Markdown reports. No network, no external parsers."
+
+[dependencies]
+serde.workspace = true
+# preserve_order: JSON object key order = column order. Without it
+# serde_json sorts keys and a JSON round-trip reorders columns.
+serde_json = { workspace = true, features = ["preserve_order"] }

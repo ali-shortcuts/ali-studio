@@ -1134,11 +1134,14 @@ fn parse_http_status(code: &str) -> Option<u16> {
 /// English "what to do next" hint attached to error events.
 ///
 /// The shipped product is English-only. The legacy `fa` field is kept
-/// only so existing callers and older bug files keep parsing; it always
-/// mirrors `en`. [`NextStep::new`] deliberately discards its first
+/// only so existing callers and older bug files keep parsing; it
+/// mirrors `en` in memory and is never serialized (wave 21: writing
+/// `fa` = `en` duplicated every hint in the bug file and in API
+/// error shapes). [`NextStep::new`] deliberately discards its first
 /// argument so no caller can ship a non-English hint through core.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NextStep {
+    #[serde(default, skip_serializing)]
     pub fa: String,
     pub en: String,
 }
@@ -1418,6 +1421,49 @@ impl TextFingerprint {
     }
 }
 
+
+/// True when the token after a secret trigger word is honest
+/// prose, not a credential: a status word ("token missing",
+/// "password is expired") or a documentation placeholder
+/// ("Bearer <token>", "api key ..."). Secret-shaped tokens and
+/// anything carrying digits/`=`/`:` never qualify.
+fn is_prose_after_trigger(token: &str, lower: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '.'));
+    if matches!(trimmed, "..." | "\u{2026}" | "<token>" | "<api-key>" | "<apikey>"
+        | "<secret>" | "<password>" | "<admin-token>" | "<your-token>"
+        | "<your-api-key>" | "<credential>" | "<value>") {
+        return true;
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>')
+        && trimmed[1..trimmed.len() - 1].chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '_'))
+        && ["token", "key", "secret", "password", "credential", "placeholder"]
+            .iter().any(|w| trimmed.contains(w)) {
+        return true;
+    }
+    matches!(lower,
+        "missing" | "expired" | "required" | "invalid" | "empty"
+        | "unset" | "absent" | "rejected" | "denied" | "unavailable"
+        | "configured" | "present" | "provided" | "accepted"
+        | "refused" | "failed" | "failure" | "unknown" | "needed"
+        | "optional" | "disabled" | "enabled" | "revoked" | "leaked"
+        | "rotated" | "changed" | "reset" | "recovery" | "policy"
+        | "field" | "header" | "count" | "limit" | "usage" | "expiry"
+        | "incorrect" | "wrong" | "mismatch" | "verified" | "valid"
+        | "active" | "inactive" | "not" | "no" | "none" | "null"
+        // Conjunctions/prepositions and instruction verbs:
+        // "(X-Unified-Token or Authorization: ...)",
+        // "unified admin-token show)" name the token, they do
+        // not carry its value.
+        | "or" | "and" | "with" | "via" | "for" | "in" | "on"
+        | "at" | "from" | "the" | "show" | "list" | "print"
+        | "display" | "get" | "set" | "use" | "using" | "check"
+        | "rotate" | "create" | "delete" | "remove" | "update"
+        | "read" | "write" | "send" | "pass" | "provide"
+        | "enter" | "copy" | "paste")
+        && !looks_like_secret(token)
+}
+
 /// Redact secrets from free text before it is written. Removes:
 /// `key=value` / `key: value` secrets (token, password, cookie,
 /// authorization, api_key, …), `Bearer …`, well-known key shapes
@@ -1425,6 +1471,18 @@ impl TextFingerprint {
 /// URL userinfo and query strings, email local-parts, and any long
 /// high-entropy token run. Result is capped at [`MAX_TEXT_CHARS`].
 pub fn redact_text(input: &str) -> String {
+    redact_text_inner(input, true)
+}
+
+/// Same redaction as [`redact_text`] without the length cap, for
+/// callers scrubbing text whose tail must survive (scanner evidence
+/// export, API response scrubbing). Truncating there would silently
+/// drop report content instead of only removing the secret.
+pub fn redact_text_uncapped(input: &str) -> String {
+    redact_text_inner(input, false)
+}
+
+fn redact_text_inner(input: &str, cap: bool) -> String {
     // Zero-width/format characters split secrets past naive matchers
     // (`sk-<ZWSP>...`, `pass<ZWSP>word=`); strip them before anything.
     let stripped: String = input.chars()
@@ -1499,6 +1557,26 @@ pub fn redact_text(input: &str) -> String {
             // "Authorization: Bearer/Token/Digest <credential>",
             // "password is: <value>": keep the scheme/copula word,
             // redact the credential after it (not the scheme itself).
+            // A scheme word carrying closing punctuation
+            // ("Authorization: Bearer)", "Bearer; get it with...")
+            // names the scheme with no credential after it: disarm,
+            // or the next honest prose word is eaten (wave 21
+            // redactor mangling of the /api/v1 auth text).
+            if matches!(lower.as_str(), "bearer" | "basic" | "digest")
+                && token.trim_end().ends_with([')', ']', '}', ';', ',', '.']) {
+                armed = false;
+            }
+            out.push_str(token);
+            continue;
+        }
+        if armed && is_prose_after_trigger(token, &lower) {
+            // "telegram token missing", "password is required",
+            // "Authorization: Bearer <token>" (documentation
+            // placeholder): status words and placeholders are not
+            // credentials. Eating them mangles honest messages
+            // while protecting nothing.
+            armed = false;
+            prev_was_api = false;
             out.push_str(token);
             continue;
         }
@@ -1548,8 +1626,12 @@ pub fn redact_text(input: &str) -> String {
         }
         out.push_str(&redact_token(token));
     }
-    let mut out: String = out.chars().take(MAX_TEXT_CHARS).collect();
-    if input.chars().count() > MAX_TEXT_CHARS && !out.ends_with('…') {
+    let mut out: String = if cap {
+        out.chars().take(MAX_TEXT_CHARS).collect()
+    } else {
+        out
+    };
+    if cap && input.chars().count() > MAX_TEXT_CHARS && !out.ends_with('…') {
         out.push('…');
     }
     out.trim().to_string()
@@ -1641,7 +1723,136 @@ fn split_keep_ws(s: &str) -> Vec<&str> {
 
 const REDACTED: &str = "[REDACTED]";
 
+
+/// Redact a URL embedded in a token, wherever it starts:
+/// bare, quoted (`"https://user:pass@host/v1?token=x"` — the
+/// config-validation error shape), prefixed (`base_url=https://…`,
+/// `(https://…)`). Wave 21 P1-2: the key=value rule ran first,
+/// so a URL carrying *both* userinfo and a sensitive query kept
+/// its password (`https://user:PASS@host/v1?token=[REDACTED]`);
+/// URL handling now runs before every assignment rule.
+/// Returns None when the token carries no scheme URL.
+fn redact_url_token(token: &str) -> Option<String> {
+    let scheme_sep = token.find("://")?;
+    // Scheme start: scan back over scheme characters.
+    let bytes = token.as_bytes();
+    let mut start = scheme_sep;
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let scheme = &token[start..scheme_sep];
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || scheme.len() < 2
+    {
+        return None;
+    }
+    let prefix = &token[..start];
+    // `token=https://host/…`: the whole value is the secret.
+    if let Some((key, _)) = prefix.split_once(['=', ':']) {
+        let k = key.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .to_ascii_lowercase();
+        if is_sensitive_key(&k) {
+            return Some(format!("{prefix}{REDACTED}"));
+        }
+    }
+    // Trailing sentence punctuation is not part of the URL.
+    let mut end = token.len();
+    while end > scheme_sep + 3
+        && matches!(token.as_bytes()[end - 1], b'"' | b'\'' | b')' | b']' | b'}' | b',' | b'.')
+    {
+        end -= 1;
+    }
+    let (url, suffix) = (&token[start..end], &token[end..]);
+    // Drop query/fragment whole: tokens hide there.
+    let url = match url.find(['?', '#']) {
+        Some(q) => &url[..q],
+        None => url,
+    };
+    let scheme_end = url.find("://").unwrap();
+    let rest = &url[scheme_end + 3..];
+    // Userinfo lives in the authority only (before the first
+    // '/'); an '@' in the path is not a credential separator.
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let authority = match authority.rfind('@') {
+        Some(at) => format!("{REDACTED}@{}", &authority[at + 1..]),
+        None => authority.to_string(),
+    };
+    // Path segments hide reset/invite tokens too
+    // (`/reset/<token>`, `/auth/<opaque>`): redact secret-shaped
+    // segments and whatever follows a credential segment name.
+    // Webhook URLs carry the credential as trailing segments
+    // (`/api/webhooks/<id>/<token>`,
+    // `hooks.slack.com/services/<t>/<b>/<token>`): every segment
+    // after the webhook marker is credential material.
+    let host_lower = authority.to_ascii_lowercase();
+    let mut prev_credential = false;
+    let mut redact_rest = false;
+    let cleaned: Vec<String> = path.split('/').map(|seg| {
+        // Matrix parameters (`/cb;sessionid=x`): redact sensitive
+        // pairs, keep the segment name.
+        let (seg_name, matrix) = match seg.split_once(';') {
+            Some((name, params)) => {
+                let cleaned_params: Vec<String> = params.split(';').map(|pair| {
+                    match pair.split_once('=') {
+                        Some((key, value)) if !value.is_empty()
+                            && is_sensitive_key(key.trim()) =>
+                            format!("{key}={REDACTED}"),
+                        _ => pair.to_string(),
+                    }
+                }).collect();
+                (name, format!(";{}", cleaned_params.join(";")))
+            }
+            None => (seg, String::new()),
+        };
+        let lower = seg_name.to_ascii_lowercase();
+        let credential_name = matches!(lower.as_str(),
+            "reset" | "token" | "verify" | "confirm" | "auth"
+            | "invite" | "magic" | "password" | "session"
+            | "download" | "share" | "key" | "secret");
+        let webhook_marker = matches!(lower.as_str(), "webhook" | "webhooks")
+            || (lower == "services" && host_lower.starts_with("hooks."));
+        // A short opaque segment is a share/reset token whatever
+        // the preceding segment is called: mixed-case+digit, or a
+        // long unhyphenated run.
+        let opaque = seg_name.len() >= 12
+            && seg_name.chars().all(|c| c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_'))
+            && seg_name.chars().any(|c| c.is_ascii_digit())
+            && ((seg_name.chars().any(|c| c.is_ascii_uppercase())
+                    && seg_name.chars().any(|c| c.is_ascii_lowercase()))
+                || (seg_name.len() >= 24 && !seg_name.contains('-')
+                    && seg_name.chars().any(|c| c.is_ascii_alphabetic())));
+        let out = if (redact_rest || prev_credential) && !seg_name.is_empty() {
+            REDACTED.to_string()
+        } else if opaque || looks_like_secret(seg_name) {
+            REDACTED.to_string()
+        } else {
+            seg_name.to_string()
+        };
+        prev_credential = credential_name;
+        if webhook_marker { redact_rest = true; }
+        format!("{out}{matrix}")
+    }).collect();
+    Some(format!(
+        "{prefix}{}://{authority}{}{suffix}",
+        &url[..scheme_end],
+        cleaned.join("/")
+    ))
+}
+
 fn redact_token(token: &str) -> String {
+    // URL first (wave 21 P1-2): assignment rules must never see
+    // a URL token before its userinfo/query are stripped.
+    if let Some(redacted) = redact_url_token(token) {
+        return redacted;
+    }
     // XML/HTML form: `<password>value</password>` carries the secret
     // as element text, with no `=`/`:` for the assignment rules.
     if token.starts_with('<') && !token.starts_with("</") {
@@ -1669,6 +1880,26 @@ fn redact_token(token: &str) -> String {
             || t.contains(":\\Users\\") || t.contains(":/home/")
             || t.contains(":/Users/") {
             return REDACTED.to_string();
+        }
+    }
+    // Scheme-less userinfo (`user:pass@host.example/v1?token=x`):
+    // same leak as the URL form, no scheme to trigger URL rules.
+    {
+        let t = token.trim_start_matches(['"', '\'', '(', '[']);
+        let prefix_len = token.len() - t.len();
+        if let Some(at) = t.find('@') {
+            let (userinfo, host_and_path) = t.split_at(at);
+            let host = host_and_path[1..].split(['/', '?', '#']).next().unwrap_or("");
+            if userinfo.contains(':')
+                && !userinfo.contains('/')
+                && host.contains('.')
+            {
+                let host_and_path = match host_and_path.find(['?', '#']) {
+                    Some(q) => &host_and_path[..q],
+                    None => host_and_path,
+                };
+                return format!("{}{REDACTED}{host_and_path}", &token[..prefix_len]);
+            }
         }
     }
     // Percent-encoded separator (`token%3D...`, `password%3A...`):
@@ -1714,77 +1945,6 @@ fn redact_token(token: &str) -> String {
     }
     if looks_like_secret(token) {
         return REDACTED.to_string();
-    }
-    // URL of any scheme (`postgres://user:pass@host` leaks exactly
-    // like https): drop userinfo and query/fragment.
-    let scheme_ok = lower.split_once("://").map(|(scheme, _)| {
-        !scheme.is_empty() && scheme.chars().all(|c|
-            c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    }).unwrap_or(false);
-    if scheme_ok {
-        let mut url = token.to_string();
-        if let Some(q) = url.find(['?', '#']) { url.truncate(q); }
-        if let Some(scheme_end) = url.find("://") {
-            let rest = &url[scheme_end + 3..];
-            if let Some(at) = rest.find('@') {
-                let host_and_path = rest[at + 1..].to_string();
-                url = format!("{}://{REDACTED}@{host_and_path}", &url[..scheme_end]);
-            }
-        }
-        // Path segments hide reset/invite tokens too
-        // (`/reset/<token>`, `/auth/<opaque>`): redact secret-shaped
-        // segments and whatever follows a credential segment name.
-        if let Some(scheme_end) = url.find("://") {
-            let after = &url[scheme_end + 3..];
-            if let Some(slash) = after.find('/') {
-                let (host, path) = after.split_at(slash);
-                let mut prev_credential = false;
-                // Webhook URLs carry the credential as trailing path
-                // segments (`/api/webhooks/<id>/<token>`,
-                // `hooks.slack.com/services/<t>/<b>/<token>`,
-                // `/webhook/<token>`): every segment after the
-                // webhook marker is credential material (wave 20;
-                // the token segment alone is not secret-shaped).
-                let mut redact_rest = false;
-                let host_lower = host.to_ascii_lowercase();
-                let cleaned: Vec<String> = path.split('/').map(|seg| {
-                    let lower = seg.to_ascii_lowercase();
-                    let credential_name = matches!(lower.as_str(),
-                        "reset" | "token" | "verify" | "confirm" | "auth"
-                        | "invite" | "magic" | "password" | "session"
-                        | "download" | "share" | "key" | "secret");
-                    let webhook_marker = matches!(lower.as_str(),
-                        "webhook" | "webhooks")
-                        || (lower == "services"
-                            && host_lower.starts_with("hooks."));
-                    // A short opaque segment is a share/reset token
-                    // whatever the preceding segment is called:
-                    // mixed-case+digit, or a long unhyphenated run.
-                    let opaque = seg.len() >= 12
-                        && seg.chars().all(|c| c.is_ascii_alphanumeric()
-                            || matches!(c, '-' | '_'))
-                        && seg.chars().any(|c| c.is_ascii_digit())
-                        && ((seg.chars().any(|c| c.is_ascii_uppercase())
-                                && seg.chars().any(|c| c.is_ascii_lowercase()))
-                            || (seg.len() >= 24 && !seg.contains('-')
-                                && seg.chars().any(|c| c.is_ascii_alphabetic())));
-                    let out = if redact_rest && !seg.is_empty() {
-                        REDACTED.to_string()
-                    } else if prev_credential && !seg.is_empty() {
-                        REDACTED.to_string()
-                    } else if opaque || looks_like_secret(seg) {
-                        REDACTED.to_string()
-                    } else {
-                        seg.to_string()
-                    };
-                    prev_credential = credential_name;
-                    if webhook_marker { redact_rest = true; }
-                    out
-                }).collect();
-                url = format!("{}://{}{}", &url[..scheme_end], host, cleaned.join("/"));
-            }
-        }
-        return url;
     }
     // Any token carrying a query string (even without a scheme): tokens
     // hide in `?token=…&…`, so the whole query is dropped.
@@ -2262,10 +2422,10 @@ impl BugEvent {
             // they must not become a side channel for secrets/message text.
             let step = self.next_step.clone().unwrap_or_else(|| next_step_for_cause(cause));
             obj.insert("next_step".into(), serde_json::json!({
-                "fa": redact_text(&step.en), "en": redact_text(&step.en)}));
+                "en": redact_text(&step.en)}));
         } else if let Some(step) = &self.next_step {
             obj.insert("next_step".into(), serde_json::json!({
-                "fa": redact_text(&step.en), "en": redact_text(&step.en)}));
+                "en": redact_text(&step.en)}));
         }
         // Only real account slots (1..=5) are written; anything else is a
         // caller bug and must not masquerade as an account identity.
@@ -5053,7 +5213,7 @@ mod tests {
         assert_eq!(events[3]["cause"]["http_status"], 418);
         assert_eq!(events[3]["cause"]["category"], "site-refused");
         // Bilingual next step auto-attached.
-        assert!(events[3]["next_step"]["fa"].as_str().unwrap().contains("Chrome"));
+        assert!(events[3]["next_step"]["en"].as_str().unwrap().contains("Chrome"));
         assert!(events[3]["next_step"]["en"].as_str().unwrap().contains("refused"));
         assert_eq!(events[5]["correlation_id"], cid3);
         assert_eq!(events[5]["outcome"], "abandoned");
@@ -5146,6 +5306,46 @@ mod tests {
         assert_eq!(sanitize_identifier("gpt-4o-mini"), "gpt-4o-mini");
         assert_eq!(sanitize_identifier("has space"), "has-space");
         assert_eq!(sanitize_identifier("sk-abcdefghijklmnopqrstuvwxyz0123"), "redacted");
+    }
+
+    #[test]
+    fn wave21_url_password_and_prose_redaction() {
+        // P1-2: userinfo + sensitive query together (the live
+        // config-error shape), quoted and prefixed forms included.
+        for text in [
+            "invalid base_url \"https://user:CANARYURLPASS123@example.com/v1?token=CANARYURLQUERY123\"",
+            "see https://user:CANARYURLPASS123@example.com/v1?token=CANARYURLQUERY123 now",
+            "base_url=https://user:CANARYURLPASS123@example.com/v1?token=CANARYURLQUERY123",
+            "(postgres://user:CANARYURLPASS123@db.example/app?sslmode=require)",
+            "user:CANARYURLPASS123@host.example/v1?token=CANARYURLQUERY123",
+        ] {
+            let out = redact_text(text);
+            assert!(!out.contains("CANARYURLPASS123"), "{text}: {out}");
+            assert!(!out.contains("CANARYURLQUERY123"), "{text}: {out}");
+            assert!(out.contains("[REDACTED]@"), "{text}: {out}");
+        }
+        // Honest prose after a trigger word survives (mangling).
+        for text in [
+            "telegram token missing",
+            "password is required",
+            "api key expired; rotate it",
+            "per-install admin token required (X-Unified-Token or Authorization: Bearer; get it with: unified admin-token show)",
+            "send Authorization: Bearer <token> with the request",
+        ] {
+            assert_eq!(redact_text(text), text, "{text}");
+        }
+        // Real credentials after the same triggers still redact.
+        assert_eq!(redact_text("password is CANARYPASSVALUE1"),
+            "password is [REDACTED]");
+        assert_eq!(redact_text("Authorization: Bearer CANARYTOKENVALUE1"),
+            "Authorization: Bearer [REDACTED]");
+        // NextStep serializes English only; legacy fa still parses.
+        let step = NextStep::english("restart the browser");
+        let json = serde_json::to_value(&step).unwrap();
+        assert_eq!(json, serde_json::json!({"en": "restart the browser"}));
+        let legacy: NextStep = serde_json::from_value(
+            serde_json::json!({"fa": "old", "en": "restart"})).unwrap();
+        assert_eq!(legacy.en, "restart");
     }
 
     #[test]
@@ -5439,7 +5639,7 @@ mod tests {
         let marker = events.iter().find(|e| e["operation"] == "self-check").unwrap();
         assert_eq!(marker["code"], "MONITOR_BLIND_SPOT");
         assert_eq!(marker["details"]["low_confidence_causes"], 1);
-        assert!(marker["next_step"]["fa"].as_str().unwrap().len() > 10);
+        assert!(marker["next_step"]["en"].as_str().unwrap().len() > 10);
     }
 
     #[test]
@@ -5527,8 +5727,8 @@ mod tests {
             assert_eq!(event["cause"]["confidence"], confidence, "{code}");
             assert_eq!(event["cause"]["matched_rule"], rule, "{code}");
             assert_eq!(event["cause"]["retryable"], retryable, "{code}");
-            assert!(event["next_step"]["fa"].as_str().unwrap().contains(fa),
-                "{code} fa next step: {}", event["next_step"]["fa"]);
+            assert!(event["next_step"]["en"].as_str().unwrap().contains(fa),
+                "{code} en next step: {}", event["next_step"]["en"]);
             assert!(!event["next_step"]["en"].as_str().unwrap().is_empty(), "{code}");
         }
         assert_eq!(errors[0]["cause"]["http_status"], 429);
@@ -5611,7 +5811,7 @@ mod tests {
         assert_eq!(marker["cause"]["confidence"], "high");
         assert_eq!(marker["details"]["missing_expected"], 1);
         assert_eq!(marker["details"]["missing_kind"], "reply");
-        assert!(marker["next_step"]["fa"].as_str().unwrap().contains("monitor"));
+        assert!(marker["next_step"]["en"].as_str().unwrap().contains("monitor"));
         // The marker must not itself be a low-confidence blind spot.
         let summary = bugs.summary(&SummaryFilter::default());
         assert!(summary.low_confidence_causes.is_empty(), "{:?}",
@@ -5648,7 +5848,7 @@ mod tests {
         assert_eq!(marker["cause"]["category"], "internal");
         assert_eq!(marker["cause"]["confidence"], "high");
         assert_eq!(marker["details"]["missed_writes"], 1);
-        assert!(marker["next_step"]["fa"].as_str().unwrap().contains("monitor"));
+        assert!(marker["next_step"]["en"].as_str().unwrap().contains("monitor"));
     }
 
     #[test]
@@ -5822,8 +6022,8 @@ mod tests {
                        fault.matched_rule(), "{fault:?}");
             assert_eq!(event["cause"]["retryable"], fault.retryable(), "{fault:?}");
             assert_eq!(event["details"]["stream_fault"], fault.code(), "{fault:?}");
-            assert!(event["next_step"]["fa"].as_str().unwrap().contains(fa),
-                "{fault:?} fa: {}", event["next_step"]["fa"]);
+            assert!(event["next_step"]["en"].as_str().unwrap().contains(fa),
+                "{fault:?} en: {}", event["next_step"]["en"]);
             assert!(event["next_step"]["en"].as_str().unwrap().contains(en),
                 "{fault:?} en: {}", event["next_step"]["en"]);
             assert!(event["duration_ms"].is_number(), "{fault:?}");

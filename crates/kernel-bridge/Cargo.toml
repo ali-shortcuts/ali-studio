@@ -25,3 +25,18 @@ unified-core = ["dep:unified-core"]
 serde.workspace = true
 serde_json.workspace = true
 unified-core = { path = "../core", optional = true }
+
+# The MCP stdio example and the integration test drive the MCP
+# dispatcher; without this, `--no-default-features` builds fail
+# compiling them against a crate with no `mcp` module.
+[[example]]
+name = "mcp_stdio"
+required-features = ["mcp"]
+
+[[test]]
+name = "integration"
+required-features = ["mcp"]
+
+[[test]]
+name = "bug_hunt_20261226_kernel"
+required-features = ["memory-inmemory"]

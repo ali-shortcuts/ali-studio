@@ -5,29 +5,62 @@
 //! is the agent's own native parameter-trained router/planner.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use unified_skills::seed::{registry_with_adapters, Adapters};
 use unified_skills::{ClosureAdapter, Registry, SearchFilter};
 
 /// Registry with the media adapter bound to real native dispatch;
 /// other engine skills stay descriptor-only until their section
 /// dispatch is bound (honest count drops automatically).
-pub fn bound_registry() -> Registry {
-    let media = Arc::new(ClosureAdapter::new("ali-studio", |tool, args| {
-        let name = if tool.contains('/') {
-            tool.to_string()
-        } else {
-            format!("ali-studio/{tool}")
+pub fn bound_registry() -> Arc<Registry> {
+    // Wave 21: building the 12k-skill registry per admin/MCP call
+    // made every skills/pipeline request pay full construction.
+    // The registry is immutable after binding, so cache it for the
+    // process lifetime and share it.
+    static CACHE: OnceLock<Arc<Registry>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let media = Arc::new(ClosureAdapter::new("ali-studio", |tool, args| {
+            let name = if tool.contains('/') {
+                tool.to_string()
+            } else {
+                format!("ali-studio/{tool}")
+            };
+            unified_media::dispatch_media_tool(&name, args)
+                .map_err(|e| e.to_string())
+        }));
+        let adapters = Adapters {
+            media: Some(media),
+            ..Default::default()
         };
-        unified_media::dispatch_media_tool(&name, args)
-            .map_err(|e| e.to_string())
-    }));
-    let adapters = Adapters {
-        media: Some(media),
-        ..Default::default()
+        Arc::new(registry_with_adapters(&adapters))
+    }).clone()
+}
+
+/// Strict `limit`/`offset` query validation (wave 21): a present but
+/// invalid value is an error, never a silent default or clamp.
+/// `limit=-1`, `limit=abc`, `limit=0`, and over-cap values all fail.
+pub fn parse_limit_offset(query: &str, default_limit: usize,
+                          max_limit: usize) -> Result<(usize, usize), String> {
+    let parse = |key: &str, default: usize, min: usize, max: usize|
+        -> Result<usize, String> {
+        match query_param(query, key) {
+            None => Ok(default),
+            Some(raw) => {
+                let n: usize = raw.parse().map_err(|_| format!(
+                    "{key} must be an integer {min}..={max}, got {raw:?}"))?;
+                if n < min || n > max {
+                    return Err(format!(
+                        "{key} must be an integer {min}..={max}, got {raw:?}"));
+                }
+                Ok(n)
+            }
+        }
     };
-    registry_with_adapters(&adapters)
+    Ok((parse("limit", default_limit, 1, max_limit)?,
+        parse("offset", 0, 0, 100_000)?))
 }
 
 fn skill_json(d: &unified_skills::SkillDescriptor) -> Value {
@@ -41,22 +74,28 @@ fn skill_json(d: &unified_skills::SkillDescriptor) -> Value {
     })
 }
 
-pub fn skills_admin_json(query: &str) -> Value {
+pub fn skills_admin_json(query: &str) -> Result<Value, String> {
     let reg = bound_registry();
     let q = query_param(query, "q").unwrap_or_default();
-    let limit = query_param(query, "limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(200)
-        .clamp(1, 1000);
-    let filter = SearchFilter::default();
-    let hits = reg.search(&q, &filter);
-    let total = hits.len();
-    let skills: Vec<Value> = hits.into_iter().take(limit).map(skill_json).collect();
+    if q.chars().count() > 500 {
+        return Err("q must be at most 500 characters".into());
+    }
+    let (limit, offset) = parse_limit_offset(query, 200, 1000)?;
+    let page = reg.search_page(&q, &SearchFilter::default(), offset, limit);
+    let skills: Vec<Value> = page.hits.iter().map(|d| skill_json(d)).collect();
     let report = reg.count_report();
-    json!({
-        "skills": skills, "total": total,
+    Ok(json!({
+        "skills": skills,
+        "total": page.total_matches,
+        "total_matches": page.total_matches,
+        "returned": page.returned,
+        "limit": page.limit,
+        "offset": page.offset,
+        "has_more": page.has_more,
+        "registry_totals": serde_json::to_value(page.registry_totals)
+            .unwrap_or(json!({})),
         "counts": serde_json::to_value(&report).unwrap_or(json!({})),
-    })
+    }))
 }
 
 pub fn query_param(query: &str, key: &str) -> Option<String> {
@@ -75,16 +114,80 @@ pub fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Execute the native make-video pipeline with the prompt fed as
+/// the `topic` runtime input of the script/publish nodes. Wave 21
+/// verify: this used to gate on `dry_run`, which validates with an
+/// empty runtime, so every run failed validation with
+/// "required input 'topic' is not fed" and executed nothing.
+/// Validation must see the same runtime input execution gets.
+pub fn execute_video_pipeline(
+    prompt: &str,
+) -> (Vec<Value>, &'static str, Value, u64) {
+    let reg = bound_registry();
+    let pipeline = unified_skills::seed::make_video_pipeline();
+    let input = json!({
+        "script": {"topic": prompt, "points": [prompt],
+                   "target_seconds": 60},
+        "publish": {"topic": prompt, "points": [prompt]}
+    });
+    let plan = match unified_skills::validate_pipeline(
+        &reg, &pipeline, &input)
+    {
+        Ok(plan) => plan,
+        Err(errors) => {
+            return (vec![], "failed",
+                    json!({"error": errors.join("; ")}), 0);
+        }
+    };
+    let step = |node: &str, skill: &str, status: &str| json!({
+        "id": node, "title": skill, "skill": skill, "detail": "",
+        "status": status,
+        "progress": if status == "done" { 100 } else { 0 },
+    });
+    let mut sink = unified_skills::VecSink::default();
+    match unified_skills::run_pipeline(&reg, &pipeline, &input, &mut sink) {
+        Ok(out) => {
+            let steps = plan.steps.iter()
+                .map(|s| step(&s.node, &s.skill_id, "done")).collect();
+            (steps, "done",
+             serde_json::to_value(&out.outputs).unwrap_or(json!({})), 100)
+        }
+        Err(e) => {
+            let done = e.completed.len() as u64;
+            let total = plan.steps.len().max(1) as u64;
+            let steps = plan.steps.iter().map(|s| {
+                let status = if e.completed.contains(&s.node) {
+                    "done"
+                } else if s.node == e.failed_node {
+                    "failed"
+                } else {
+                    "pending"
+                };
+                step(&s.node, &s.skill_id, status)
+            }).collect();
+            (steps, "failed",
+             json!({"error": format!("node {} failed: {}",
+                                     e.failed_node, e.error.message),
+                    "completed": e.completed}),
+             done * 100 / total)
+        }
+    }
+}
+
 /// POST /admin/pipeline/plan: brain routes the request, native
 /// make-video skill pipeline dry-runs + executes its native steps,
 /// run persisted under data_dir for polling. Pixel rendering is
 /// handed to the media engine and labelled, never faked.
-pub fn pipeline_plan(data_dir: &Path, prompt: &str) -> Value {
-    let brain = trained_brain(data_dir);
+pub fn pipeline_plan(data_dir: &Path, prompt: &str) -> Result<Value, String> {
+    // Bounded prompt + a shorter brain budget than CLI predict: an
+    // HTTP plan request must answer (or honestly 503) instead of
+    // hanging behind first-run training (wave 21 pipeline hang).
+    if prompt.trim().is_empty() || prompt.chars().count() > 8000 {
+        return Err("pipeline_plan: prompt must be 1..=8000 characters".into());
+    }
+    let brain = trained_brain_with_timeout(
+        data_dir, Duration::from_millis(10_000))?;
     let pred = brain.predict(prompt);
-    let reg = bound_registry();
-    let pipeline = unified_skills::seed::make_video_pipeline();
-    let plan = unified_skills::dry_run(&reg, &pipeline);
     let run_id = format!(
         "run-{}",
         std::time::SystemTime::now()
@@ -92,50 +195,12 @@ pub fn pipeline_plan(data_dir: &Path, prompt: &str) -> Value {
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
-    let (steps, status, outputs) = match plan {
-        Ok(plan) => {
-            let input = json!({
-                "script": {"topic": prompt, "points": [prompt], "target_seconds": 60},
-                "publish": {"topic": prompt, "points": [prompt]}
-            });
-            let mut sink = unified_skills::VecSink::default();
-            match unified_skills::run_pipeline(&reg, &pipeline, &input, &mut sink) {
-                Ok(out) => {
-                    let steps: Vec<Value> = plan
-                        .steps
-                        .iter()
-                        .map(|s| {
-                            json!({"id": s.node, "title": s.skill_id,
-                                   "skill": s.skill_id, "detail": "",
-                                   "status": "done", "progress": 100})
-                        })
-                        .collect();
-                    (steps, "done", serde_json::to_value(&out.outputs).unwrap_or(json!({})))
-                }
-                Err(e) => (
-                    plan.steps
-                        .iter()
-                        .map(|s| {
-                            json!({"id": s.node, "title": s.skill_id,
-                                   "skill": s.skill_id, "detail": "",
-                                   "status": "pending", "progress": 0})
-                        })
-                        .collect(),
-                    "failed",
-                    json!({"error": format!("node {} failed: {}", e.failed_node, e.error.message)}),
-                ),
-            }
-        }
-        Err(errors) => (
-            vec![],
-            "failed",
-            json!({"error": errors.join("; ")}),
-        ),
-    };
+    let (steps, status, outputs, progress) =
+        execute_video_pipeline(prompt);
     let run = json!({
         "id": run_id, "title": prompt, "status": status,
         "created_at": unified_core::now_ms(),
-        "progress": if status == "done" { 100 } else { 0 },
+        "progress": progress,
         "steps": steps, "outputs": outputs,
         "brain": {
             "section": pred.section, "confidence": pred.confidence,
@@ -148,7 +213,7 @@ pub fn pipeline_plan(data_dir: &Path, prompt: &str) -> Value {
         "render_note": "native planning/authoring steps executed; pixel rendering runs through the media engine (studio render)",
     });
     persist_run(data_dir, &run);
-    run
+    Ok(run)
 }
 
 fn runs_path(data_dir: &Path) -> PathBuf {
@@ -185,19 +250,142 @@ pub fn pipeline_run(data_dir: &Path, id: &str) -> Option<Value> {
     runs.into_iter().find(|r| r["id"] == id)
 }
 
-/// Load persisted brain weights, or train natively (~seconds) and
-/// persist under data_dir. Weights are the agent's own parameters.
-pub fn trained_brain(data_dir: &Path) -> agent_brain::Brain {
-    let path = data_dir.join("agent-brain.weights");
-    if let Ok(brain) = agent_brain::Brain::load(&path) {
-        return brain;
+// ---------------------------------------------------------------------------
+// Wave 21 brain access. The old path trained the full 36,780-example
+// curriculum (14 epochs) synchronously on first predict, with no
+// progress and no bound: CLI and MCP `brain_predict` hung silently
+// for minutes and blocked the serial MCP session. Now:
+//   * persisted weights load directly (fast path);
+//   * first run goes through the brain crate's own
+//     `load_or_train_fast` (budgeted stratified curriculum, atomic
+//     persist) with stage progress on stderr — never silent;
+//   * the trained brain is cached in-process, so MCP/admin repeat
+//     calls never reload or retrain;
+//   * loading/training runs on a worker thread with a hard caller
+//     timeout (`UNIFIED_BRAIN_TIMEOUT_MS`, default 15 s): on timeout
+//     the caller gets an honest error instead of a hang, and in a
+//     long-lived serve/mcp process the worker finishes into the
+//     cache so a retry succeeds;
+//   * `unified brain eval` remains the explicit full-training path
+//     and replaces the quick weights with fully trained ones.
+// ---------------------------------------------------------------------------
+
+// Epochs for `load_or_train_fast`: release trains the shipped
+// 14-epoch budgeted curriculum; debug uses the curriculum minimum
+// so the test suite stays responsive.
+#[cfg(not(debug_assertions))]
+const BRAIN_FAST_EPOCHS: usize = 14;
+#[cfg(debug_assertions)]
+const BRAIN_FAST_EPOCHS: usize = 4;
+const BRAIN_DEFAULT_TIMEOUT_MS: u64 = 15_000;
+const BRAIN_MAX_REQUEST_CHARS: usize = 8000;
+
+fn brain_timeout() -> Duration {
+    let ms = std::env::var("UNIFIED_BRAIN_TIMEOUT_MS").ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| (100..=120_000).contains(n))
+        .unwrap_or(BRAIN_DEFAULT_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
+fn brain_cache() -> &'static Mutex<HashMap<PathBuf, Arc<agent_brain::Brain>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<agent_brain::Brain>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn brain_inflight() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static INFLIGHT: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
+        OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Progress line for first-run training (stderr only, so MCP
+/// stdio stdout and CLI JSON stay clean). Pure formatter so the
+/// exact wording is unit-tested.
+fn brain_progress_line(stage: usize, epochs_done: usize, total: usize)
+    -> String
+{
+    format!("brain: training stage {} — epoch {epochs_done}/{total}",
+            stage + 1)
+}
+
+/// Load persisted weights, or train via the brain crate's
+/// `load_or_train_fast` with progress. Runs on the worker thread;
+/// never called directly by a caller that must stay responsive.
+fn load_or_quick_train(path: &Path) -> Arc<agent_brain::Brain> {
+    let mut last_stage = usize::MAX;
+    let (brain, trained_now) = agent_brain::Brain::load_or_train_fast(
+        path, 11, BRAIN_FAST_EPOCHS,
+        &mut |stage, epochs_done, total| {
+            if stage != last_stage {
+                last_stage = stage;
+                eprintln!("{}", brain_progress_line(stage, epochs_done, total));
+            }
+        });
+    if trained_now {
+        eprintln!("brain: training done; weights persisted for next time");
     }
-    let mut brain = agent_brain::Brain::new_seeded(11);
-    let train = agent_brain::data::train_set();
-    let _ = brain.train_curriculum(&train, 14);
-    let _ = std::fs::create_dir_all(data_dir);
-    let _ = brain.save(&path);
-    brain
+    Arc::new(brain)
+}
+
+/// The trained brain for `data_dir`, cached in-process, with a hard
+/// caller timeout. `Err` is an honest, retryable message — never a
+/// silent hang.
+pub fn trained_brain_with_timeout(
+    data_dir: &Path,
+    timeout: Duration,
+) -> Result<Arc<agent_brain::Brain>, String> {
+    let path = data_dir.join("agent-brain.weights");
+    if let Some(brain) = brain_cache().lock()
+        .unwrap_or_else(|e| e.into_inner()).get(&path).cloned()
+    {
+        return Ok(brain);
+    }
+    // One worker per weights path; concurrent callers wait on the
+    // cache instead of starting duplicate training.
+    let start_worker = {
+        let mut inflight = brain_inflight().lock()
+            .unwrap_or_else(|e| e.into_inner());
+        inflight.insert(path.clone())
+    };
+    if start_worker {
+        let worker_path = path.clone();
+        std::thread::spawn(move || {
+            // A panicking worker must clear the in-flight mark, or
+            // every later caller would wait out its timeout forever.
+            let loaded = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(
+                    || load_or_quick_train(&worker_path)));
+            if let Ok(brain) = loaded {
+                brain_cache().lock().unwrap_or_else(|e| e.into_inner())
+                    .insert(worker_path.clone(), brain);
+            }
+            brain_inflight().lock().unwrap_or_else(|e| e.into_inner())
+                .remove(&worker_path);
+        });
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(brain) = brain_cache().lock()
+            .unwrap_or_else(|e| e.into_inner()).get(&path).cloned()
+        {
+            return Ok(brain);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "brain is still training (first run trains the native                  router); timed out after {} ms instead of hanging.                  Retry — in a long-lived serve/mcp process training                  continues in the background — or raise                  UNIFIED_BRAIN_TIMEOUT_MS, or run `unified brain eval`                  once to train fully",
+                timeout.as_millis()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Replace the cached brain (full `brain eval` training) so later
+/// predicts in this process use the fully trained weights.
+fn cache_brain(data_dir: &Path, brain: agent_brain::Brain) {
+    brain_cache().lock().unwrap_or_else(|e| e.into_inner())
+        .insert(data_dir.join("agent-brain.weights"), Arc::new(brain));
 }
 
 /// Wave 15 registry wiring: the same skills/brain/engines surfaces
@@ -205,20 +393,31 @@ pub fn trained_brain(data_dir: &Path) -> agent_brain::Brain {
 /// connectable surface is CLI-only. Counts come from the registry
 /// itself (`count_report`), never a hardcoded number.
 pub fn skills_search_json(query: &str, limit: usize) -> Value {
+    skills_search_page_json(query, limit, 0)
+}
+
+/// Skills search through the registry's own `search_page` (the
+/// same paging the admin route uses), so MCP/CLI totals, has_more
+/// and registry totals can never drift from the registry.
+pub fn skills_search_page_json(query: &str, limit: usize, offset: usize)
+    -> Value
+{
     let reg = bound_registry();
-    let hits = reg.search(query, &SearchFilter::default());
-    let total = hits.len();
-    let skills: Vec<Value> = hits
-        .into_iter()
-        .take(limit.clamp(1, 200))
-        .map(skill_json)
-        .collect();
+    let page = reg.search_page(
+        query, &SearchFilter::default(), offset, limit.clamp(1, 200));
+    let skills: Vec<Value> = page.hits.iter().map(|d| skill_json(d)).collect();
     json!({
         "query": query,
-        "total": total,
-        "returned": skills.len(),
+        "total": page.total_matches,
+        "total_matches": page.total_matches,
+        "returned": page.returned,
+        "limit": page.limit,
+        "offset": page.offset,
+        "has_more": page.has_more,
         "skills": skills,
         "counts": serde_json::to_value(reg.count_report()).unwrap_or(json!({})),
+        "registry_totals": serde_json::to_value(page.registry_totals)
+            .unwrap_or(json!({})),
     })
 }
 
@@ -237,10 +436,30 @@ pub fn skill_detail_json(id: &str) -> Option<Value> {
 /// Brain routing prediction (CLI `brain predict` parity). First call
 /// in a fresh data dir trains natively and persists the weights,
 /// exactly like the CLI and pipeline paths.
-pub fn brain_predict_json(data_dir: &Path, request: &str) -> Value {
-    let brain = trained_brain(data_dir);
+pub fn brain_predict_json(data_dir: &Path, request: &str)
+    -> Result<Value, String>
+{
+    brain_predict_json_with_timeout(data_dir, request, brain_timeout())
+}
+
+/// CLI predict may wait out first-run training (progress is on
+/// stderr); MCP/admin keep the short default budget so a serial
+/// session or HTTP request never hangs behind training.
+pub fn brain_predict_json_with_timeout(
+    data_dir: &Path, request: &str, timeout: Duration,
+) -> Result<Value, String>
+{
+    let request = request.trim();
+    if request.is_empty() {
+        return Err("brain_predict: request is required".into());
+    }
+    if request.chars().count() > BRAIN_MAX_REQUEST_CHARS {
+        return Err(format!(
+            "brain_predict: request exceeds {BRAIN_MAX_REQUEST_CHARS} characters"));
+    }
+    let brain = trained_brain_with_timeout(data_dir, timeout)?;
     let p = brain.predict(request);
-    json!({
+    Ok(json!({
         "section": p.section,
         "confidence": p.confidence,
         "tools": p.tools.iter()
@@ -253,14 +472,34 @@ pub fn brain_predict_json(data_dir: &Path, request: &str) -> Value {
         "plan_score": p.plan_score,
         "ask_first": p.ask_first,
         "parameters": brain.param_count(),
-        "note": "native parameter-trained router; no external model embedded",
-    })
+        "trained_examples": brain.trained_examples,
+        "note": "native parameter-trained router; no external model embedded; first predict quick-trains a bounded subset and persists it, `unified brain eval` trains fully",
+    }))
 }
 
 /// Engine detection (CLI `engines` parity): native vs engine-driven
 /// labels come from the engines crate, never relabelled here.
-pub fn engines_json() -> Value {
+/// Engine detection spawns ffmpeg/blender probes; cache the report
+/// for 60 s so admin/CLI/MCP repeats are instant (wave 21:
+/// `GET /admin/engines` took 11 s, `engines probe` 5.9 s).
+fn cached_detection() -> unified_engines::detect::DetectionReport {
+    static CACHE: OnceLock<Mutex<Option<(
+        Instant, unified_engines::detect::DetectionReport)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, report)) = &*guard {
+        if at.elapsed() < Duration::from_secs(60) {
+            return report.clone();
+        }
+    }
     let report = unified_engines::detect::DetectionReport::detect();
+    *guard = Some((Instant::now(), report.clone()));
+    report
+}
+
+pub fn engines_json() -> Value {
+    let report = cached_detection();
     let caps = unified_engines::capability_table(
         report.ffmpeg.present,
         report.blender.present,
@@ -285,7 +524,7 @@ pub fn engines_json() -> Value {
 /// the filter registry split. Compressed codecs stay engine-driven;
 /// nothing here claims otherwise.
 pub fn ffmpeg_native_json() -> Value {
-    let report = unified_engines::detect::DetectionReport::detect();
+    let report = cached_detection();
     let caps = unified_engines::capability_table(
         report.ffmpeg.present,
         report.blender.present,
@@ -390,18 +629,25 @@ fn print_json_or_lines(value: &Value, json_flag: bool, lines: &[String]) {
 /// Parse `--port=N` / `--debug-port=N`; `Err` on a malformed value
 /// so a typo never silently probes the wrong endpoint.
 fn debug_port_arg(args: &[String]) -> Result<Option<u16>, String> {
+    // Bug hunt 2026-12-26: a second port flag was silently ignored,
+    // so the probe could hit a different endpoint than the last flag
+    // the user typed suggested.
+    let mut found: Option<u16> = None;
     for a in args {
         for prefix in ["--port=", "--debug-port="] {
             if let Some(v) = a.strip_prefix(prefix) {
-                return v.parse::<u16>()
+                if found.is_some() {
+                    return Err("port flag given more than once".into());
+                }
+                found = Some(v.parse::<u16>()
                     .ok()
                     .filter(|p| *p != 0)
-                    .map(Some)
-                    .ok_or_else(|| format!("invalid {prefix}{v} (expected 1..=65535)"));
+                    .ok_or_else(|| format!(
+                        "invalid {prefix}{v} (expected 1..=65535)"))?);
             }
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 fn probe_flags_ok(args: &[String], allow_port: bool) -> bool {
@@ -492,11 +738,51 @@ pub fn computer_use_cli(args: &[String], data_dir: &Path) -> i32 {
 
 pub fn skills_cli(args: &[String]) -> i32 {
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("count");
+    let json_flag = args.iter().any(|a| a == "--json");
+    let unknown_flag = args.iter().skip(3).any(|a| a.starts_with("--")
+        && a != "--json" && !a.starts_with("--config=")
+        && !a.starts_with("--limit=") && !a.starts_with("--offset="));
+    // Bug hunt 2026-12-26: duplicate --limit/--offset silently kept
+    // the first, and both were dead flags on `skills count`.
+    for key in ["--limit=", "--offset="] {
+        if args.iter().filter(|a| a.starts_with(key)).count() > 1 {
+            eprintln!("usage: unified skills search <query> [--limit=1..200] [--offset=N] [--json] ({key} given more than once)");
+            return 2;
+        }
+        if sub == "count" && args.iter().any(|a| a.starts_with(key)) {
+            eprintln!("usage: unified skills count [--json] ({key} does not apply to count)");
+            return 2;
+        }
+    }
+    let page_arg = |key: &str, default: usize, lo: usize, hi: usize|
+        -> Result<usize, ()> {
+        match args.iter().find_map(|a| a.strip_prefix(key)) {
+            None => Ok(default),
+            Some(raw) => raw.parse::<usize>()
+                .ok().filter(|n| (lo..=hi).contains(n)).ok_or(()),
+        }
+    };
+    let (limit, offset) = match (page_arg("--limit=", 50, 1, 200),
+                                 page_arg("--offset=", 0, 0, 100_000)) {
+        (Ok(l), Ok(o)) => (l, o),
+        _ => {
+            eprintln!("usage: unified skills search <query> [--limit=1..200] [--offset=N] [--json]");
+            return 2;
+        }
+    };
+    if unknown_flag {
+        eprintln!("usage: unified skills count|search <query> [--json]");
+        return 2;
+    }
     let reg = bound_registry();
     match sub {
         "count" => {
+            if args.iter().skip(3).any(|a| !a.starts_with("--")) {
+                eprintln!("usage: unified skills count [--json]");
+                return 2;
+            }
             let report = reg.count_report();
-            if args.iter().any(|a| a == "--json") {
+            if json_flag {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&report).unwrap_or_default()
@@ -515,8 +801,19 @@ pub fn skills_cli(args: &[String]) -> i32 {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let hits = reg.search(&q, &SearchFilter::default());
-            for d in hits.iter().take(50) {
+            if q.trim().is_empty() {
+                eprintln!("usage: unified skills search <query> [--json]");
+                return 2;
+            }
+            if json_flag {
+                println!("{}", serde_json::to_string_pretty(
+                    &skills_search_page_json(&q, limit, offset))
+                    .unwrap_or_default());
+                return 0;
+            }
+            let page = reg.search_page(
+                &q, &SearchFilter::default(), offset, limit);
+            for d in page.hits.iter() {
                 println!(
                     "{}  [{}]  {}",
                     d.id,
@@ -528,7 +825,9 @@ pub fn skills_cli(args: &[String]) -> i32 {
                     d.name
                 );
             }
-            println!("{} match(es)", hits.len());
+            println!("{} match(es), showing {} (offset {}){}",
+                page.total_matches, page.returned, page.offset,
+                if page.has_more { ", more available" } else { "" });
             0
         }
         _ => {
@@ -538,32 +837,82 @@ pub fn skills_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Free-text request tail (`brain predict`, `agent prompt`): the
+/// global --config= flag is dropped, `--` makes the rest literal,
+/// and any other --flag is a usage error instead of silently
+/// becoming part of the request text (bug hunt 2026-12-26).
+fn request_text(args: &[String]) -> Result<String, String> {
+    let mut words: Vec<&str> = Vec::new();
+    let mut literal = false;
+    for a in &args[3.min(args.len())..] {
+        if literal {
+            words.push(a);
+        } else if a == "--" {
+            literal = true;
+        } else if a.starts_with("--config=") {
+            continue;
+        } else if a.starts_with("--") {
+            return Err(format!("unknown flag {a}"));
+        } else {
+            words.push(a);
+        }
+    }
+    Ok(words.join(" "))
+}
+
+/// Extra tail arguments beyond the allowed exact flags / --config=,
+/// for subcommands that take no free arguments.
+fn extra_args<'a>(args: &'a [String], allowed: &[&str]) -> Option<&'a str> {
+    args.iter().skip(3).map(|a| a.as_str()).find(|a| {
+        !a.starts_with("--config=") && !allowed.contains(a)
+    })
+}
+
 pub fn brain_cli(args: &[String], data_dir: &Path) -> i32 {
-    let sub = args.get(2).map(|s| s.as_str()).unwrap_or("eval");
+    // No subcommand is a usage error, never a silent full training
+    // run (`unified brain` used to hang in eval; wave 21).
+    let Some(sub) = args.get(2).map(|s| s.as_str()) else {
+        eprintln!("usage: unified brain predict <request...>|eval");
+        return 2;
+    };
     match sub {
         "predict" => {
-            let req = args[3..].join(" ");
+            let req = match request_text(args) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("brain predict: {e}");
+                    return 2;
+                }
+            };
             if req.trim().is_empty() {
                 eprintln!("usage: unified brain predict <request...>");
                 return 2;
             }
-            let brain = trained_brain(data_dir);
-            let p = brain.predict(&req);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "section": p.section, "confidence": p.confidence,
-                    "tools": p.tools.iter().map(|(t, pr)| json!({"tool": t, "prob": pr})).collect::<Vec<_>>(),
-                    "skills": p.skills.iter().map(|(t, pr)| json!({"skill": t, "prob": pr})).collect::<Vec<_>>(),
-                    "plan": p.plan, "plan_score": p.plan_score,
-                    "ask_first": p.ask_first,
-                    "parameters": brain.param_count(),
-                }))
-                .unwrap_or_default()
-            );
-            0
+            if !data_dir.join("agent-brain.weights").exists() {
+                eprintln!("brain: first run — training the native router (progress below, persisted for next time)...");
+            }
+            match brain_predict_json_with_timeout(
+                data_dir, &req, Duration::from_secs(300)) {
+                Ok(v) => {
+                    println!("{}", serde_json::to_string_pretty(&v)
+                        .unwrap_or_default());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("brain predict: {e}");
+                    1
+                }
+            }
         }
         "eval" => {
+            // A mistyped extra argument must not start full training.
+            if let Some(extra) = extra_args(args, &[]) {
+                eprintln!("brain eval: unexpected argument {extra:?}");
+                return 2;
+            }
+            // Explicit full training: progress on stderr so it never
+            // looks hung, results on stdout.
+            eprintln!("brain eval: training fully on the native dataset                        (this is the slow, explicit path)...");
             let mut brain = agent_brain::Brain::new_seeded(11);
             let held = agent_brain::data::held_out_set();
             let before = brain.evaluate(&held);
@@ -571,21 +920,31 @@ pub fn brain_cli(args: &[String], data_dir: &Path) -> i32 {
             let report = brain.train_curriculum(&train, 14);
             let after = brain.evaluate(&held);
             let _ = std::fs::create_dir_all(data_dir);
-            let _ = brain.save(&data_dir.join("agent-brain.weights"));
+            let weights = data_dir.join("agent-brain.weights");
+            let tmp = weights.with_extension(
+                format!("weights.tmp-{}", std::process::id()));
+            if brain.save(&tmp).is_ok()
+                && std::fs::rename(&tmp, &weights).is_err()
+            {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            let params = brain.param_count();
+            cache_brain(data_dir, brain);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "parameters": brain.param_count(),
+                    "parameters": params,
                     "train_examples": train.len(),
                     "held_out_examples": held.len(),
                     "epochs": 14, "final_loss": report.last_epoch_loss,
+                    "seconds": report.seconds,
                     "before": {"section_accuracy": before.section_accuracy},
                     "after": {
                         "section_accuracy": after.section_accuracy,
                         "tool_micro_f1": after.tool_micro_f1,
                         "skill_micro_f1": after.skill_micro_f1,
                     },
-                    "note": "native parameter training by gradient descent; no external model",
+                    "note": "native parameter training by gradient descent; no external model; weights persisted for predict",
                 }))
                 .unwrap_or_default()
             );
@@ -602,6 +961,10 @@ pub fn agent_cli(args: &[String]) -> i32 {
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("summary");
     match sub {
         "summary" => {
+            if let Some(extra) = extra_args(args, &[]) {
+                eprintln!("agent summary: unexpected argument {extra:?}");
+                return 2;
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&agent_training::pack_summary())
@@ -610,20 +973,106 @@ pub fn agent_cli(args: &[String]) -> i32 {
             0
         }
         "prompt" => {
-            let req = args[3..].join(" ");
+            let req = match request_text(args) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("agent prompt: {e}");
+                    return 2;
+                }
+            };
+            if req.trim().is_empty() {
+                eprintln!("usage: unified agent prompt <request...>");
+                return 2;
+            }
             println!("{}", agent_training::system_prompt_for(&req, 3));
             0
         }
+        // Wave 21 ext tools (web/data/ops + code read-only slice):
+        // same strict dispatcher as MCP/admin/repl.
+        "tools" => {
+            if let Some(extra) = extra_args(args, &["--json"]) {
+                eprintln!("agent tools: unexpected argument {extra:?}");
+                return 2;
+            }
+            let mut names: Vec<&str> =
+                crate::ext_tools::EXT_TOOL_NAMES.to_vec();
+            names.extend(["code_repo_map", "code_search", "code_review_diff"]);
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&json!({
+                    "tools": names,
+                    "usage": "unified agent tool <name> [json-args]",
+                })).unwrap_or_default());
+            } else {
+                for name in names { println!("{name}"); }
+                println!("run one: unified agent tool <name> [json-args]");
+            }
+            0
+        }
+        "tool" => {
+            let Some(name) = args.get(3).map(|s| s.as_str()) else {
+                eprintln!("usage: unified agent tool <name> [json-args] (list: unified agent tools)");
+                return 2;
+            };
+            let raw = args.get(4).map(|s| s.as_str()).unwrap_or("{}");
+            if args.len() > 5 {
+                eprintln!("usage: unified agent tool <name> [json-args]");
+                return 2;
+            }
+            let tool_args: Value = match serde_json::from_str(raw) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => {
+                    eprintln!("agent tool: json-args must be a JSON object");
+                    return 2;
+                }
+            };
+            let result = if crate::ext_tools::is_ext_tool(name) {
+                crate::ext_tools::ext_tool_dispatch(name, &tool_args)
+            } else if crate::is_code_tool(name) {
+                crate::code_tool_dispatch(name, &tool_args)
+            } else {
+                eprintln!("agent tool: unknown tool {name:?} (list: unified agent tools)");
+                return 2;
+            };
+            match result {
+                Ok(v) => {
+                    println!("{}", serde_json::to_string_pretty(&v)
+                        .unwrap_or_default());
+                    0
+                }
+                Err(e) => { eprintln!("agent tool: {e}"); 1 }
+            }
+        }
         _ => {
-            eprintln!("usage: unified agent summary|prompt <request...>");
+            eprintln!("usage: unified agent summary|prompt <request...>|tools [--json]|tool <name> [json-args]");
             2
         }
     }
 }
 
 pub fn engines_cli(args: &[String]) -> i32 {
-    let sub = args.get(2).map(|s| s.as_str()).unwrap_or("probe");
+    // `engines --json` is probe --json (wave 21: documented form
+    // used to exit 2 with usage).
+    let sub = match args.get(2).map(|s| s.as_str()) {
+        None | Some("--json") => "probe",
+        Some(s) if s.starts_with("--config=") => "probe",
+        Some(s) => s,
+    };
     let json_flag = args.iter().any(|a| a == "--json");
+    // Bug hunt 2026-12-26: unknown flags / extra words were ignored.
+    if matches!(sub, "probe" | "status" | "ffmpeg-native") {
+        let tail_start = if args.get(2).map(|s| s.as_str()) == Some(sub) {
+            3
+        } else {
+            2
+        };
+        if let Some(extra) = args.iter().skip(tail_start)
+            .map(|a| a.as_str())
+            .find(|a| *a != "--json" && !a.starts_with("--config="))
+        {
+            eprintln!("engines {sub}: unexpected argument {extra:?}");
+            return 2;
+        }
+    }
     match sub {
         // `engines` / `engines probe`: detection summary + the
         // honest capability table (34 rows at wave 17).
@@ -633,7 +1082,7 @@ pub fn engines_cli(args: &[String]) -> i32 {
                     .unwrap_or_default());
                 return 0;
             }
-            let report = unified_engines::detect::DetectionReport::detect();
+            let report = cached_detection();
             for line in &report.summary {
                 println!("{line}");
             }
@@ -678,6 +1127,23 @@ pub fn engines_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave21_pipeline_topic_is_fed_and_steps_execute() {
+        // Verify defect: dry_run validated with empty runtime, so
+        // script/publish 'topic' was never fed and nothing ran.
+        let (steps, status, outputs, progress) =
+            execute_video_pipeline("Kabul bakery opening");
+        assert_eq!(status, "done", "{outputs}");
+        assert_eq!(progress, 100);
+        assert_eq!(steps.len(), 9, "{steps:?}");
+        assert!(steps.iter().all(|s| s["status"] == "done"),
+                "{steps:?}");
+        assert!(outputs.get("script").is_some(), "{outputs}");
+        assert!(outputs.get("publish").is_some(), "{outputs}");
+        assert!(!outputs.to_string().contains("is not fed"),
+                "{outputs}");
+    }
 
     #[test]
     fn wave17_probe_surfaces_are_honest_and_read_only() {
@@ -1355,9 +1821,9 @@ fn watch_card(settings: &Value, title: &str, status: &str, detail: &str) -> Valu
 // ---------------------------------------------------------------------------
 
 use unified_orchestration::agent_core::{
-    canonical_plan, plan_levels, route_goal, run_goal, Action, ApprovalPolicy,
-    GoalSpec, PlanNode, RunStatus as GoalRunStatus, ScheduleStore, ScheduledGoal,
-    SideEffect,
+    canonical_plan, plan_levels, route_goal, run_goal, video_brief, Action,
+    ApprovalPolicy, GoalSpec, PlanNode, RunStatus as GoalRunStatus,
+    ScheduleStore, ScheduledGoal, SideEffect,
 };
 
 fn node_step_json(node: &PlanNode) -> Value {
@@ -1444,13 +1910,43 @@ pub fn is_video_objective(objective: &str) -> bool {
 }
 
 fn video_plan_nodes(spec: &GoalSpec) -> Vec<PlanNode> {
+    // Wave 21 integration: the deterministic brief (real title,
+    // timed script beats, music direction) rides in the
+    // produce_video instruction exactly as canonical_plan embeds
+    // it, so the stored plan itself carries title/script/music —
+    // not only the raw objective. The runner additionally passes
+    // the same brief structurally as AgentVideoRequest.brief.
+    let brief = video_brief(&spec.objective);
     canonical_plan(spec, vec![PlanNode::new(
         "produce_video",
         "Produce the video file with the native agent-video pipeline",
         vec![],
         Action::Task { instruction: format!(
-            "produce video file for goal: {}", spec.objective) },
+            "produce video file for goal: {}\n{}",
+            spec.objective, brief.to_instruction_block()) },
     )])
+}
+
+/// Wave 21 integration: resolve the brief a video goal runs with.
+/// The brief stored at plan time wins (the plan the user approved
+/// is the plan that runs); goals planned before briefs were stored
+/// (or typed produce_video nodes) get a fresh deterministic brief
+/// from the objective instead of silently rendering brief-less.
+fn goal_video_brief(goal: &Value) -> (Value, unified_media::agent_video::VideoBriefInput) {
+    let stored = &goal["video_brief"];
+    if stored.is_object() {
+        if let Ok(brief) = serde_json::from_value::<
+            unified_media::agent_video::VideoBriefInput>(stored.clone()) {
+            if brief.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                || !brief.script_lines.is_empty() {
+                return (stored.clone(), brief);
+            }
+        }
+    }
+    let brief = video_brief(goal["objective"].as_str().unwrap_or(""));
+    let value = serde_json::to_value(&brief).unwrap_or(json!({}));
+    let input = serde_json::from_value(value.clone()).unwrap_or_default();
+    (value, input)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1477,6 +1973,11 @@ pub fn goal_plan_json(data_dir: &Path, objective: &str,
         })).collect())
         .unwrap_or_default();
     let video_goal = nodes.is_none() && is_video_objective(objective);
+    let brief_json = if video_goal {
+        serde_json::to_value(video_brief(objective)).unwrap_or(json!({}))
+    } else {
+        Value::Null
+    };
     let nodes = match nodes {
         Some(raw) => strict_plan_nodes(raw)?,
         None if video_goal => video_plan_nodes(&spec),
@@ -1494,6 +1995,7 @@ pub fn goal_plan_json(data_dir: &Path, objective: &str,
         "created_ms": now_ms_u64(), "updated_ms": now_ms_u64(),
         "acceptance": acceptance, "approved": [],
         "kind": if video_goal { "video" } else { "general" },
+        "video_brief": brief_json.clone(),
         "pending_approvals": [], "schedule": Value::Null,
         "plan": serde_json::to_value(&nodes).unwrap_or(json!([])),
         "report": Value::Null,
@@ -1512,6 +2014,7 @@ pub fn goal_plan_json(data_dir: &Path, objective: &str,
         "goal": goal_summary(&goal),
         "route": serde_json::to_value(&route).unwrap_or(json!({})),
         "plan": steps, "levels": levels,
+        "video_brief": brief_json,
         "proposed_steps": proposed,
         "custom_instructions": settings["custom_instructions"],
         "execution_mode": settings["execution_mode"],
@@ -1681,6 +2184,11 @@ pub fn goal_run_json(data_dir: &Path, id: &str, approved: &[String],
             .join("goal-video").join(id);
         let mut req = unified_media::agent_video::AgentVideoRequest::new(
             goal["objective"].as_str().unwrap_or("").to_string());
+        // Wave 21 integration: consume the orchestration brief in
+        // the media pipeline (title/script/music fill absent
+        // fields; explicit request fields would win).
+        let (brief_json, brief_input) = goal_video_brief(&goal);
+        req.brief = Some(brief_input);
         req.scene_count = Some(3);
         req.target_duration_secs = Some(12.0);
         let (new_status, report_json) =
@@ -1692,6 +2200,9 @@ pub fn goal_run_json(data_dir: &Path, id: &str, approved: &[String],
                     if report.ok && bytes > 0 && bytes == report.video_bytes {
                         ("completed", json!({
                             "ok": true, "kind": "video",
+                            "video_brief": brief_json.clone(),
+                            "title": report.title,
+                            "music_label": report.music_label,
                             "video_path": report.video_path,
                             "video_bytes": bytes,
                             "video_sha256": report.video_sha256,
@@ -1704,6 +2215,7 @@ pub fn goal_run_json(data_dir: &Path, id: &str, approved: &[String],
                     } else {
                         ("failed", json!({
                             "ok": false, "kind": "video",
+                            "video_brief": brief_json.clone(),
                             "error": "agent-video finished without a verified non-empty MP4",
                             "video_path": report.video_path,
                             "video_bytes": bytes,
@@ -1712,6 +2224,7 @@ pub fn goal_run_json(data_dir: &Path, id: &str, approved: &[String],
                 }
                 Err(e) => ("failed", json!({
                     "ok": false, "kind": "video",
+                    "video_brief": brief_json.clone(),
                     "error": e,
                     "video_path": Value::Null,
                     "note": "no video file was produced; the goal is failed, not completed",
@@ -2362,26 +2875,56 @@ fn parse_cli_args_switches(args: &[String], start: usize,
         if arg == "--" {
             out.positional.extend(args[i + 1..].iter().cloned());
             break;
-        } else if let Some((name, value)) = arg.split_once('=') {
+        } else if arg.starts_with("--") && arg.contains('=') {
+            // Bug hunt 2026-12-26: only `--name=value` is a flag; a
+            // positional containing '=' (`set x=1`) used to be
+            // rejected as an unknown flag, a switch given a value
+            // (`--json=true`) was misreported as unknown, and a
+            // repeated value flag silently overwrote the first.
+            let (name, value) = arg.split_once('=').unwrap();
             if name == "--config" {
                 // Global config flag, accepted by every command.
                 i += 1;
                 continue;
             }
+            if switch_flags.contains(&name) {
+                return Err(format!("{name} does not take a value"));
+            }
             if !value_flags.contains(&name) {
                 return Err(format!("unknown flag {name}"));
             }
+            if out.flags.contains_key(name) {
+                return Err(format!("{name} given more than once"));
+            }
             out.flags.insert(name.to_string(), value.to_string());
         } else if value_flags.contains(&arg.as_str()) {
+            if out.flags.contains_key(arg.as_str()) {
+                return Err(format!("{arg} given more than once"));
+            }
             let value = args.get(i + 1)
                 .ok_or_else(|| format!("{arg} needs a value"))?;
+            // A known flag/switch is never swallowed as the value;
+            // `--flag=VALUE` remains the escape hatch.
+            let value_name = value.split_once('=')
+                .map_or(value.as_str(), |(n, _)| n);
+            if value_flags.contains(&value_name)
+                || switch_flags.contains(&value_name)
+                || value_name == "--config"
+            {
+                return Err(format!(
+                    "{arg} needs a value (use {arg}=VALUE for a value                      that looks like a flag)"));
+            }
             out.flags.insert(arg.clone(), value.clone());
             i += 1;
         } else if arg.starts_with("--") {
             if !switch_flags.contains(&arg.as_str()) {
                 return Err(format!("unknown flag {arg}"));
             }
-            out.switches.insert(arg.clone());
+            // Duplicate switches are rejected like duplicate value
+            // flags, never silently merged.
+            if !out.switches.insert(arg.clone()) {
+                return Err(format!("{arg} given more than once"));
+            }
         } else {
             out.positional.push(arg.clone());
         }
@@ -2411,9 +2954,28 @@ fn cli_result(result: Result<Value, String>, json_flag: bool,
 }
 
 fn read_json_input(parsed: &CliArgs, flag: &str) -> Result<Option<Value>, String> {
+    // Bug hunt 2026-12-26: giving both the inline flag and the file
+    // flag silently used the file, and the file read was unbounded.
+    if parsed.flags.contains_key(flag)
+        && parsed.flags.contains_key(&format!("{flag}-file"))
+    {
+        return Err(format!(
+            "give only one of {flag} or {flag}-file, not both"));
+    }
     if let Some(path) = parsed.flags.get(&format!("{flag}-file")) {
-        let text = std::fs::read_to_string(path)
+        const MAX_JSON_INPUT_BYTES: u64 = 4 * 1024 * 1024;
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(MAX_JSON_INPUT_BYTES + 1)
+                .read_to_end(&mut bytes))
             .map_err(|e| format!("read {path}: {e}"))?;
+        if bytes.len() as u64 > MAX_JSON_INPUT_BYTES {
+            return Err(format!(
+                "{path} exceeds {MAX_JSON_INPUT_BYTES} bytes"));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("{path} is not valid UTF-8"))?;
         return serde_json::from_str(&text).map(Some)
             .map_err(|e| format!("{path} is not valid JSON: {e}"));
     }
@@ -2522,6 +3084,11 @@ pub fn goal_cli(args: &[String], data_dir: &Path) -> i32 {
                 eprintln!("goal {sub}: goal id is required\n{GOAL_CLI_HELP}");
                 return 2;
             };
+            if parsed.positional.len() > 1 {
+                eprintln!("goal {sub}: unexpected argument {:?}\n{GOAL_CLI_HELP}",
+                          parsed.positional[1]);
+                return 2;
+            }
             let approved: Vec<String> = parsed.flags.get("--approve")
                 .map(|a| a.split(',').map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()).collect())
@@ -2588,6 +3155,11 @@ pub fn goal_cli(args: &[String], data_dir: &Path) -> i32 {
                 eprintln!("goal schedule: goal id is required");
                 return 2;
             };
+            if parsed.positional.len() > 1 {
+                eprintln!("goal schedule: unexpected argument {:?}",
+                          parsed.positional[1]);
+                return 2;
+            }
             let parse_u64 = |name: &str| -> Result<Option<u64>, String> {
                 match parsed.flags.get(name) {
                     None => Ok(None),
@@ -2607,9 +3179,16 @@ pub fn goal_cli(args: &[String], data_dir: &Path) -> i32 {
                 |v| vec![format!("goal {} scheduled next_due={}",
                     id, v["goal"]["schedule"]["next_due_unix"])])
         }
-        "stop" => cli_result(behavior_stop_json(data_dir, None), json_flag,
+        "stop" => {
+            // A mistyped extra word must not stop every goal.
+            if let Some(extra) = extra_args(args, &["--json"]) {
+                eprintln!("goal stop: unexpected argument {extra:?}\n{GOAL_CLI_HELP}");
+                return 2;
+            }
+            cli_result(behavior_stop_json(data_dir, None), json_flag,
             |v| vec![format!("stopped {} goal(s); usage paused until continue",
-                v["stopped_goals"].as_array().map(|a| a.len()).unwrap_or(0))]),
+                v["stopped_goals"].as_array().map(|a| a.len()).unwrap_or(0))])
+        }
         _ => { eprintln!("{GOAL_CLI_HELP}"); 2 }
     }
 }
@@ -2627,6 +3206,16 @@ Defaults are safe: text input, guide mode, overlay on, sensitive review on.";
 pub fn behavior_cli(args: &[String], data_dir: &Path) -> i32 {
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("status");
     let json_flag = args.iter().any(|a| a == "--json");
+    // Bug hunt 2026-12-26: extra words on no-argument subcommands
+    // were ignored (`behavior stop typo` still stopped everything).
+    if matches!(sub, "inventory" | "status" | "settings" | "usage"
+                     | "continue" | "stop")
+    {
+        if let Some(extra) = extra_args(args, &["--json"]) {
+            eprintln!("behavior {sub}: unexpected argument {extra:?}\n{BEHAVIOR_CLI_HELP}");
+            return 2;
+        }
+    }
     match sub {
         "help" => { println!("{BEHAVIOR_CLI_HELP}"); 0 }
         "inventory" => cli_result(behavior_inventory_json(data_dir), json_flag, |v| {
@@ -2655,6 +3244,7 @@ pub fn behavior_cli(args: &[String], data_dir: &Path) -> i32 {
             |v| vec![serde_json::to_string_pretty(&v["settings"]).unwrap_or_default()]),
         "timeline" => {
             let mut limit = 50usize;
+            let mut limit_seen = false;
             for a in args.iter().skip(3) {
                 if a == "--json" || a.starts_with("--config=") {
                     continue;
@@ -2663,8 +3253,11 @@ pub fn behavior_cli(args: &[String], data_dir: &Path) -> i32 {
                     .and_then(|v| v.parse::<usize>().ok())
                     .filter(|n| (1..=300).contains(n))
                 {
-                    Some(n) => limit = n,
-                    None => {
+                    Some(n) if !limit_seen => {
+                        limit_seen = true;
+                        limit = n;
+                    }
+                    _ => {
                         eprintln!("behavior timeline: expected [--limit=1..=300] [--json]");
                         return 2;
                     }
@@ -2703,6 +3296,10 @@ pub fn behavior_cli(args: &[String], data_dir: &Path) -> i32 {
             if !parsed.positional.is_empty() {
                 eprintln!("behavior set: unexpected argument {:?}",
                           parsed.positional[0]);
+                return 2;
+            }
+            if parsed.flags.is_empty() {
+                eprintln!("behavior set: nothing to set (give at least                            one setting flag)\n{BEHAVIOR_CLI_HELP}");
                 return 2;
             }
             let on_off = |name: &str| -> Result<Option<bool>, String> {
@@ -2777,6 +3374,51 @@ fn surface_plan_actions_cli(args: &[String], data_dir: &Path,
         Ok(p) => p,
         Err(e) => { eprintln!("{name} {sub}: {e}"); return 2; }
     };
+    // Bug hunt 2026-12-26: flags that do nothing on this
+    // surface/subcommand were accepted and ignored, --port plus
+    // --debug-port silently kept one, and a non-numeric --width was
+    // dropped instead of reported.
+    let dead: &[&str] = match (browser, sub) {
+        (true, "plan") => &["--port", "--debug-port", "--mode",
+                            "--width", "--height"],
+        (true, _) => &["--width", "--height"],
+        (false, "plan") => &["--port", "--debug-port", "--mode"],
+        (false, _) => &["--port", "--debug-port"],
+    };
+    for flag_name in dead {
+        if parsed.flags.contains_key(*flag_name) {
+            eprintln!("{name} {sub}: {flag_name} does not apply here");
+            return 2;
+        }
+    }
+    let dead_switches: &[&str] = match (browser, sub) {
+        (_, "plan") => &["--approve", "--dry-run", "--continue-budget"],
+        (true, _) => &["--dry-run", "--continue-budget"],
+        (false, _) => &["--continue-budget"],
+    };
+    for flag_name in dead_switches {
+        if parsed.switches.contains(*flag_name) {
+            eprintln!("{name} {sub}: {flag_name} does not apply here");
+            return 2;
+        }
+    }
+    if parsed.flags.contains_key("--port")
+        && parsed.flags.contains_key("--debug-port")
+    {
+        eprintln!("{name} {sub}: give only one of --port or --debug-port");
+        return 2;
+    }
+    for flag in ["--width", "--height"] {
+        if let Some(v) = parsed.flags.get(flag) {
+            match v.parse::<i32>() {
+                Ok(n) if (1..=16_384).contains(&n) => {}
+                _ => {
+                    eprintln!("{name} {sub}: {flag} must be an integer                                1..=16384, got {v:?}");
+                    return 2;
+                }
+            }
+        }
+    }
     let objective = if parsed.positional.is_empty() {
         format!("{name} actions")
     } else {
@@ -2952,7 +3594,8 @@ fn strict_args(name: &str, a: &Value, allowed: &[&str],
     };
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(bad(format!("unknown argument {key:?}")));
+            return Err(bad(format!("unknown argument '{}'",
+                crate::mcp_hygiene::bounded_echo(key))));
         }
     }
     for key in required {
@@ -3128,7 +3771,8 @@ pub fn behavior_mcp_dispatch(name: &str, a: &Value, data_dir: &Path)
             strict_args(name, a, &[], &[])?;
             behavior_usage_continue_json(data_dir)
         }
-        other => Err(format!("unknown tool: {other}")),
+        other => Err(format!("unknown tool: {}",
+            crate::mcp_hygiene::bounded_echo(other))),
     }
 }
 
@@ -3382,6 +4026,20 @@ mod wave19_tests {
         let kinds: Vec<&str> = plan["plan"].as_array().unwrap().iter()
             .map(|n| n["id"].as_str().unwrap()).collect();
         assert!(kinds.contains(&"produce_video"), "{plan}");
+        // Wave 21: brief is planned, stored and returned — a real
+        // title (not a narration fragment), timed script, music.
+        assert_eq!(plan["video_brief"]["title"], json!("Kabul Bakery"),
+            "{plan}");
+        assert!(plan["video_brief"]["script_lines"].as_array()
+            .is_some_and(|l| l.len() >= 4), "{plan}");
+        assert!(plan["video_brief"]["music_direction"].as_str()
+            .is_some_and(|m| m.contains("ducked")), "{plan}");
+        // The stored produce_video instruction carries the brief
+        // block the media pipeline can also parse from text.
+        let store_text = std::fs::read_to_string(
+            dir.join("agent-surfaces.json")).unwrap_or_default();
+        assert!(store_text.contains("video-brief title="),
+            "stored plan must embed the brief block");
         // Guide executes nothing; do without approval pauses and
         // produces no file (never a fake completion).
         let guided = goal_run_json(&dir, &id, &[], None, false, "test").unwrap();
@@ -3391,5 +4049,105 @@ mod wave19_tests {
         assert_ne!(paused["goal"]["status"], json!("completed"), "{paused}");
         assert!(!workspace.join("goal-video").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn wave21_brain_predict_is_bounded_and_cached() {
+        let dir = temp_dir("w21-brain");
+        // A 1 ms budget on a fresh dir errors honestly, fast,
+        // instead of hanging (worker continues into the cache).
+        let started = Instant::now();
+        let err = match trained_brain_with_timeout(
+            &dir, Duration::from_millis(1))
+        {
+            Ok(_) => panic!("1 ms budget must time out on a fresh dir"),
+            Err(e) => e,
+        };
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // With a real budget it trains via load_or_train_fast,
+        // predicts, persists, and the second call is the cache.
+        // (Debug training can exceed the short MCP budget; the CLI
+        // budget is the honest one for first-run training.)
+        let v = brain_predict_json_with_timeout(
+            &dir, "make a spreadsheet for the shop",
+            Duration::from_secs(300)).unwrap();
+        assert!(v["section"].is_string(), "{v}");
+        assert!(v["parameters"].as_u64().unwrap() > 0);
+        assert!(dir.join("agent-brain.weights").exists());
+        let started = Instant::now();
+        let v2 = brain_predict_json(&dir, "scan this host for open ports")
+            .unwrap();
+        assert!(v2["section"].is_string());
+        assert!(started.elapsed() < Duration::from_secs(2),
+            "cached predict must be fast");
+        // Empty / oversized requests are validation errors.
+        assert!(brain_predict_json(&dir, "  ").is_err());
+        assert!(brain_predict_json(&dir, &"x".repeat(9000)).is_err());
+        // No subcommand is usage, never a silent eval hang.
+        let argv = vec!["unified".to_string(), "brain".to_string()];
+        assert_eq!(brain_cli(&argv, &dir), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave21_limit_validation_and_skills_usage() {
+        assert_eq!(parse_limit_offset("", 50, 200).unwrap(), (50, 0));
+        assert_eq!(parse_limit_offset("limit=5&offset=2", 50, 200).unwrap(),
+                   (5, 2));
+        for bad in ["limit=-1", "limit=abc", "limit=0", "limit=201",
+                    "offset=-1", "offset=999999999"] {
+            assert!(parse_limit_offset(bad, 50, 200).is_err(), "{bad}");
+        }
+        assert!(skills_admin_json("limit=100000").is_err());
+        assert!(skills_admin_json("limit=-5").is_err());
+        let v = skills_admin_json("q=database&limit=5").unwrap();
+        assert!(v["total"].as_u64().unwrap() > 0,
+            "database search must find data skills: {v}");
+        assert!(v["registry_totals"]["total"].as_u64().unwrap() > 1000);
+        // skills search with no query is a usage error.
+        let argv = vec!["unified".into(), "skills".into(), "search".into()];
+        assert_eq!(skills_cli(&argv), 2);
+    }
+
+    #[test]
+    fn wave21_brain_progress_and_skills_page() {
+        assert_eq!(brain_progress_line(0, 3, 14),
+                   "brain: training stage 1 — epoch 3/14");
+        // search_page wiring: totals/has_more come from the registry.
+        let v = skills_search_page_json("database", 2, 1);
+        assert_eq!(v["returned"], json!(2), "{v}");
+        assert_eq!(v["offset"], json!(1), "{v}");
+        assert!(v["total"].as_u64().unwrap() > 3, "{v}");
+        assert_eq!(v["has_more"], json!(true), "{v}");
+        // agent tools CLI list + strict tool call.
+        let argv = vec!["unified".into(), "agent".into(), "tools".into()];
+        assert_eq!(agent_cli(&argv), 0);
+        let argv = vec!["unified".into(), "agent".into(), "tool".into(),
+                        "web_robots_check".into(),
+                        "{\"robots_txt\":\"User-agent: *\\nDisallow: /x\\n\",\"path\":\"/x\"}".into()];
+        assert_eq!(agent_cli(&argv), 0);
+        let argv = vec!["unified".into(), "agent".into(), "tool".into(),
+                        "nope".into()];
+        assert_eq!(agent_cli(&argv), 2);
+    }
+
+    #[test]
+    fn lane_d_duplicate_switch_flags_rejected() {
+        let argv = |parts: &[&str]| -> Vec<String> {
+            parts.iter().map(|s| s.to_string()).collect()
+        };
+        let err = match parse_cli_args(
+            &argv(&["unified", "goal", "status", "--json", "--json"]),
+            3, &["--limit"]) {
+            Ok(_) => panic!("duplicate --json must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.contains("--json given more than once"), "{err}");
+        let ok = parse_cli_args(
+            &argv(&["unified", "goal", "status", "--json", "--limit=3",
+                    "--", "--json"]),
+            3, &["--limit"]).unwrap();
+        assert!(ok.switches.contains("--json"));
+        assert_eq!(ok.positional, vec!["--json"]);
     }
 }

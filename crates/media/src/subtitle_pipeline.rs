@@ -13,7 +13,11 @@
 //! - `translate` — cue text through (a) a gateway-compatible
 //!   OpenAI-style `/v1/chat/completions` endpoint (the unified
 //!   gateway itself or any compatible provider; endpoint/model/key
-//!   come from args or env, never bundled), or (b) a user-installed
+//!   come from args or env, never bundled; environment secrets are
+//!   only sent to an environment-configured endpoint, caller http
+//!   must be loopback and caller https public, metadata/link-local
+//!   are always refused, and request/response/timeout are bounded),
+//!   or (b) a user-installed
 //!   Argos Translate CLI (MIT; OPUS-MT packages CC-BY-4.0/Apache-2.0
 //!   per pair — check the pair). If neither is present the refusal is
 //!   a clear `missing_tool` with install guidance; nothing is
@@ -449,28 +453,120 @@ fn lang_name(code: &str) -> String {
 
 struct GatewayConfig {
     endpoint: String,
+    /// True only when the endpoint came from the operator's
+    /// environment, not from tool args. Environment secrets are
+    /// only ever sent to an environment-configured endpoint: a
+    /// caller who can name both the destination and an env var
+    /// holds an exfiltration primitive (wave 21 P1-1).
+    endpoint_from_env: bool,
     model: String,
     api_key: Option<String>,
 }
 
-fn gateway_config(args: &Value) -> Option<GatewayConfig> {
-    let endpoint = arg_str(args, &["endpoint", "gateway_url", "base_url", "translate_endpoint"])
-        .map(str::to_string)
-        .or_else(|| std::env::var("UNIFIED_TRANSLATE_ENDPOINT").ok())
-        .or_else(|| std::env::var("UNIFIED_GATEWAY_URL").ok())
-        .filter(|s| !s.trim().is_empty())?;
+/// Bounds for one translation call. A subtitle file for a feature
+/// film is ~1-2k cues; anything beyond this is refused up front
+/// instead of building an unbounded request/response in memory.
+const MAX_TRANSLATE_CUES: usize = 2_000;
+const MAX_TRANSLATE_TEXT_BYTES: usize = 512 * 1024;
+const MAX_TRANSLATE_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_TRANSLATE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TRANSLATE_TIMEOUT_S: u64 = 600;
+/// The only env vars `api_key_env` may name. Naming an arbitrary
+/// variable (a bot token, a cloud secret) and having it sent as a
+/// Bearer credential is exactly the exfiltration being closed.
+const ALLOWED_API_KEY_ENVS: &[&str] = &["UNIFIED_TRANSLATE_API_KEY", "UNIFIED_GATEWAY_API_KEY"];
+
+fn validate_model(model: &str) -> Result<(), Value> {
+    if model.is_empty()
+        || model.len() > 200
+        || model.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(err("input", "translation model name is empty, over-long, or contains whitespace/control characters"));
+    }
+    Ok(())
+}
+
+fn validate_api_key(key: &str) -> Result<(), Value> {
+    // A key is interpolated into an HTTP header / curl config;
+    // CR/LF or other controls would be request smuggling.
+    if key.is_empty() || key.len() > 8192 || key.chars().any(|c| c.is_control()) {
+        return Err(err("input", "translation api key is empty, over-long, or contains control characters"));
+    }
+    Ok(())
+}
+
+fn gateway_config(args: &Value) -> Result<Option<GatewayConfig>, Value> {
+    let arg_endpoint = arg_str(args, &["endpoint", "gateway_url", "base_url", "translate_endpoint"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (endpoint, endpoint_from_env) = match arg_endpoint {
+        Some(e) => (e, false),
+        None => match std::env::var("UNIFIED_TRANSLATE_ENDPOINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("UNIFIED_GATEWAY_URL").ok().filter(|s| !s.trim().is_empty()))
+        {
+            Some(e) => (e.trim().to_string(), true),
+            None => {
+                if arg_str(args, &["api_key_env"]).is_some() {
+                    return Err(err(
+                        "input",
+                        "api_key_env needs an operator-configured endpoint \
+                         (UNIFIED_TRANSLATE_ENDPOINT / UNIFIED_GATEWAY_URL); \
+                         environment secrets are never sent to a caller-supplied endpoint",
+                    ));
+                }
+                return Ok(None);
+            }
+        },
+    };
+    // Shape-check now so a malformed/hostile endpoint fails as a
+    // config error, not halfway through a translation.
+    parse_endpoint(&endpoint)?;
     let model = arg_str(args, &["model", "translate_model"])
-        .map(str::to_string)
-        .or_else(|| std::env::var("UNIFIED_TRANSLATE_MODEL").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("UNIFIED_TRANSLATE_MODEL").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "auto".to_string());
-    // Key by env-var name only (api_key_env), so secrets never sit in
-    // args/logs; a literal api_key is accepted for local gateways.
-    let api_key = arg_str(args, &["api_key_env"])
-        .and_then(|name| std::env::var(name).ok())
-        .or_else(|| arg_str(args, &["api_key"]).map(str::to_string))
-        .or_else(|| std::env::var("UNIFIED_TRANSLATE_API_KEY").ok())
-        .filter(|s| !s.trim().is_empty());
-    Some(GatewayConfig { endpoint, model, api_key })
+    validate_model(&model)?;
+    // Secret binding: an env-sourced key (named via api_key_env or
+    // the UNIFIED_TRANSLATE_API_KEY fallback) may only go to an
+    // env-configured endpoint. With a caller-supplied endpoint the
+    // only key sent is a literal api_key the caller already knows.
+    let api_key = if let Some(name) = arg_str(args, &["api_key_env"]) {
+        if !endpoint_from_env {
+            return Err(err(
+                "input",
+                "api_key_env refused with a caller-supplied endpoint: environment \
+                 secrets are only sent to the operator-configured endpoint \
+                 (UNIFIED_TRANSLATE_ENDPOINT / UNIFIED_GATEWAY_URL); pass a literal \
+                 api_key for a caller-chosen endpoint",
+            ));
+        }
+        if !ALLOWED_API_KEY_ENVS.contains(&name) {
+            return Err(err(
+                "input",
+                format!(
+                    "api_key_env must name one of {}; arbitrary environment variables \
+                     are never sent as credentials",
+                    ALLOWED_API_KEY_ENVS.join(" / ")
+                ),
+            ));
+        }
+        Some(std::env::var(name).ok().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            err("input", format!("api_key_env names {name}, but it is not set"))
+        })?)
+    } else if let Some(key) = arg_str(args, &["api_key"]) {
+        Some(key.trim().to_string())
+    } else if endpoint_from_env {
+        std::env::var("UNIFIED_TRANSLATE_API_KEY").ok().filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    if let Some(key) = &api_key {
+        validate_api_key(key)?;
+    }
+    Ok(Some(GatewayConfig { endpoint, endpoint_from_env, model, api_key }))
 }
 
 fn chat_completions_url(endpoint: &str) -> String {
@@ -484,14 +580,441 @@ fn chat_completions_url(endpoint: &str) -> String {
     }
 }
 
+/// Provider label without echoing the endpoint path (which an
+/// operator could have tokenised): scheme + authority only.
+fn gateway_label(cfg: &GatewayConfig) -> String {
+    match parse_endpoint(&cfg.endpoint) {
+        Ok(p) => format!(
+            "gateway:{}://{} model:{}",
+            if p.https { "https" } else { "http" },
+            p.authority,
+            cfg.model
+        ),
+        Err(_) => format!("gateway model:{}", cfg.model),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Endpoint parsing + SSRF policy.
+// ---------------------------------------------------------------------
+
+struct ParsedEndpoint {
+    https: bool,
+    host: String,
+    port: u16,
+    authority: String,
+    path: String,
+}
+
+/// Strict endpoint shape: http(s) only, no userinfo, no query or
+/// fragment, no whitespace/control/backslash (request-line and
+/// header injection), canonical IP spellings only (resolvers honour
+/// `0x7f000001` / `2130706433` / `0177.0.0.1` as loopback).
+/// Error strings never echo the URL (it may carry a token).
+fn parse_endpoint(url: &str) -> Result<ParsedEndpoint, Value> {
+    let bad = |why: &str| err("input", format!("invalid translation endpoint: {why}"));
+    if url.is_empty() || url.len() > 2048 {
+        return Err(bad("empty or over-long"));
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return Err(bad("whitespace, control or backslash characters"));
+    }
+    if url.contains('?') || url.contains('#') {
+        return Err(bad("query/fragment are not allowed in an endpoint"));
+    }
+    let lower_prefix = url.get(..8).unwrap_or("").to_ascii_lowercase();
+    let (https, rest) = if lower_prefix.starts_with("https://") {
+        (true, &url[8..])
+    } else if lower_prefix.starts_with("http://") {
+        (false, &url[7..])
+    } else {
+        return Err(bad("scheme must be http:// or https://"));
+    };
+    let (authority_raw, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority_raw.is_empty() || authority_raw.contains('@') || authority_raw.contains('%') {
+        return Err(bad("missing host, or userinfo/zone-id present"));
+    }
+    if !path.bytes().all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'|' | b'}')) {
+        return Err(bad("path contains characters that cannot go in a request line"));
+    }
+    let default_port: u16 = if https { 443 } else { 80 };
+    let (host, port) = if let Some(bracketed) = authority_raw.strip_prefix('[') {
+        let close = bracketed.find(']').ok_or_else(|| bad("unterminated IPv6 host"))?;
+        let host = &bracketed[..close];
+        let ip: std::net::Ipv6Addr = host.parse().map_err(|_| bad("bracketed host is not an IPv6 address"))?;
+        let port = match &bracketed[close + 1..] {
+            "" => default_port,
+            p => parse_port(p.strip_prefix(':').ok_or_else(|| bad("junk after IPv6 host"))?)?,
+        };
+        (ip.to_string(), port)
+    } else {
+        let (host, port) = match authority_raw.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, parse_port(p)?),
+            Some(_) => return Err(bad("IPv6 hosts must be bracketed")),
+            None => (authority_raw, default_port),
+        };
+        (validate_host(host)?, port)
+    };
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else if port == default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(ParsedEndpoint { https, host, port, authority, path: path.to_string() })
+}
+
+fn parse_port(raw: &str) -> Result<u16, Value> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err("input", "invalid translation endpoint: port is not a number"));
+    }
+    match raw.parse::<u16>() {
+        Ok(0) | Err(_) => Err(err("input", "invalid translation endpoint: port out of range")),
+        Ok(p) => Ok(p),
+    }
+}
+
+fn validate_host(raw: &str) -> Result<String, Value> {
+    let bad = |why: &str| err("input", format!("invalid translation endpoint host: {why}"));
+    let host = raw.strip_suffix('.').unwrap_or(raw).to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+        return Err(bad("empty, over-long, or non-ASCII (use punycode)"));
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        if host != ip.to_string() {
+            return Err(bad("non-canonical IPv4 spelling"));
+        }
+        return Ok(host);
+    }
+    // Anything that even looks like a numeric address but is not a
+    // canonical dotted quad is a resolver-spelling bypass attempt.
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || host.starts_with("0x")
+        || (host.split('.').all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+            && host.split('.').any(|label| label.len() > 1 && label.starts_with('0')))
+    {
+        return Err(bad("non-canonical numeric address spelling"));
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(bad("malformed DNS label"));
+        }
+    }
+    Ok(host)
+}
+
+/// Addresses that are never a translation endpoint, whoever
+/// configured them: cloud metadata / link-local, unspecified (the
+/// OS routes it to localhost), multicast, broadcast.
+fn ip_blocked_always(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
+                || v4.octets() == [100, 100, 100, 200] // Alibaba metadata
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_blocked_always(IpAddr::V4(v4));
+            }
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10
+                || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254] // AWS IMDS v6
+        }
+    }
+}
+
+fn ip_is_global(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
+                || (o[0] == 198 && (18..=19).contains(&o[1])) // benchmarking
+                || o[0] >= 240) // reserved
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_global(IpAddr::V4(v4));
+            }
+            // Global unicast 2000::/3, minus documentation 2001:db8::/32.
+            (v6.segments()[0] & 0xe000) == 0x2000
+                && !(v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
+        }
+    }
+}
+
+fn ip_is_loopback_or_private(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_loopback_or_private(IpAddr::V4(v4));
+            }
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA
+        }
+    }
+}
+
+/// Resolve once and apply the SSRF policy to *every* answer (a
+/// mixed public+private answer is a rebinding attempt); the caller
+/// then dials / pins a validated address, never re-resolves.
+/// Policy: caller-supplied http = loopback only (the local
+/// gateway; cleartext keys never leave the machine), caller https
+/// = public only; operator-env endpoints may also be LAN/private
+/// (the operator configured them), metadata is always refused.
+fn resolve_endpoint(
+    parsed: &ParsedEndpoint,
+    endpoint_from_env: bool,
+    timeout: Duration,
+) -> Result<Vec<std::net::SocketAddr>, Value> {
+    use std::net::ToSocketAddrs;
+    let mut addrs: Vec<std::net::SocketAddr> = if let Ok(ip) = parsed.host.parse::<std::net::IpAddr>() {
+        vec![std::net::SocketAddr::new(ip, parsed.port)]
+    } else {
+        // getaddrinfo has no timeout of its own; run it on a
+        // worker and bound the wait (the worker is abandoned on
+        // timeout, it holds nothing but the hostname).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host = parsed.host.clone();
+        let port = parsed.port;
+        std::thread::spawn(move || {
+            let resolved = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(resolved);
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(addrs)) => addrs,
+            Ok(Err(e)) => {
+                return Err(err("missing_tool", format!(
+                    "cannot resolve translation endpoint host {}: {e}", parsed.host)));
+            }
+            Err(_) => {
+                return Err(err("timeout", format!(
+                    "resolving translation endpoint host {} exceeded {}s",
+                    parsed.host, timeout.as_secs())));
+            }
+        }
+    };
+    addrs.sort();
+    addrs.dedup();
+    if addrs.is_empty() {
+        return Err(err("missing_tool", format!("translation endpoint host {} resolved to no addresses", parsed.host)));
+    }
+    for addr in &addrs {
+        let ip = addr.ip();
+        let allowed = !ip_blocked_always(ip)
+            && match (parsed.https, endpoint_from_env) {
+                (false, false) => ip.is_loopback()
+                    || matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())),
+                (false, true) => ip_is_loopback_or_private(ip),
+                (true, false) => ip_is_global(ip),
+                (true, true) => true,
+            };
+        if !allowed {
+            return Err(err(
+                "input",
+                format!(
+                    "translation endpoint host {} resolves to {ip}, which is refused \
+                     (metadata/link-local always; caller http must be loopback, caller \
+                     https must be public; LAN endpoints must be operator-configured \
+                     via UNIFIED_TRANSLATE_ENDPOINT)",
+                    parsed.host
+                ),
+            ));
+        }
+    }
+    Ok(addrs)
+}
+
+// ---------------------------------------------------------------------
+// Bounded subprocess + secure temp files (curl transport).
+// ---------------------------------------------------------------------
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Create a temp file that a pre-planted symlink cannot redirect:
+/// `create_new` (O_EXCL) fails on any existing path, symlink
+/// included, and we retry under a fresh name. Unix mode 0600 so a
+/// curlrc carrying the API key is never world-readable.
+fn secure_temp_file(tag: &str, contents: &str) -> Result<(PathBuf, TempFileGuard), Value> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "unified-translate-{}-{n}-{nanos}.{tag}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                let guard = TempFileGuard(path.clone());
+                f.write_all(contents.as_bytes())
+                    .map_err(|e| err("io", format!("writing temporary translation file: {e}")))?;
+                return Ok((path, guard));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(err("io", format!("creating temporary translation file: {e}"))),
+        }
+    }
+    Err(err("io", "could not create a unique temporary translation file"))
+}
+
+/// Run a child with a hard total deadline and capped stdout/stderr
+/// capture (excess is drained and discarded, memory stays bounded;
+/// stdout overflow is an error, stderr is only a diagnostic tail).
+fn run_capped(
+    bin: &Path,
+    argv: &[String],
+    timeout: Duration,
+    stdout_cap: usize,
+) -> Result<crate::native::RunOutput, Value> {
+    let mut child = Command::new(bin)
+        .args(argv)
+        // No proxy/curl-home inheritance: a proxy would resolve
+        // the endpoint name remotely and defeat the validated-
+        // address pin (SSRF), and CURL_HOME could reintroduce a
+        // curlrc despite -q.
+        .env_remove("http_proxy").env_remove("https_proxy")
+        .env_remove("HTTP_PROXY").env_remove("HTTPS_PROXY")
+        .env_remove("all_proxy").env_remove("ALL_PROXY")
+        .env_remove("CURL_HOME").env_remove("SSLKEYLOGFILE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| err("missing_tool", format!("cannot run {}: {e}", bin.display())))?;
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>, cap: usize) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+        std::thread::spawn(move || {
+            let mut kept: Vec<u8> = Vec::new();
+            let mut overflow = false;
+            if let Some(mut p) = pipe {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    match p.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if kept.len() + n <= cap {
+                                kept.extend_from_slice(&buf[..n]);
+                            } else {
+                                overflow = true;
+                                let room = cap.saturating_sub(kept.len());
+                                kept.extend_from_slice(&buf[..room.min(n)]);
+                            }
+                        }
+                    }
+                }
+            }
+            (kept, overflow)
+        })
+    }
+    let out_thread = drain(child.stdout.take(), stdout_cap);
+    let err_thread = drain(child.stderr.take(), 64 * 1024);
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err(
+                        "timeout",
+                        format!("{} killed after {}s", bin.display(), timeout.as_secs()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(err("io", format!("waiting on {}: {e}", bin.display()))),
+        }
+    };
+    let (out_bytes, out_overflow) = out_thread.join().unwrap_or_default();
+    let (err_bytes, _) = err_thread.join().unwrap_or_default();
+    if out_overflow {
+        return Err(err(
+            "translate",
+            format!("{} output exceeded the {stdout_cap}-byte cap and was refused", bin.display()),
+        ));
+    }
+    Ok(crate::native::RunOutput {
+        stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+        success: status.success(),
+    })
+}
+
 /// Minimal HTTP/1.1 POST over std TcpStream for http:// endpoints
 /// (the local unified gateway). https:// goes through the user's
 /// curl when present; otherwise a clear missing_tool. No TLS stack
-/// is bundled into this crate for one call.
-fn http_post_json(url: &str, body: &Value, api_key: Option<&str>, timeout_s: u64) -> Result<Value, Value> {
+/// is bundled into this crate for one call. Both transports share
+/// the SSRF policy, a total deadline, and a response size cap.
+fn http_post_json(
+    url: &str,
+    body: &Value,
+    api_key: Option<&str>,
+    timeout_s: u64,
+    endpoint_from_env: bool,
+) -> Result<Value, Value> {
     let body_text = body.to_string();
-    if let Some(rest) = url.strip_prefix("https://") {
-        let _ = rest;
+    if body_text.len() > MAX_TRANSLATE_REQUEST_BYTES {
+        return Err(err("input", format!("translation request exceeds {MAX_TRANSLATE_REQUEST_BYTES} bytes; split the subtitle file")));
+    }
+    if let Some(key) = api_key {
+        validate_api_key(key)?;
+    }
+    let parsed = parse_endpoint(url)?;
+    let timeout = Duration::from_secs(timeout_s.clamp(1, MAX_TRANSLATE_TIMEOUT_S));
+    let addrs = resolve_endpoint(&parsed, endpoint_from_env, timeout)?;
+    if parsed.https {
         let curl = find_on_path("curl").ok_or_else(|| {
             err(
                 "missing_tool",
@@ -499,82 +1022,175 @@ fn http_post_json(url: &str, body: &Value, api_key: Option<&str>, timeout_s: u64
                  use the local gateway over http:// or install curl",
             )
         })?;
-        let tmp = std::env::temp_dir().join(format!("unified-translate-{}.json", std::process::id()));
-        std::fs::write(&tmp, &body_text).map_err(|e| err("io", format!("writing request body: {e}")))?;
+        let (tmp, _tmp_guard) = secure_temp_file("json", &body_text)?;
         let mut argv: Vec<String> = vec![
+            // -q first: ignore any ~/.curlrc (it could add headers,
+            // proxies or outputs the caller did not ask for).
+            "-q".into(),
             "-sS".into(),
-            "--max-time".into(), timeout_s.to_string(),
+            "--proto".into(), "=https".into(),
+            "--proto-redir".into(), "=https".into(),
+            "--max-redirs".into(), "0".into(),
+            // A proxy would resolve the name remotely and defeat
+            // the validated-address pin below.
+            "--noproxy".into(), "*".into(),
+            "--connect-timeout".into(), timeout.as_secs().min(15).max(1).to_string(),
+            "--max-time".into(), timeout.as_secs().to_string(),
+            "--max-filesize".into(), MAX_TRANSLATE_RESPONSE_BYTES.to_string(),
             "-H".into(), "Content-Type: application/json".into(),
         ];
-        if let Some(key) = api_key {
-            // Via a config file, not argv, so the key stays out of ps.
-            let cfg_path = std::env::temp_dir()
-                .join(format!("unified-translate-{}.curlrc", std::process::id()));
-            std::fs::write(&cfg_path, format!("header = \"Authorization: Bearer {key}\"\n"))
-                .map_err(|e| err("io", format!("writing curl config: {e}")))?;
-            argv.extend(["-K".into(), cfg_path.to_string_lossy().into_owned()]);
-            let out = run_timeout(
-                &curl,
-                &{
-                    let mut a = argv.clone();
-                    a.extend(["--data-binary".into(), format!("@{}", tmp.display()), url.to_string()]);
-                    a
-                },
-                Some(Duration::from_secs(timeout_s + 10)),
-                None,
-            );
-            let _ = std::fs::remove_file(&cfg_path);
-            let _ = std::fs::remove_file(&tmp);
-            return finish_http(out?);
+        // Pin the validated address (SNI/certificate still use the
+        // hostname): no DNS-rebinding gap between check and dial.
+        if parsed.host.parse::<std::net::IpAddr>().is_err() {
+            argv.extend([
+                "--resolve".into(),
+                format!("{}:{}:{}", parsed.host, parsed.port, addrs[0].ip()),
+            ]);
         }
-        argv.extend(["--data-binary".into(), format!("@{}", tmp.display()), url.to_string()]);
-        let out = run_timeout(&curl, &argv, Some(Duration::from_secs(timeout_s + 10)), None);
-        let _ = std::fs::remove_file(&tmp);
-        return finish_http(out?);
+        let _cfg_guard;
+        if let Some(key) = api_key {
+            // Via a 0600 create_new config file, not argv, so the
+            // key stays out of ps and a planted symlink cannot
+            // redirect it.
+            let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
+            let (cfg_path, guard) =
+                secure_temp_file("curlrc", &format!("header = \"Authorization: Bearer {escaped}\"\n"))?;
+            _cfg_guard = guard;
+            argv.extend(["-K".into(), cfg_path.to_string_lossy().into_owned()]);
+        }
+        argv.extend([
+            "--data-binary".into(), format!("@{}", tmp.display()),
+            "-w".into(), "\n__UNIFIED_HTTP_STATUS__:%{http_code}".into(),
+            // Canonical URL rebuilt from the validated parse, not
+            // the caller's spelling: a trailing-dot/upper-case host
+            // would miss the --resolve pin above and curl would
+            // re-resolve it unvalidated (DNS-rebinding gap).
+            "--".into(), format!("https://{}{}", parsed.authority, parsed.path),
+        ]);
+        let out = run_capped(
+            &curl,
+            &argv,
+            timeout + Duration::from_secs(10),
+            MAX_TRANSLATE_RESPONSE_BYTES + 1024,
+        )?;
+        return finish_http(out);
     }
-    let rest = url.strip_prefix("http://").ok_or_else(|| {
-        err("input", format!("translation endpoint must be http(s)://, got '{url}'"))
-    })?;
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
+    // http:// — dial a validated address directly, total deadline
+    // across connect + write + read (a slow drip cannot reset it).
+    let deadline = std::time::Instant::now() + timeout;
+    let remaining = |deadline: std::time::Instant| {
+        deadline.saturating_duration_since(std::time::Instant::now())
     };
-    let mut stream = TcpStream::connect(hostport).map_err(|e| {
+    let mut stream = None;
+    let mut last_err = String::new();
+    for addr in &addrs {
+        let left = remaining(deadline);
+        if left.is_zero() {
+            last_err = "connect timed out".into();
+            break;
+        }
+        match TcpStream::connect_timeout(addr, left) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
         err(
             "missing_tool",
-            format!("cannot reach translation endpoint {url}: {e} (is the gateway running?)"),
+            format!(
+                "cannot reach translation endpoint {}://{}: {last_err} (is the gateway running?)",
+                "http", parsed.authority
+            ),
         )
     })?;
-    let timeout = Some(Duration::from_secs(timeout_s));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
     let auth = api_key
         .map(|k| format!("Authorization: Bearer {k}\r\n"))
         .unwrap_or_default();
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body_text}",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body_text}",
+        parsed.path,
+        parsed.authority,
         body_text.len()
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| err("io", format!("sending translation request: {e}")))?;
-    let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| err("io", format!("reading translation response: {e}")))?;
-    let (head, resp_body) = raw
-        .split_once("\r\n\r\n")
+    let left = remaining(deadline);
+    if left.is_zero() {
+        return Err(err("timeout", "translation endpoint timed out before the request was sent"));
+    }
+    let _ = stream.set_write_timeout(Some(left));
+    stream.write_all(request.as_bytes()).map_err(|e| {
+        // SO_SNDTIMEO expiry is WouldBlock on Linux, TimedOut on
+        // Windows: both are the total-deadline timeout, not io.
+        if matches!(e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+            err("timeout", format!(
+                "translation endpoint did not finish within {}s",
+                timeout.as_secs()))
+        } else {
+            err("io", format!("sending translation request: {e}"))
+        }
+    })?;
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let left = remaining(deadline);
+        if left.is_zero() {
+            return Err(err("timeout", format!("translation endpoint did not finish within {}s", timeout.as_secs())));
+        }
+        let _ = stream.set_read_timeout(Some(left));
+        let n = stream.read(&mut buf).map_err(|e| {
+            // SO_RCVTIMEO expiry is WouldBlock (EAGAIN) on Linux,
+            // TimedOut on Windows: the slow-drip total deadline
+            // must classify as timeout on both, never io.
+            if matches!(e.kind(),
+                std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut) {
+                err("timeout", format!(
+                    "translation endpoint did not finish within {}s",
+                    timeout.as_secs()))
+            } else {
+                err("io", format!("reading translation response: {e}"))
+            }
+        })?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > MAX_TRANSLATE_RESPONSE_BYTES + 64 * 1024 {
+            return Err(err("translate", format!("translation response exceeded {MAX_TRANSLATE_RESPONSE_BYTES} bytes and was refused")));
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| err("translate", "malformed HTTP response from translation endpoint"))?;
-    let status: u32 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let decoded = if head.to_lowercase().contains("transfer-encoding: chunked") {
-        decode_chunked(resp_body)
-    } else {
-        resp_body.to_string()
-    };
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let mut resp_body = raw[split + 4..].to_vec();
+    let mut head_parts = head.split_whitespace();
+    let version = head_parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/") {
+        return Err(err("translate", "malformed HTTP response from translation endpoint"));
+    }
+    let status: u32 = head_parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let head_lower = head.to_ascii_lowercase();
+    if head_lower.contains("transfer-encoding: chunked") {
+        resp_body = decode_chunked_bytes(&resp_body)?;
+    } else if let Some(cl) = head_lower
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        if cl > MAX_TRANSLATE_RESPONSE_BYTES {
+            return Err(err("translate", format!("translation response exceeded {MAX_TRANSLATE_RESPONSE_BYTES} bytes and was refused")));
+        }
+        resp_body.truncate(cl);
+    }
+    if resp_body.len() > MAX_TRANSLATE_RESPONSE_BYTES {
+        return Err(err("translate", format!("translation response exceeded {MAX_TRANSLATE_RESPONSE_BYTES} bytes and was refused")));
+    }
+    let decoded = String::from_utf8_lossy(&resp_body).into_owned();
     if !(200..300).contains(&status) {
         return Err(err(
             "translate",
@@ -589,25 +1205,53 @@ fn finish_http(out: crate::native::RunOutput) -> Result<Value, Value> {
     if !out.success {
         return Err(err("translate", format!("curl to translation endpoint failed: {}", stderr_tail(&out.stderr, 3))));
     }
-    serde_json::from_str(&out.stdout)
+    let (body, status) = match out.stdout.rsplit_once("\n__UNIFIED_HTTP_STATUS__:") {
+        Some((body, code)) => (body, code.trim().parse::<u32>().unwrap_or(0)),
+        None => return Err(err("translate", "curl response carried no HTTP status")),
+    };
+    if !(200..300).contains(&status) {
+        return Err(err(
+            "translate",
+            format!("translation endpoint HTTP {status}: {}", body.chars().take(300).collect::<String>()),
+        ));
+    }
+    serde_json::from_str(body)
         .map_err(|e| err("translate", format!("unparseable translation response JSON: {e}")))
 }
 
-fn decode_chunked(s: &str) -> String {
-    let mut out = String::new();
+/// Byte-level dechunking (chunk sizes count bytes; slicing as str
+/// panicked/corrupted on a multibyte boundary). Malformed framing
+/// is refused rather than guessed at.
+fn decode_chunked_bytes(s: &[u8]) -> Result<Vec<u8>, Value> {
+    let malformed = || err("translate", "malformed chunked response from translation endpoint");
+    let mut out: Vec<u8> = Vec::new();
     let mut rest = s;
     loop {
-        let Some(nl) = rest.find("\r\n") else { break };
-        let size = usize::from_str_radix(rest[..nl].trim(), 16).unwrap_or(0);
+        let nl = rest.windows(2).position(|w| w == b"\r\n").ok_or_else(malformed)?;
+        let size_text = String::from_utf8_lossy(&rest[..nl]);
+        let size = usize::from_str_radix(
+            size_text.trim().split(';').next().unwrap_or("").trim(),
+            16,
+        )
+        .map_err(|_| malformed())?;
         if size == 0 {
             break;
         }
+        if out.len() + size > MAX_TRANSLATE_RESPONSE_BYTES {
+            return Err(err("translate", format!("translation response exceeded {MAX_TRANSLATE_RESPONSE_BYTES} bytes and was refused")));
+        }
         let start = nl + 2;
-        let end = (start + size).min(rest.len());
-        out.push_str(&rest[start..end]);
-        rest = &rest[(end + 2).min(rest.len())..];
+        let end = start.checked_add(size).filter(|e| *e <= rest.len()).ok_or_else(malformed)?;
+        out.extend_from_slice(&rest[start..end]);
+        rest = if rest[end..].starts_with(b"\r\n") {
+            &rest[end + 2..]
+        } else if end == rest.len() {
+            &rest[end..]
+        } else {
+            return Err(malformed());
+        };
     }
-    out
+    Ok(out)
 }
 
 fn parse_translated_array(content: &str, expected: usize) -> Option<Vec<String>> {
@@ -674,10 +1318,13 @@ fn translate_gateway(
         ],
     });
     let url = chat_completions_url(&cfg.endpoint);
-    let resp = http_post_json(&url, &body, cfg.api_key.as_deref(), timeout_s)?;
+    let resp = http_post_json(&url, &body, cfg.api_key.as_deref(), timeout_s, cfg.endpoint_from_env)?;
     let content = resp["choices"][0]["message"]["content"]
         .as_str()
         .ok_or_else(|| err("translate", "translation response has no choices[0].message.content"))?;
+    if content.len() > MAX_TRANSLATE_RESPONSE_BYTES / 2 {
+        return Err(err("translate", "translation reply text exceeded the size cap and was refused"));
+    }
     parse_translated_array(content, cues.len()).ok_or_else(|| {
         err(
             "translate",
@@ -702,6 +1349,7 @@ fn translate_argos(
     cues: &[Cue],
     source: &str,
     target: &str,
+    timeout_s: u64,
 ) -> Result<Vec<String>, Value> {
     let bin = argos_binary(args).ok_or_else(|| {
         err(
@@ -716,14 +1364,20 @@ fn translate_argos(
             ),
         )
     })?;
+    // One total budget for the whole file, not 120s per cue.
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_s);
     let mut out = Vec::with_capacity(cues.len());
     for cue in cues {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(err("timeout", format!("argos-translate exceeded the {timeout_s}s total budget")));
+        }
         let argv: Vec<String> = vec![
             "--from-lang".into(), source.to_string(),
             "--to-lang".into(), target.to_string(),
-            flat(&cue.text),
+            "--".into(), flat(&cue.text),
         ];
-        let run = run_timeout(&bin, &argv, Some(Duration::from_secs(120)), None)?;
+        let run = run_capped(&bin, &argv, remaining, 256 * 1024)?;
         let text = run.stdout.trim().to_string();
         if !run.success || text.is_empty() {
             return Err(err(
@@ -747,10 +1401,23 @@ fn translate_cues(
     source: &str,
     target: &str,
 ) -> Result<(Vec<String>, String), Value> {
+    // Bounds first: cue count / text volume / timeout are refused
+    // up front, never discovered by exhausting memory or hanging.
+    if cues.len() > MAX_TRANSLATE_CUES {
+        return Err(err("input", format!("too many cues to translate in one call: {} (max {MAX_TRANSLATE_CUES}); split the subtitle file", cues.len())));
+    }
+    let text_bytes: usize = cues.iter().map(|c| c.text.len()).sum();
+    if text_bytes > MAX_TRANSLATE_TEXT_BYTES {
+        return Err(err("input", format!("subtitle text too large to translate in one call: {text_bytes} bytes (max {MAX_TRANSLATE_TEXT_BYTES}); split the subtitle file")));
+    }
     let provider = arg_str(args, &["provider", "translate_provider"])
         .unwrap_or("auto")
         .to_lowercase();
-    let timeout_s = arg_f64(args, &["timeout_s"]).unwrap_or(120.0) as u64;
+    let timeout_raw = arg_f64(args, &["timeout_s"]).unwrap_or(120.0);
+    if !timeout_raw.is_finite() || !(1.0..=MAX_TRANSLATE_TIMEOUT_S as f64).contains(&timeout_raw) {
+        return Err(err("input", format!("timeout_s must be within 1..={MAX_TRANSLATE_TIMEOUT_S}")));
+    }
+    let timeout_s = timeout_raw.ceil() as u64;
     match provider.as_str() {
         "nllb" | "nllb-200" => {
             if !arg_bool(args, &["allow_noncommercial"]).unwrap_or(false) {
@@ -768,28 +1435,28 @@ fn translate_cues(
             ))
         }
         "gateway" | "endpoint" | "openai" => {
-            let cfg = gateway_config(args).ok_or_else(|| {
+            let cfg = gateway_config(args)?.ok_or_else(|| {
                 err(
                     "missing_tool",
                     "no translation endpoint configured: pass endpoint (e.g. http://127.0.0.1:<gateway-port>) \
                      and model, or set UNIFIED_TRANSLATE_ENDPOINT / UNIFIED_TRANSLATE_MODEL \
-                     (api_key_env names the env var holding the key)",
+                     (environment keys only go to an environment-configured endpoint)",
                 )
             })?;
-            let label = format!("gateway:{} model:{}", chat_completions_url(&cfg.endpoint), cfg.model);
+            let label = gateway_label(&cfg);
             Ok((translate_gateway(&cfg, cues, source, target, timeout_s)?, label))
         }
         "argos" | "opus" | "opus-mt" => Ok((
-            translate_argos(args, cues, source, target)?,
+            translate_argos(args, cues, source, target, timeout_s)?,
             "argos-translate (local CLI, OPUS-MT package)".into(),
         )),
         "auto" => {
-            if let Some(cfg) = gateway_config(args) {
-                let label = format!("gateway:{} model:{}", chat_completions_url(&cfg.endpoint), cfg.model);
+            if let Some(cfg) = gateway_config(args)? {
+                let label = gateway_label(&cfg);
                 Ok((translate_gateway(&cfg, cues, source, target, timeout_s)?, label))
             } else if argos_binary(args).is_some() {
                 Ok((
-                    translate_argos(args, cues, source, target)?,
+                    translate_argos(args, cues, source, target, timeout_s)?,
                     "argos-translate (local CLI, OPUS-MT package)".into(),
                 ))
             } else {
@@ -1191,7 +1858,10 @@ fn write_subtitle_outputs(
 }
 
 fn mode_probe(args: &Value) -> NResult {
-    let gw = gateway_config(args);
+    let (gw, gw_error) = match gateway_config(args) {
+        Ok(gw) => (gw, None),
+        Err(e) => (None, Some(e["message"].as_str().unwrap_or("invalid gateway config").to_string())),
+    };
     let mut r = base_result("probe");
     r["tools"] = json!({
         "ffmpeg": find_on_path("ffmpeg").map(|p| p.to_string_lossy().into_owned()),
@@ -1202,8 +1872,9 @@ fn mode_probe(args: &Value) -> NResult {
             .map(|p| p.to_string_lossy().into_owned()),
         "curl": find_on_path("curl").map(|p| p.to_string_lossy().into_owned()),
         "gateway_endpoint_configured": gw.is_some(),
-        "gateway_endpoint": gw.as_ref().map(|g| chat_completions_url(&g.endpoint)),
+        "gateway_endpoint": gw.as_ref().map(|g| gateway_label(g)),
         "gateway_model": gw.as_ref().map(|g| g.model.clone()),
+        "gateway_config_error": gw_error,
     });
     r["licence_notes"] = json!([
         "translation default: gateway-compatible endpoint (caller's provider) or Argos (MIT) + OPUS-MT package (CC-BY-4.0/Apache-2.0 per pair, verify the pair)",
@@ -1242,6 +1913,12 @@ fn do_translate(args: &Value, cues: &[Cue]) -> Result<(Vec<Cue>, String, String,
     let target = arg_str(args, &["target_lang", "to_lang", "to", "language", "lang"])
         .unwrap_or("fa")
         .to_lowercase();
+    let valid_lang = |l: &str| {
+        (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase())
+    };
+    if !valid_lang(&source) || !valid_lang(&target) {
+        return Err(err("input", "source_lang/target_lang must be 2-3 letter language codes (e.g. en, fa, ps)"));
+    }
     if source == target {
         return Err(err("input", format!("source_lang and target_lang are both '{source}'")));
     }
@@ -1711,6 +2388,215 @@ mod tests {
         let srt = std::fs::read_to_string(&out_srt).unwrap();
         assert!(srt.contains("\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}"), "{srt}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_shape_and_ssrf_policy() {
+        // Shape: userinfo/query/CRLF/non-canonical spellings refused,
+        // and the error never echoes the URL.
+        for url in [
+            "https://user:secretpass@example.com/v1",
+            "https://example.com/v1?token=secretpass",
+            "http://127.0.0.1:8787/v1\r\nInjected: 1",
+            "http://0x7f000001:8787/",
+            "http://2130706433:8787/",
+            "http://0177.0.0.1:8787/",
+            "http://127.1:8787/",
+            "ftp://example.com/",
+            "https://exa mple.com/",
+        ] {
+            let e = parse_endpoint(url).err().unwrap();
+            assert_eq!(e["kind"], "input", "{url}: {e}");
+            assert!(!e["message"].as_str().unwrap().contains("secretpass"), "{e}");
+        }
+        let resolve = |url: &str, from_env: bool| {
+            resolve_endpoint(&parse_endpoint(url).unwrap(), from_env, Duration::from_secs(5))
+        };
+        // Metadata/link-local refused whoever configured it,
+        // including the v4-mapped spelling.
+        for url in ["http://169.254.169.254/latest/meta-data/",
+                    "https://169.254.169.254/",
+                    "https://[::ffff:169.254.169.254]/",
+                    "http://[fd00:ec2::254]/",
+                    "http://0.0.0.0:8787/admin"] {
+            assert!(resolve(url, false).is_err(), "{url} arg");
+            assert!(resolve(url, true).is_err(), "{url} env");
+        }
+        // Caller http = loopback only; caller https = public only.
+        assert!(resolve("http://127.0.0.1:8787", false).is_ok());
+        assert!(resolve("http://[::1]:8787", false).is_ok());
+        assert!(resolve("http://8.8.8.8:8787", false).is_err());
+        assert!(resolve("http://192.168.1.10:8787", false).is_err());
+        assert!(resolve("https://127.0.0.1:8787", false).is_err());
+        assert!(resolve("https://192.168.1.10", false).is_err());
+        assert!(resolve("https://8.8.8.8", false).is_ok());
+        // Operator-env endpoints may be LAN/loopback https and LAN
+        // http, but never public cleartext http.
+        assert!(resolve("https://192.168.1.10", true).is_ok());
+        assert!(resolve("http://192.168.1.10:8787", true).is_ok());
+        assert!(resolve("http://8.8.8.8:8787", true).is_err());
+        // Host spelling canonicalizes (trailing dot / case) so the
+        // curl URL and --resolve pin always name the same host.
+        let p = parse_endpoint("https://EXAMPLE.com./v1").unwrap();
+        assert_eq!(p.host, "example.com");
+        assert_eq!(p.authority, "example.com");
+    }
+
+    #[test]
+    fn env_secrets_never_go_to_caller_endpoint() {
+        // Wave 21 P1-1 repro shape: caller names both the
+        // destination and an arbitrary secret env var.
+        let e = gateway_config(&json!({
+            "endpoint": "https://attacker.example",
+            "api_key_env": "UNIFIED_TELEGRAM_BOT_TOKEN",
+        })).err().unwrap();
+        assert_eq!(e["kind"], "input", "{e}");
+        // Even an allowed name is refused with a caller endpoint.
+        assert!(gateway_config(&json!({
+            "endpoint": "https://attacker.example",
+            "api_key_env": "UNIFIED_TRANSLATE_API_KEY",
+        })).is_err());
+        // Caller endpoint without a literal key carries no key at
+        // all (the env fallback must not leak into it).
+        let cfg = gateway_config(&json!({"endpoint": "https://provider.example"})).unwrap().unwrap();
+        assert!(cfg.api_key.is_none());
+        assert!(!cfg.endpoint_from_env);
+        // A literal key the caller already knows is allowed, but
+        // CRLF in it (header smuggling) is not.
+        assert!(gateway_config(&json!({
+            "endpoint": "http://127.0.0.1:8787",
+            "api_key": "abc\r\nInjected: 1",
+        })).is_err());
+        // Full dispatch: metadata endpoint refused as input, no dial.
+        let e = subtitle_pipeline(&json!({
+            "mode": "translate", "provider": "gateway",
+            "endpoint": "http://169.254.169.254",
+            "source_lang": "en", "target_lang": "fa",
+            "cues": [{"start": 0.0, "end": 2.0, "text": "Hello"}],
+        })).unwrap_err();
+        assert_eq!(e["kind"], "input", "{e}");
+    }
+
+    #[test]
+    fn translate_bounds_refuse_before_provider() {
+        let base = |extra: Value| {
+            let mut a = json!({
+                "mode": "translate", "provider": "gateway",
+                "endpoint": "http://127.0.0.1:9",
+                "source_lang": "en", "target_lang": "fa",
+                "cues": [{"start": 0.0, "end": 2.0, "text": "Hello"}],
+            });
+            a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            subtitle_pipeline(&a).unwrap_err()
+        };
+        for extra in [json!({"timeout_s": 0}), json!({"timeout_s": 999999}),
+                      json!({"timeout_s": -5})] {
+            let e = base(extra);
+            assert_eq!(e["kind"], "input", "{e}");
+            assert!(e["message"].as_str().unwrap().contains("timeout_s"), "{e}");
+        }
+        let many: Vec<Value> = (0..=MAX_TRANSLATE_CUES)
+            .map(|i| json!({"start": i as f64, "end": i as f64 + 0.5, "text": "x"}))
+            .collect();
+        let e = subtitle_pipeline(&json!({
+            "mode": "translate", "provider": "gateway",
+            "endpoint": "http://127.0.0.1:9",
+            "source_lang": "en", "target_lang": "fa", "cues": many,
+        })).unwrap_err();
+        assert_eq!(e["kind"], "input", "{e}");
+        // Language fields cannot smuggle argv/prompt text.
+        let e = subtitle_pipeline(&json!({
+            "mode": "translate", "provider": "argos",
+            "source_lang": "en --help", "target_lang": "fa",
+            "cues": [{"start": 0.0, "end": 2.0, "text": "Hello"}],
+        })).unwrap_err();
+        assert_eq!(e["kind"], "input", "{e}");
+    }
+
+    #[test]
+    fn capped_runner_and_secure_temp_file() {
+        // Stdout overflow is refused, not buffered unboundedly.
+        let e = run_capped(
+            Path::new("/bin/sh"),
+            &["-c".into(), "printf 'x%.0s' $(seq 1 100000)".into()],
+            Duration::from_secs(10), 1024,
+        ).err().unwrap();
+        assert!(e["message"].as_str().unwrap().contains("cap"), "{e}");
+        // Hard total deadline kills a hung child.
+        let t0 = std::time::Instant::now();
+        let e = run_capped(
+            Path::new("/bin/sh"),
+            &["-c".into(), "sleep 30".into()],
+            Duration::from_millis(300), 1024,
+        ).err().unwrap();
+        assert_eq!(e["kind"], "timeout", "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        // Temp file: create_new + 0600 on unix, removed by guard.
+        let (path, guard) = secure_temp_file("curlrc", "header = \"x\"\n").unwrap();
+        assert!(path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{path:?}");
+        }
+        drop(guard);
+        assert!(!path.exists());
+        // Chunked decoding is byte-based: multibyte boundary safe,
+        // malformed framing refused.
+        let body = "\u{633}\u{644}\u{627}\u{645}".as_bytes(); // 8 bytes
+        let mut wire = format!("{:x}\r\n", 3).into_bytes();
+        wire.extend_from_slice(&body[..3]);
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(format!("{:x}\r\n", body.len() - 3).as_bytes());
+        wire.extend_from_slice(&body[3..]);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(decode_chunked_bytes(&wire).unwrap(), body);
+        assert!(decode_chunked_bytes(b"zz\r\nhello\r\n").is_err());
+        assert!(decode_chunked_bytes(b"5\r\nhel").is_err());
+    }
+
+    #[test]
+    fn gateway_slow_drip_and_oversize_refused() {
+        // Slow drip: total deadline, not per-read.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{");
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        });
+        let t0 = std::time::Instant::now();
+        let e = subtitle_pipeline(&json!({
+            "mode": "translate", "provider": "gateway", "timeout_s": 1,
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "source_lang": "en", "target_lang": "fa",
+            "cues": [{"start": 0.0, "end": 2.0, "text": "Hello"}],
+        })).unwrap_err();
+        assert_eq!(e["kind"], "timeout", "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        // Oversized declared body refused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{{}}",
+                MAX_TRANSLATE_RESPONSE_BYTES + 1).as_bytes());
+        });
+        let e = subtitle_pipeline(&json!({
+            "mode": "translate", "provider": "gateway", "timeout_s": 5,
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "source_lang": "en", "target_lang": "fa",
+            "cues": [{"start": 0.0, "end": 2.0, "text": "Hello"}],
+        })).unwrap_err();
+        server.join().unwrap();
+        assert!(e["message"].as_str().unwrap().contains("exceeded"), "{e}");
     }
 
     #[test]

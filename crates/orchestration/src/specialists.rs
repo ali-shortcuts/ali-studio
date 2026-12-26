@@ -635,11 +635,11 @@ const SEEDS: &[Seed] = &[
     Seed {
         id: S::Scripter, title: "Scripter",
         mission: "Write scripts: video scripts, narration scripts and automation scripts with structure, timing and cues.",
-        capabilities: &["video/narration script structure with scenes and cues", "automation scripts (shell/python/node) as workspace files", "timing estimates per scene", "hook, body and call-to-action shaping"],
+        capabilities: &["video/narration script structure with scenes and cues", "complete video title (never a truncated narration fragment)", "hook in the first 3 seconds, timed beats, close with call to action", "automation scripts (shell/python/node) as workspace files", "timing estimates per scene", "hook, body and call-to-action shaping"],
         allow: &[T::FilesRead, T::FilesWrite, T::Model],
         approval: &[T::CodeRun],
         input: &[("objective", Text, true, "script topic and purpose"), ("findings", Text, false, "research findings"), ("tone", Text, false, "tone and audience"), ("duration_secs", Number, false, "target duration")],
-        output: &[("script", Artifact, true, "script file path"), ("scenes", TextList, true, "scene list"), ("summary", Text, true, "script summary")],
+        output: &[("script", Artifact, true, "script file path"), ("title", Text, true, "complete video title"), ("scenes", TextList, true, "scene list"), ("summary", Text, true, "script summary")],
         keywords: &["script", "screenplay", "narration script", "scenes", "storyboard"],
         weight: 12, wall_secs: 1200, max_parallel: 2,
         handoffs: &[S::VideoEditor, S::Voice, S::Subtitle, S::Designer, S::Translator, S::Tester, S::Verifier, S::Writer],
@@ -691,7 +691,7 @@ const SEEDS: &[Seed] = &[
     Seed {
         id: S::VideoEditor, title: "Video editor",
         mission: "Edit video: assemble scenes, cuts, captions, audio and exports from a script and media assets.",
-        capabilities: &["scene assembly from a script/manifest", "cuts, transitions and pacing", "caption/subtitle burn-in or sidecar", "export presets and manifest validation", "thumbnail frame selection"],
+        capabilities: &["scene assembly from a script/manifest", "cuts, transitions and pacing", "music bed mix with ducking under narration and fade in/out", "caption/subtitle burn-in or sidecar", "export presets and manifest validation", "thumbnail frame selection"],
         allow: &[T::FilesRead, T::FilesWrite, T::MediaInspect, T::Model],
         approval: &[T::MediaEdit, T::CodeRun],
         input: &[("objective", Text, true, "video goal"), ("script", Artifact, true, "script file"), ("assets", TextList, false, "media asset paths")],
@@ -705,7 +705,7 @@ const SEEDS: &[Seed] = &[
     Seed {
         id: S::Voice, title: "Voice",
         mission: "Narration and voice work: script-to-speech plans, voice selection, pacing and audio checks.",
-        capabilities: &["narration planning per scene", "voice/language selection", "pacing and pronunciation notes", "audio loudness/clarity checks"],
+        capabilities: &["narration planning per scene", "voice/language selection", "music mood/tempo selection (generated or royalty-free only, licensing stated)", "pacing and pronunciation notes", "audio loudness/clarity checks"],
         allow: &[T::FilesRead, T::FilesWrite, T::MediaInspect, T::Model],
         approval: &[T::MediaEdit],
         input: &[("objective", Text, true, "voice goal"), ("script", Artifact, true, "script file"), ("language", Text, false, "narration language")],
@@ -1270,15 +1270,21 @@ pub fn goal_templates() -> Vec<DecompositionTemplate> {
             vec![
                 step("plan", "Plan the production", S::Planner, &[], "plan"),
                 step("research", "Research the topic with citations", S::Researcher, &["plan"], "findings"),
-                step("script", "Write the scene script", S::Scripter, &["research"], "script"),
-                step("thumbnail", "Design the thumbnail spec", S::Designer, &["research"], "design"),
+                // Wave 21 quality: the script step owns a complete
+                // title and a hook-first timed script (never a
+                // truncated narration fragment as the title), and
+                // music is a planned, ducked bed - not "none".
+                step("script", "Write the title and hook-first timed scene script (hook, beats, CTA)", S::Scripter, &["research"], "script"),
+                step("title", "Finalize the complete video title and thumbnail text", S::Designer, &["research"], "title"),
+                step("thumbnail", "Design the thumbnail spec", S::Designer, &["title"], "design"),
                 step("voice", "Plan/record narration", S::Voice, &["script"], "audio"),
+                step("music", "Select/generated music bed: mood, tempo, ducking under narration", S::Voice, &["script"], "music"),
                 step("subtitles", "Build timed subtitles", S::Subtitle, &["script"], "subtitles"),
-                step("edit", "Assemble the video edit", S::VideoEditor, &["script", "voice", "subtitles"], "video"),
-                step("test", "Test the export and manifest", S::Tester, &["edit", "thumbnail"], "verdict"),
+                step("edit", "Assemble the video edit with music mix", S::VideoEditor, &["script", "voice", "music", "subtitles"], "video"),
+                step("test", "Test the export and manifest", S::Tester, &["edit", "thumbnail", "title"], "verdict"),
                 step("verify", "Verify acceptance with evidence", S::Verifier, &["test"], "proven"),
             ],
-            &["contains:script", "contains:video", "contains:verdict"],
+            &["contains:title", "contains:script", "contains:music", "contains:video", "contains:verdict"],
         ),
         template(
             "code-delivery",
@@ -1287,8 +1293,8 @@ pub fn goal_templates() -> Vec<DecompositionTemplate> {
             vec![
                 step("plan", "Plan the change", S::Planner, &[], "plan"),
                 step("research", "Research the codebase", S::Researcher, &["plan"], "findings"),
-                step("implement", "Implement the change", S::Coder, &["research"], "changed_files"),
-                step("test", "Run tests independently", S::Tester, &["implement"], "verdict"),
+                step("implement", "Implement the change (real diff in changed_files)", S::Coder, &["research"], "changed_files"),
+                step("test", "Run tests independently (real exit=0 in test_output)", S::Tester, &["implement"], "verdict"),
                 step("security", "Review security boundaries", S::Security, &["implement"], "findings"),
                 step("docs", "Document the change", S::Writer, &["implement"], "document"),
                 step("verify", "Verify acceptance with evidence", S::Verifier, &["test", "security", "docs"], "proven"),

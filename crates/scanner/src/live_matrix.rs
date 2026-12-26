@@ -403,6 +403,7 @@ fn answer(id: &str, addrs: &[&str], error: Option<&str>) -> ResolverAnswer {
         source: "udp".into(),
         addresses: addrs.iter().map(|s| s.to_string()).collect(),
         rtt_ms: 1,
+        rtt_us: 1000,
         error: error.map(|s| s.to_string()),
     }
 }
@@ -431,6 +432,7 @@ fn port_result(port: u16, state: PortState, banner: Option<&str>) -> PortScanRes
         banner: banner.map(|s| s.to_string()),
         fingerprint: banner.map(|b| crate::checks::fingerprint_banner(b, Some(port))),
         latency_ms: 1,
+        latency_us: 1000,
         error: None,
     }
 }
@@ -444,7 +446,7 @@ fn port_findings(ports: Vec<PortScanResult>) -> Vec<Finding> {
         open_ports,
         concurrency: 1,
         rate_limit_per_sec: None,
-        elapsed_ms: 1,
+        elapsed_ms: 1, elapsed_us: 1000,
     };
     findings_from_ports(&report, Exposure::Public)
 }
@@ -768,6 +770,7 @@ pub fn labelled_fixture_cases() -> Vec<LabelledCase> {
         open,
         banner: None,
         latency_ms: 1,
+        latency_us: 1000,
         protocol_verified: false,
         note: "fixture".into(),
     };

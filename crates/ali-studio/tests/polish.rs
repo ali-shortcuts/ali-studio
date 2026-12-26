@@ -191,6 +191,7 @@ fn export_presets_render() {
             preset: preset.into(),
             fit: "crop".into(),
             allow_long: false,
+            overwrite: true,
             timeout_secs: 300,
             ffmpeg_skill_dir: PathBuf::from("/nonexistent"),
         }).unwrap_or_else(|e| panic!("{preset}: {e}"));
@@ -204,6 +205,7 @@ fn export_presets_render() {
         preset: "gif".into(),
         fit: "crop".into(),
         allow_long: false,
+        overwrite: true,
         timeout_secs: 60,
         ffmpeg_skill_dir: PathBuf::from("/nonexistent"),
     }).unwrap_err();

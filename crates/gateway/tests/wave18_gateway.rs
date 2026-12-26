@@ -616,7 +616,9 @@ fn ha_drain_export_import_and_metrics() {
     assert_eq!(again["counters_merged"], 0);
 
     // Metrics: histogram + route counters + drain counter.
-    let metrics = gw.handle_http("GET", "/metrics", &[], &json!({}));
+    // Wave 21: admin auth configured => metrics requires it.
+    assert_eq!(gw.handle_http("GET", "/metrics", &[], &json!({})).status, 401);
+    let metrics = gw.handle_http("GET", "/metrics", &admin_headers(), &json!({}));
     assert!(metrics.body.contains("unified_gateway_request_duration_seconds_bucket"));
     assert!(metrics.body.contains("route=\"chat\""), "{}", metrics.body);
     assert!(metrics.body.contains("unified_gateway_drain_rejections_total 1"));

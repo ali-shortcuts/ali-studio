@@ -155,6 +155,15 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     if pad > 2 || bytes[..bytes.len().saturating_sub(pad)].contains(&b'=') {
         return Err("base64 padding is not canonical".into());
     }
+    // Canonical form also zeroes the pad bits of the last data
+    // character ("TR==" is not an encoding of "M").
+    if pad > 0 {
+        let last = val(bytes[bytes.len() - pad - 1])?;
+        let mask = if pad == 1 { 0b11 } else { 0b1111 };
+        if last & mask != 0 {
+            return Err("base64 padding is not canonical".into());
+        }
+    }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
     for chunk in bytes.chunks(4) {
         let mut acc: u32 = 0;
@@ -248,6 +257,7 @@ pub fn validate_handshake(head: &str, key: &str) -> Result<(), String> {
     let mut upgrade_ok = false;
     let mut connection_ok = false;
     let mut accept_ok = false;
+    let mut seen: Vec<String> = Vec::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             if line.is_empty() {
@@ -255,8 +265,24 @@ pub fn validate_handshake(head: &str, key: &str) -> Result<(), String> {
             }
             return Err("cdp handshake header is malformed".into());
         };
+        // A header name carries no surrounding whitespace, and a
+        // duplicated handshake header is ambiguous framing: a
+        // wrong-then-right accept must not pass last-wins.
+        if name.is_empty()
+            || name.trim() != name
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("cdp handshake header is malformed".into());
+        }
+        let name = name.to_ascii_lowercase();
+        if matches!(name.as_str(), "upgrade" | "connection" | "sec-websocket-accept") {
+            if seen.contains(&name) {
+                return Err("cdp handshake header is duplicated".into());
+            }
+            seen.push(name.clone());
+        }
         let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
+        match name.as_str() {
             "upgrade" => {
                 upgrade_ok = value
                     .split(',')
@@ -480,6 +506,16 @@ fn parse_http_response_inner(raw: &[u8]) -> Result<HttpParse, String> {
         }
         match name.as_str() {
             "content-length" => {
+                // HTTP Content-Length is 1*DIGIT: "+2" and "02"
+                // are smuggling-shaped, not lengths CDP sends.
+                if value.is_empty()
+                    || !value.bytes().all(|b| b.is_ascii_digit())
+                    || (value.len() > 1 && value.starts_with('0'))
+                {
+                    return Err(
+                        "debugging endpoint Content-Length is malformed".into(),
+                    );
+                }
                 let len: usize = value
                     .parse()
                     .map_err(|_| "debugging endpoint Content-Length is malformed".to_string())?;
@@ -627,6 +663,11 @@ pub fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
 /// judged by framing, with an overall deadline so a drip-feeding
 /// endpoint cannot wedge the caller. `set_read_timeout` is the
 /// caller's per-read bound; this adds the total bound.
+///
+/// Only a clean EOF (`Ok(0)`) completes a close-delimited body.
+/// A read error mid-body (reset, per-read timeout, …) is
+/// propagated: the bytes so far are a truncated body, never a
+/// complete one, however well-formed the partial body looks.
 pub fn read_http_response<R: Read>(reader: &mut R) -> Result<(u16, String), String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut raw: Vec<u8> = Vec::new();
@@ -647,8 +688,15 @@ pub fn read_http_response<R: Read>(reader: &mut R) -> Result<(u16, String), Stri
                     return Err("debugging endpoint response too large".into());
                 }
             }
-            Err(e) if raw.is_empty() => return Err(e.to_string()),
-            Err(_) => return parse_http_response(&raw),
+            // Interrupted is not a failure; retry within the
+            // overall deadline checked above.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Err(format!(
+                    "debugging endpoint read failed after {} bytes: {e}",
+                    raw.len()
+                ))
+            }
         }
     }
 }
@@ -812,5 +860,69 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]".to_vec(),
         );
         assert_eq!(read_http_response(&mut cursor).unwrap().1, "[]");
+    }
+
+    #[test]
+    fn http_reader_propagates_mid_body_read_errors() {
+        // A reader that yields its bytes, then fails instead of
+        // reaching EOF (reset / per-read timeout mid-body).
+        struct FailAfter {
+            bytes: Cursor<Vec<u8>>,
+            kind: std::io::ErrorKind,
+            failures_left: usize,
+        }
+        impl Read for FailAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.bytes.read(buf)?;
+                if n == 0 && self.failures_left > 0 {
+                    self.failures_left -= 1;
+                    return Err(std::io::Error::from(self.kind));
+                }
+                Ok(n)
+            }
+        }
+        let failing = |raw: &[u8], kind: std::io::ErrorKind, failures_left: usize| FailAfter {
+            bytes: Cursor::new(raw.to_vec()),
+            kind,
+            failures_left,
+        };
+        // Close-delimited body cut by an error: the partial body
+        // parses cleanly, but it is truncated, not complete.
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::WouldBlock,
+        ] {
+            let mut reader = failing(b"HTTP/1.1 200 OK\r\n\r\n[]", kind, 1);
+            let err = read_http_response(&mut reader).unwrap_err();
+            assert!(err.contains("read failed"), "{kind:?}: {err}");
+        }
+        // Framed body cut short by an error also propagates
+        // (instead of an "incomplete" parse of the partial bytes).
+        let mut reader = failing(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n[]",
+            std::io::ErrorKind::ConnectionReset,
+            1,
+        );
+        assert!(read_http_response(&mut reader)
+            .unwrap_err()
+            .contains("read failed"));
+        // Clean EOF still completes a close-delimited body, and a
+        // framed body completes without ever reading past it.
+        let mut cursor = Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n[]".to_vec());
+        assert_eq!(read_http_response(&mut cursor).unwrap(), (200, "[]".into()));
+        let mut reader = failing(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]",
+            std::io::ErrorKind::ConnectionReset,
+            1,
+        );
+        assert_eq!(read_http_response(&mut reader).unwrap().1, "[]");
+        // Interrupted is retried, then clean EOF completes.
+        let mut reader = failing(
+            b"HTTP/1.1 200 OK\r\n\r\n[]",
+            std::io::ErrorKind::Interrupted,
+            2,
+        );
+        assert_eq!(read_http_response(&mut reader).unwrap().1, "[]");
     }
 }

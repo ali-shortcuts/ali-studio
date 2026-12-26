@@ -26,7 +26,12 @@
 #   - English only: scripts/english-gate.py runs over the shipped
 #     surfaces and the built artifacts (tarball, unified.exe, setup);
 #     any Persian/Arabic script or *-FA.* file fails the job.
-#   - An already-existing release is never overwritten silently.
+#   - An already-existing release is never overwritten silently; a
+#     re-run is idempotent only when its assets are byte-identical
+#     (name+size+sha256 digest), missing assets are uploaded, and any
+#     differing/extra asset fails the publish.
+#   - Actions are pinned to full commit SHAs; runs for one ref queue
+#     (concurrency, never cancelled) so two publishes cannot race.
 #
 # Packaging commands are the repo's own local scripts, unchanged in spirit:
 #   Linux:   packaging/rebuild-dist.sh --build   (cargo build --release
@@ -61,6 +66,10 @@ name: Release
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "2"
@@ -71,7 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve and guard version (exactly v0.1 until scripts are bumped)
         shell: sh
@@ -99,14 +108,17 @@ jobs:
           echo "packaging unified $VERSION"
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: linux-release
 
       - name: English-only gate (shipped surfaces)
+        timeout-minutes: 10
         run: python3 scripts/english-gate.py --source
 
       - name: Build and package Linux tarball (repo script)
@@ -131,10 +143,11 @@ jobs:
           sh release/verify-release.sh --version "$UNIFIED_VERSION" dist
 
       - name: English-only gate (Linux artifacts)
+        timeout-minutes: 10
         run: python3 scripts/english-gate.py dist
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unified-v0.1-linux
           if-no-files-found: error
@@ -150,7 +163,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve and guard version (exactly v0.1 until scripts are bumped)
         shell: pwsh
@@ -170,12 +183,13 @@ jobs:
           Write-Host "packaging unified $version"
 
       - name: Install Rust (stable, windows-gnu target for the packaging script)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-gnu
 
       - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: windows-release
 
@@ -200,6 +214,12 @@ jobs:
           $nsis.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           Write-Host "mingw: $($gcc.FullName)"
           Write-Host "nsis:  $($nsis.FullName)"
+          # Record exact tool versions so they can be pinned from a
+          # proven-green run instead of guessed.
+          & $gcc.FullName --version | Select-Object -First 1
+          & $nsis.FullName /VERSION
+          choco list --local-only --exact mingw
+          choco list --local-only --exact nsis
 
       - name: Build Windows binary and NSIS setup (repo script)
         shell: pwsh
@@ -225,6 +245,7 @@ jobs:
           exit 0
 
       - name: English-only gate (shipped surfaces + Windows artifacts)
+        timeout-minutes: 10
         shell: pwsh
         run: |
           python scripts/english-gate.py --source
@@ -233,7 +254,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unified-v0.1-windows
           if-no-files-found: error
@@ -254,7 +275,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve and guard version (exactly v0.1 until scripts are bumped)
         shell: sh
@@ -281,7 +302,7 @@ jobs:
           echo "UNIFIED_VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Download packaged artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
 
@@ -298,41 +319,63 @@ jobs:
           ls -l dist-release
           sh release/make-checksums.sh dist-release
           sh release/make-checksums.sh --check dist-release
-          sh release/verify-release.sh --version "$UNIFIED_VERSION" dist-release
+          sh packaging/verify-strict.sh --version "$UNIFIED_VERSION" dist-release
           cat dist-release/SHA256SUMS.txt
 
       # Owner rule: GitHub Releases contain only versions — empty body,
       # no release-note/report text. Title is the version alone.
-      - name: Create GitHub Release with empty body (never overwrite)
+      # Idempotent: an existing release with byte-identical assets is a
+      # successful no-op (safe re-run after a partial failure); missing
+      # assets are uploaded; differing or extra assets fail, never
+      # overwritten silently (no --clobber anywhere).
+      - name: Create GitHub Release with empty body (idempotent)
         shell: sh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
+          ASSETS="dist-release/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz dist-release/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz.sha256 dist-release/unified-$UNIFIED_VERSION-windows-x86_64-setup.exe dist-release/unified-$UNIFIED_VERSION-sbom.cdx.json dist-release/SHA256SUMS.txt"
           if gh release view "$UNIFIED_VERSION" >/dev/null 2>&1; then
-            echo "FAIL: release $UNIFIED_VERSION already exists; refusing to overwrite it silently." >&2
-            echo "Delete or refresh it manually with the owner's approval, then re-run." >&2
-            exit 1
+            echo "release $UNIFIED_VERSION already exists; verifying assets are identical"
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$UNIFIED_VERSION" > "$RUNNER_TEMP/existing-release.json"
+            MISSING=$(python3 - "$RUNNER_TEMP/existing-release.json" $ASSETS <<'PY'
+          import hashlib, json, os, sys
+          rel = json.load(open(sys.argv[1]))
+          if (rel.get("body") or "") != "":
+              sys.exit("FAIL: existing release body is not empty; refusing")
+          existing = {a["name"]: a for a in rel.get("assets", [])}
+          local = {}
+          for path in sys.argv[2:]:
+              h = hashlib.sha256(open(path, "rb").read()).hexdigest()
+              local[os.path.basename(path)] = (path, os.path.getsize(path), h)
+          extra = sorted(set(existing) - set(local))
+          if extra:
+              sys.exit("FAIL: existing release has extra assets: %s" % extra)
+          missing = []
+          for name, (path, size, digest) in sorted(local.items()):
+              cur = existing.get(name)
+              if cur is None:
+                  missing.append(path)
+                  continue
+              cur_digest = (cur.get("digest") or "").removeprefix("sha256:")
+              if cur.get("size") != size or (cur_digest and cur_digest != digest):
+                  sys.exit("FAIL: existing asset %s differs (size/digest); refusing to overwrite" % name)
+          print(" ".join(missing))
+          PY
+            )
+            if [ -n "$MISSING" ]; then
+              echo "uploading missing assets: $MISSING"
+              gh release upload "$UNIFIED_VERSION" $MISSING
+            else
+              echo "existing release assets are byte-identical; nothing to do (idempotent re-run)"
+            fi
+            exit 0
           fi
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            gh release create "$UNIFIED_VERSION" \
-              --verify-tag \
-              --title "$UNIFIED_VERSION" \
-              --notes "" \
-              "dist-release/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz" \
-              "dist-release/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz.sha256" \
-              "dist-release/unified-$UNIFIED_VERSION-windows-x86_64-setup.exe" \
-              "dist-release/unified-$UNIFIED_VERSION-sbom.cdx.json" \
-              dist-release/SHA256SUMS.txt
+            gh release create "$UNIFIED_VERSION" --verify-tag \
+              --title "$UNIFIED_VERSION" --notes "" $ASSETS
           else
-            gh release create "$UNIFIED_VERSION" \
-              --target "$GITHUB_SHA" \
-              --title "$UNIFIED_VERSION" \
-              --notes "" \
-              "dist-release/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz" \
-              "dist-release/unified-$UNIFIED_VERSION-linux-x86_64.tar.gz.sha256" \
-              "dist-release/unified-$UNIFIED_VERSION-windows-x86_64-setup.exe" \
-              "dist-release/unified-$UNIFIED_VERSION-sbom.cdx.json" \
-              dist-release/SHA256SUMS.txt
+            gh release create "$UNIFIED_VERSION" --target "$GITHUB_SHA" \
+              --title "$UNIFIED_VERSION" --notes "" $ASSETS
           fi
           echo "published $UNIFIED_VERSION with empty release body"

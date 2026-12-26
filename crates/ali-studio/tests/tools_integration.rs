@@ -207,6 +207,7 @@ fn export_reels_is_1080x1920() {
         preset: "reels".into(),
         fit: "pad".into(),
         allow_long: false,
+        overwrite: true,
         timeout_secs: 300,
         ffmpeg_skill_dir: ffmpeg_skill_dir(),
     })
@@ -227,6 +228,7 @@ fn export_shorts_and_tiktok_verify() {
             preset: preset.into(),
             fit: "pad".into(),
             allow_long: false,
+            overwrite: true,
             timeout_secs: 300,
             ffmpeg_skill_dir: ffmpeg_skill_dir(),
         })

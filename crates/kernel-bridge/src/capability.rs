@@ -30,12 +30,24 @@ impl Capability {
     }
 
     pub fn is_valid_name(name: &str) -> bool {
+        // Bounded, and each segment must start and end alphanumeric:
+        // "-._", "a.-b" and "a.b-" are punctuation, not capabilities,
+        // and an unbounded name is a free memory/log amplifier.
+        if name.len() > 128 {
+            return false;
+        }
         let mut parts = name.split('.');
         let mut count = 0;
         for part in &mut parts {
             count += 1;
-            if part.is_empty()
-                || !part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+            let bytes = part.as_bytes();
+            if bytes.is_empty()
+                || bytes.len() > 64
+                || !bytes[0].is_ascii_alphanumeric()
+                || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                || !bytes
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
             {
                 return false;
             }
@@ -109,11 +121,24 @@ pub struct Negotiated {
 }
 
 pub fn negotiate(offer: &CapabilityOffer, request: &CapabilityRequest) -> BridgeResult<Negotiated> {
-    if !offer.api.can_serve(request.api) {
+    // Major 0 is not a published API version (versions start at v1.0);
+    // two v0.0 peers previously negotiated as if it were real.
+    if offer.api.major == 0 || request.api.major == 0 || !offer.api.can_serve(request.api) {
         return Err(BridgeError::incompatible_api(format!(
             "host api {} cannot serve peer built against {}",
             offer.api, request.api
         )));
+    }
+    // Fail closed on malformed names: an invalid string present on
+    // both sides was previously granted as if it were a real
+    // capability (deserialization bypasses Capability::new).
+    for cap in offer.capabilities.iter().chain(&request.required).chain(&request.optional) {
+        if !Capability::is_valid_name(cap.as_str()) {
+            return Err(BridgeError::invalid_input(format!(
+                "invalid capability name: {}",
+                cap.as_str()
+            )));
+        }
     }
     for cap in &request.required {
         if !offer.capabilities.contains(cap) {
@@ -163,6 +188,22 @@ mod tests {
         assert_eq!(n.api, ApiVersion::new(1, 0));
         assert!(n.granted.contains(&caps::tools_call()));
         assert!(n.missing_optional.contains(&caps::memory_search()));
+    }
+
+    #[test]
+    fn negotiation_rejects_invalid_capability_names() {
+        // Same malformed string on both sides must not be granted.
+        let bad = Capability("Not Valid!".into());
+        let offer = CapabilityOffer {
+            api: ApiVersion::new(1, 0),
+            capabilities: [bad.clone()].into_iter().collect(),
+        };
+        let req = CapabilityRequest {
+            api: ApiVersion::new(1, 0),
+            required: [bad].into_iter().collect(),
+            optional: Default::default(),
+        };
+        assert_eq!(negotiate(&offer, &req).unwrap_err().code, "KERNEL_INVALID_INPUT");
     }
 
     #[test]

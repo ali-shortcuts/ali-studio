@@ -101,6 +101,8 @@ pub struct DiscoveryProbe {
     pub result: String,
     pub detail: String,
     pub latency_ms: u128,
+    #[serde(default)]
+    pub latency_us: u128,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +135,7 @@ pub fn syn_scan_status() -> DiscoveryProbe {
         result: "permission-required".into(),
         detail: raw_scan_unavailable_reason("TCP SYN scan"),
         latency_ms: 0,
+        latency_us: 0,
     }
 }
 
@@ -143,6 +146,7 @@ pub fn icmp_ping_status() -> DiscoveryProbe {
         result: "permission-required".into(),
         detail: raw_scan_unavailable_reason("ICMP echo"),
         latency_ms: 0,
+        latency_us: 0,
     }
 }
 
@@ -150,40 +154,156 @@ pub fn icmp_ping_status() -> DiscoveryProbe {
 /// refusal both prove the host answered) on a small port set, plus
 /// honestly-labelled ICMP/SYN permission-required entries.
 pub fn discover_host(host: &str, policy: TargetPolicy, timeout: Duration) -> Result<DiscoveryReport, String> {
+    discover_host_ports(host, policy, timeout, &[443, 80, 22, 53])
+}
+
+/// Discovery restricted to an explicit port list (wave 21): when
+/// the caller named `--ports`, discovery must not touch default
+/// 443/80/22/53 outside that list.
+pub fn discover_host_ports(
+    host: &str,
+    policy: TargetPolicy,
+    timeout: Duration,
+    ports: &[u16],
+) -> Result<DiscoveryReport, String> {
     validate_target(host, policy)?;
     let resolved = crate::resolve_inner(host)?;
-    let ip = resolved[0].clone();
+    let (up, probes) = discover_on_addresses(&resolved, ports, timeout)?;
+    Ok(DiscoveryReport { host: host.into(), resolved, up, probes })
+}
+
+/// TCP-ping discovery over every resolved address (bounded,
+/// deduplicated), never only the first: a host whose first
+/// answer is filtered/unreachable (e.g. ::1 with no route) while
+/// a later address answers was reported down-or-filtered. Per
+/// port, a connect success OR a refusal on ANY address proves
+/// the host answered and stops discovery (first answer wins);
+/// when no address answers on a port, the single probe row for
+/// that port names every address's error. Schema unchanged:
+/// one `tcp-ping` row per port tried.
+fn discover_on_addresses(
+    resolved: &[String],
+    ports: &[u16],
+    timeout: Duration,
+) -> Result<(bool, Vec<DiscoveryProbe>), String> {
+    let bounded = crate::bounded_addresses(resolved);
+    // Parse once; a bad entry can never answer, but it must not
+    // hide a valid later address. Only an all-bad list errors,
+    // as the single-address form did.
+    let parsed: Vec<Result<std::net::IpAddr, String>> = bounded
+        .iter()
+        .map(|ip| ip.parse::<std::net::IpAddr>().map_err(|e| format!("bad resolved address {ip}: {e}")))
+        .collect();
+    if !ports.is_empty() && parsed.iter().all(|r| r.is_err()) {
+        return Err(match parsed.into_iter().next() {
+            Some(Err(e)) => e,
+            _ => "dns: no addresses".to_string(),
+        });
+    }
     let mut probes = vec![icmp_ping_status()];
     let mut up = false;
-    for port in [443u16, 80, 22, 53] {
+    for &port in ports.iter().take(64) {
         let started = Instant::now();
-        let addr: std::net::SocketAddr = match ip.parse::<std::net::IpAddr>() {
-            Ok(a) => (a, port).into(),
-            Err(e) => return Err(format!("bad resolved address {ip}: {e}")),
-        };
-        let (result, detail) = match unified_core::net::connect_timeout(&addr, timeout) {
-            Ok(_) => { up = true; ("up", format!("tcp/{port} connect succeeded")) }
-            Err(e)
-                if unified_core::net::classify_io_error(&e)
-                    == unified_core::net::NetErrorClass::Refused =>
-            {
-                up = true;
-                ("up", format!("tcp/{port} refused: host answered RST"))
+        let mut outcomes: Vec<DiscoveryOutcome> = Vec::new();
+        for parsed_ip in &parsed {
+            let addr: std::net::SocketAddr = match parsed_ip {
+                Ok(a) => (*a, port).into(),
+                Err(e) => {
+                    outcomes.push(DiscoveryOutcome::NoAnswer(e.clone()));
+                    continue;
+                }
+            };
+            match unified_core::net::connect_timeout(&addr, timeout) {
+                Ok(_) => {
+                    outcomes.push(DiscoveryOutcome::Answered(format!(
+                        "connect succeeded via {addr}"
+                    )));
+                    break;
+                }
+                Err(e)
+                    if unified_core::net::classify_io_error(&e)
+                        == unified_core::net::NetErrorClass::Refused =>
+                {
+                    outcomes.push(DiscoveryOutcome::Answered(format!(
+                        "refused via {addr}: host answered RST"
+                    )));
+                    break;
+                }
+                Err(e) => outcomes.push(DiscoveryOutcome::NoAnswer(format!("{addr}: {e}"))),
             }
-            Err(e) => ("down-or-filtered", format!("tcp/{port}: {e}")),
-        };
+        }
+        let (result, detail) = merge_discovery_outcomes(port, bounded.len(), outcomes);
+        up = result == "up";
+        let (latency_ms, latency_us) = crate::latency_pair(started);
         probes.push(DiscoveryProbe {
             method: "tcp-ping".into(),
             port: Some(port),
             result: result.into(),
             detail,
-            latency_ms: started.elapsed().as_millis(),
+            latency_ms,
+            latency_us,
         });
         if up {
             break;
         }
     }
-    Ok(DiscoveryReport { host: host.into(), resolved, up, probes })
+    Ok((up, probes))
+}
+
+/// One address's discovery outcome on one port: the host
+/// answered (connect success or RST), or it did not
+/// (filtered/timeout/unreachable/bad address).
+enum DiscoveryOutcome {
+    Answered(String),
+    NoAnswer(String),
+}
+
+/// Merge one port's per-address outcomes into its single probe
+/// row: any answer means up (first answer wins, named when
+/// more than one address was in play); no answer anywhere is
+/// down-or-filtered naming every address's error. A refused
+/// answer is an answer here, never a "closed" row: the host
+/// proved it is up.
+fn merge_discovery_outcomes(
+    port: u16,
+    address_count: usize,
+    outcomes: Vec<DiscoveryOutcome>,
+) -> (&'static str, String) {
+    for outcome in &outcomes {
+        if let DiscoveryOutcome::Answered(answer) = outcome {
+            let detail = if address_count == 1 {
+                // Preserve the single-address detail shape.
+                match answer.split_once(" via ") {
+                    Some((head, rest)) => match rest.split_once(": ") {
+                        Some((_, tail)) => format!("tcp/{port} {head}: {tail}"),
+                        None => format!("tcp/{port} {head}"),
+                    },
+                    None => format!("tcp/{port} {answer}"),
+                }
+            } else {
+                format!("tcp/{port} {answer}")
+            };
+            return ("up", detail);
+        }
+    }
+    let errors: Vec<String> = outcomes
+        .into_iter()
+        .map(|o| match o {
+            DiscoveryOutcome::NoAnswer(e) => e,
+            DiscoveryOutcome::Answered(_) => unreachable!("answered handled above"),
+        })
+        .collect();
+    let detail = if address_count == 1 {
+        // Preserve the single-address detail shape.
+        let only = errors.into_iter().next().unwrap_or_default();
+        match only.split_once(": ") {
+            Some((_, err)) => format!("tcp/{port}: {err}"),
+            None => format!("tcp/{port}: {only}"),
+        }
+    } else {
+        format!("tcp/{port}: no address answered ({})", errors.join("; "))
+    };
+    ("down-or-filtered", detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -198,6 +318,8 @@ pub struct UdpProbeResult {
     pub state: String,
     pub response_preview: Option<String>,
     pub latency_ms: u128,
+    #[serde(default)]
+    pub latency_us: u128,
     pub detail: String,
 }
 
@@ -276,9 +398,9 @@ fn udp_icmp_closed(err: &std::io::Error) -> bool {
     matches!(unified_core::net::classify_io_error(err), N::Refused | N::Reset)
 }
 
-/// Probe UDP ports on the resolved target. A response proves open;
-/// ICMP port-unreachable (connected-socket refusal) proves closed;
-/// silence is honestly `open-or-filtered`.
+/// Probe UDP ports on one resolved target address. A response
+/// proves open; ICMP port-unreachable (connected-socket refusal)
+/// proves closed; silence is honestly `open-or-filtered`.
 pub fn udp_scan(
     host: &str,
     ip: &str,
@@ -286,75 +408,171 @@ pub fn udp_scan(
     timeout: Duration,
     retries: u8,
 ) -> Vec<UdpProbeResult> {
+    udp_scan_addresses(host, &[ip.to_string()], ports, timeout, retries)
+}
+
+/// [`udp_scan`] over every resolved address (bounded,
+/// deduplicated), never only the first: a service answering
+/// only on a later address (e.g. 127.0.0.1 behind ::1) was
+/// reported closed/open-or-filtered from the first address
+/// alone. Per port, a response on ANY address wins (first open
+/// stops that port's probing); otherwise silence
+/// (`open-or-filtered`) on any address dominates an ICMP-closed
+/// answer from another, and `closed` is claimed only when every
+/// probed address answered ICMP port-unreachable. One row per
+/// port, schema unchanged; multi-address rows name each
+/// address's outcome in `detail`.
+pub fn udp_scan_addresses(
+    host: &str,
+    ips: &[String],
+    ports: &[u16],
+    timeout: Duration,
+    retries: u8,
+) -> Vec<UdpProbeResult> {
+    let bounded = crate::bounded_addresses(ips);
     let mut out = Vec::new();
     for &port in ports.iter().take(256) {
         let started = Instant::now();
-        let service = service_label(port, "udp");
-        let target: std::net::SocketAddr = match ip.parse::<std::net::IpAddr>() {
-            Ok(a) => (a, port).into(),
-            Err(e) => {
-                out.push(UdpProbeResult {
-                    port, service, state: "open-or-filtered".into(),
-                    response_preview: None, latency_ms: 0,
-                    detail: format!("bad address {ip}: {e}"),
-                });
-                continue;
-            }
-        };
-        let bind: std::net::SocketAddr =
-            if target.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
-        let mut state = "open-or-filtered";
-        let mut detail = "no response (open or filtered)".to_string();
-        let mut preview = None;
-        for _ in 0..=retries.min(2) {
-            let Ok(socket) = UdpSocket::bind(bind) else { break };
-            let _ = socket.set_read_timeout(Some(timeout.clamp(Duration::from_millis(50), Duration::from_secs(5))));
-            if socket.connect(target).is_err() {
+        let mut results: Vec<(String, UdpProbeResult)> = Vec::with_capacity(bounded.len());
+        for ip in &bounded {
+            let result = udp_probe_one(host, ip, port, timeout, retries);
+            let open = result.state == "open";
+            results.push((ip.clone(), result));
+            if open {
                 break;
-            }
-            if let Err(e) = socket.send(&udp_payload(port, host)) {
-                // Windows surfaces a prior ICMP port-unreachable on
-                // the next send as WSAECONNRESET (10054), not refused.
-                if udp_icmp_closed(&e) {
-                    state = "closed";
-                    detail = "ICMP port unreachable".into();
-                }
-                break;
-            }
-            let mut buf = [0u8; 2048];
-            match socket.recv(&mut buf) {
-                Ok(n) => {
-                    state = "open";
-                    detail = format!("{n} byte response");
-                    preview = Some(
-                        String::from_utf8_lossy(&buf[..n.min(120)])
-                            .chars()
-                            .filter(|c| !c.is_control() || *c == ' ')
-                            .collect::<String>()
-                            .trim()
-                            .to_string(),
-                    )
-                    .filter(|s| !s.is_empty());
-                    break;
-                }
-                Err(e) if udp_icmp_closed(&e) => {
-                    state = "closed";
-                    detail = "ICMP port unreachable".into();
-                    break;
-                }
-                Err(_) => continue,
             }
         }
-        out.push(UdpProbeResult {
-            port,
-            service,
-            state: state.into(),
-            response_preview: preview,
-            latency_ms: started.elapsed().as_millis(),
-            detail,
-        });
+        if results.is_empty() {
+            out.push(UdpProbeResult {
+                port,
+                service: service_label(port, "udp"),
+                state: "open-or-filtered".into(),
+                response_preview: None,
+                latency_ms: 0,
+                latency_us: 0,
+                detail: "no addresses to probe".into(),
+            });
+        } else {
+            out.push(merge_udp_results(results, started));
+        }
     }
     out
+}
+
+/// Merge per-address UDP results for one port into its single
+/// schema row: open (first open) wins; else open-or-filtered if
+/// any address was silent (that path may still hide a listener,
+/// so closed would overclaim); else closed only when every
+/// address proved ICMP port-unreachable. A bad address never
+/// proves closed: it only surfaces alone, as before, or named
+/// in the detail beside the valid addresses' outcomes. A
+/// single-address result is returned exactly as probed.
+fn merge_udp_results(
+    results: Vec<(String, UdpProbeResult)>,
+    started: Instant,
+) -> UdpProbeResult {
+    debug_assert!(!results.is_empty());
+    if results.len() == 1 {
+        return results.into_iter().next().unwrap().1;
+    }
+    let detail = results
+        .iter()
+        .map(|(ip, r)| format!("{ip}: {}", r.detail))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let (latency_ms, latency_us) = crate::latency_pair(started);
+    let mut merged = if let Some((_, open)) = results.iter().find(|(_, r)| r.state == "open") {
+        open.clone()
+    } else if let Some((_, silent)) =
+        results.iter().find(|(_, r)| r.state == "open-or-filtered" && !r.detail.starts_with("bad address"))
+    {
+        silent.clone()
+    } else if let Some((_, closed)) = results.iter().find(|(_, r)| r.state == "closed") {
+        // Closed on every valid address; a bad entry beside them
+        // is named in the detail, never silently dropped.
+        closed.clone()
+    } else {
+        results[0].1.clone()
+    };
+    merged.detail = detail;
+    merged.latency_ms = latency_ms;
+    merged.latency_us = latency_us;
+    merged
+}
+
+fn udp_probe_one(
+    host: &str,
+    ip: &str,
+    port: u16,
+    timeout: Duration,
+    retries: u8,
+) -> UdpProbeResult {
+    let started = Instant::now();
+    let service = service_label(port, "udp");
+    let target: std::net::SocketAddr = match ip.parse::<std::net::IpAddr>() {
+        Ok(a) => (a, port).into(),
+        Err(e) => {
+            return UdpProbeResult {
+                port, service, state: "open-or-filtered".into(),
+                response_preview: None, latency_ms: 0, latency_us: 0,
+                detail: format!("bad address {ip}: {e}"),
+            };
+        }
+    };
+    let bind: std::net::SocketAddr =
+        if target.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
+    let mut state = "open-or-filtered";
+    let mut detail = "no response (open or filtered)".to_string();
+    let mut preview = None;
+    for _ in 0..=retries.min(2) {
+        let Ok(socket) = UdpSocket::bind(bind) else { break };
+        let _ = socket.set_read_timeout(Some(timeout.clamp(Duration::from_millis(50), Duration::from_secs(5))));
+        if socket.connect(target).is_err() {
+            break;
+        }
+        if let Err(e) = socket.send(&udp_payload(port, host)) {
+            // Windows surfaces a prior ICMP port-unreachable on
+            // the next send as WSAECONNRESET (10054), not refused.
+            if udp_icmp_closed(&e) {
+                state = "closed";
+                detail = "ICMP port unreachable".into();
+            }
+            break;
+        }
+        let mut buf = [0u8; 2048];
+        match socket.recv(&mut buf) {
+            Ok(n) => {
+                state = "open";
+                detail = format!("{n} byte response");
+                preview = Some(
+                    String::from_utf8_lossy(&buf[..n.min(120)])
+                        .chars()
+                        .filter(|c| !c.is_control() || *c == ' ')
+                        .collect::<String>()
+                        .trim()
+                        .to_string(),
+                )
+                .filter(|s| !s.is_empty());
+                break;
+            }
+            Err(e) if udp_icmp_closed(&e) => {
+                state = "closed";
+                detail = "ICMP port unreachable".into();
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    let (latency_ms, latency_us) = crate::latency_pair(started);
+    UdpProbeResult {
+        port,
+        service,
+        state: state.into(),
+        response_preview: preview,
+        latency_ms,
+        latency_us,
+        detail,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -521,6 +739,8 @@ pub struct HttpProbeResult {
     pub tls_version: Option<String>,
     pub jarm: Option<JarmReport>,
     pub latency_ms: u128,
+    #[serde(default)]
+    pub latency_us: u128,
     pub error: Option<String>,
 }
 
@@ -531,6 +751,13 @@ pub struct ParsedHttp {
 }
 
 pub fn parse_http_response(raw: &[u8]) -> ParsedHttp {
+    // Interim 1xx blocks (103 Early Hints, except 101) precede the
+    // final response and are never the result: skip them, and an
+    // interim-only capture has no status/headers/body at all.
+    let (raw, interim_only) = crate::checks::skip_interim_blocks(raw);
+    if interim_only.is_some() {
+        return ParsedHttp { status: None, headers: Vec::new(), body: Vec::new() };
+    }
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
     let (head, body) = match split {
         Some(i) => (&raw[..i], &raw[i + 4..]),
@@ -753,6 +980,7 @@ pub fn http_probe(url: &str, policy: TargetPolicy, timeout: Duration, do_jarm: b
         tls_version: None,
         jarm: None,
         latency_ms: 0,
+        latency_us: 0,
         error: None,
     };
     let mut current = url.to_string();
@@ -777,6 +1005,29 @@ pub fn http_probe(url: &str, policy: TargetPolicy, timeout: Duration, do_jarm: b
         let raw = match fetched {
             Ok(raw) => raw,
             Err(e) => {
+                // Wave 21: a self-signed / unknown-issuer server
+                // fails the verified HTTPS fetch, and the probe
+                // used to return with tls=None, tls_version=None,
+                // jarm=None — no evidence at all about the very
+                // certificate that caused the failure. Collect the
+                // raw TLS inspection (certificate, version, cipher)
+                // and the JARM-equivalent fingerprint anyway; the
+                // verification error stays as the error. A refused
+                // port yields reachable=false and stays evidence-free
+                // (no fabricated TLS facts, no 10 JARM retries).
+                if scheme == "https" {
+                    let inspection = inspect_tls(&host, port, timeout);
+                    if inspection.reachable || inspection.certificate.is_some() {
+                        if result.tls_version.is_none() {
+                            result.tls_version = inspection.protocol_version.clone();
+                        }
+                        result.tls = Some(inspection);
+                        if do_jarm {
+                            result.jarm =
+                                jarm_equivalent(&host, port, policy, timeout).ok();
+                        }
+                    }
+                }
                 result.error = Some(e);
                 break;
             }
@@ -827,14 +1078,20 @@ pub fn http_probe(url: &str, policy: TargetPolicy, timeout: Duration, do_jarm: b
             }
         }
         if scheme == "https" {
-            result.tls = Some(inspect_tls(&host, port, timeout));
+            let inspection = inspect_tls(&host, port, timeout);
+            if result.tls_version.is_none() {
+                result.tls_version = inspection.protocol_version.clone();
+            }
+            result.tls = Some(inspection);
             if do_jarm {
                 result.jarm = jarm_equivalent(&host, port, policy, timeout).ok();
             }
         }
         break;
     }
-    result.latency_ms = started.elapsed().as_millis();
+    let (latency_ms, latency_us) = crate::latency_pair(started);
+    result.latency_ms = latency_ms;
+    result.latency_us = latency_us;
     result
 }
 
@@ -848,6 +1105,8 @@ pub struct DnsRecordSet {
     pub values: Vec<String>,
     pub resolver: String,
     pub rtt_ms: u128,
+    #[serde(default)]
+    pub rtt_us: u128,
     pub error: Option<String>,
 }
 
@@ -889,6 +1148,7 @@ pub fn dns_suite(host: &str, resolver: &str, timeout: Duration) -> DnsSuiteRepor
             values: answer.addresses,
             resolver: answer.resolver_id,
             rtt_ms: answer.rtt_ms,
+            rtt_us: answer.rtt_us,
             error: answer.error,
         });
     }
@@ -1334,6 +1594,8 @@ pub struct TimelineEvent {
     pub phase: String,
     pub event: String,
     pub elapsed_ms: u128,
+    #[serde(default)]
+    pub elapsed_us: u128,
     pub detail: String,
 }
 
@@ -1398,6 +1660,8 @@ pub struct SuiteReport {
     pub registry_coverage: RegistryCoverage,
     pub timeline: Vec<TimelineEvent>,
     pub elapsed_ms: u128,
+    #[serde(default)]
+    pub elapsed_us: u128,
     pub notes: Vec<String>,
 }
 
@@ -1429,13 +1693,20 @@ pub fn run_suite(host: &str, options: &SuiteOptions) -> Result<SuiteReport, Stri
             phase: phase.into(),
             event: event.into(),
             elapsed_ms: started.elapsed().as_millis(),
+            elapsed_us: started.elapsed().as_micros(),
             detail,
         });
     };
     log("start", "suite-start", format!("host={host} timing=T{} {}", timing.level, timing.name), &mut timeline);
 
     let discovery = if options.do_discovery {
-        let report = discover_host(host, options.policy, timeout)?;
+        // Wave 21: discovery probes only the named ports when a
+        // port list was given — no default 443/80/22/53 touches.
+        let report = if options.ports.is_empty() {
+            discover_host(host, options.policy, timeout)?
+        } else {
+            discover_host_ports(host, options.policy, timeout, &options.ports)?
+        };
         log("discovery", "host-discovery",
             format!("up={} probes={}", report.up, report.probes.len()), &mut timeline);
         Some(report)
@@ -1446,12 +1717,11 @@ pub fn run_suite(host: &str, options: &SuiteOptions) -> Result<SuiteReport, Stri
         Some(report) => report.resolved.clone(),
         None => crate::resolve_inner(host)?,
     };
-    let ip = resolved.first().cloned().unwrap_or_default();
     let mut rtt = AdaptiveRtt::new(timing.timeout_ms as f64 / 2.0);
     if let Some(report) = &discovery {
         for probe in &report.probes {
-            if probe.latency_ms > 0 {
-                rtt.observe(probe.latency_ms as f64);
+            if probe.latency_us > 0 {
+                rtt.observe(probe.latency_us as f64 / 1000.0);
             }
         }
     }
@@ -1466,8 +1736,8 @@ pub fn run_suite(host: &str, options: &SuiteOptions) -> Result<SuiteReport, Stri
             grab_banner: true,
         })?;
         for port in &report.ports {
-            if port.latency_ms > 0 {
-                rtt.observe(port.latency_ms as f64);
+            if port.latency_us > 0 {
+                rtt.observe(port.latency_us as f64 / 1000.0);
             }
         }
         log("tcp", "tcp-connect-scan",
@@ -1478,7 +1748,10 @@ pub fn run_suite(host: &str, options: &SuiteOptions) -> Result<SuiteReport, Stri
     let udp = if options.udp_ports.is_empty() {
         Vec::new()
     } else {
-        let results = udp_scan(host, &ip, &options.udp_ports, rtt.timeout().min(timeout), timing.retries);
+        // Every resolved address (bounded inside), not only the
+        // first: a UDP service on a later address must not be
+        // hidden by the first address's silence/refusal.
+        let results = udp_scan_addresses(host, &resolved, &options.udp_ports, rtt.timeout().min(timeout), timing.retries);
         log("udp", "udp-probe",
             format!("{} ports, {} open", results.len(),
                 results.iter().filter(|r| r.state == "open").count()), &mut timeline);
@@ -1511,17 +1784,80 @@ pub fn run_suite(host: &str, options: &SuiteOptions) -> Result<SuiteReport, Stri
             os_guesses.first().map(|g| g.os_family.as_str()).unwrap_or("unknown")), &mut timeline);
 
     let http = if options.do_http {
-        let url = options.http_url.clone().unwrap_or_else(|| {
-            if host.parse::<std::net::IpAddr>().is_ok() {
-                format!("http://{host}/")
-            } else {
-                format!("https://{host}/")
+        // Wave 21: derive the probe URL from the OPEN listed ports
+        // (fingerprinted plain HTTP first, then known HTTPS/HTTP
+        // ports). The old default — http://host/ or https://host/
+        // regardless of --ports — probed 80/443 the user never
+        // named and missed plain HTTP on custom ports. An explicit
+        // http_url always wins; with no open web port the probe is
+        // skipped and the timeline says so.
+        let derived_url = tcp.as_ref().and_then(|report| {
+            let open: Vec<&crate::portscan::PortScanResult> =
+                report.ports.iter().filter(|r| r.open).collect();
+            let authority = |port: u16| {
+                if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                }
+            };
+            // Known HTTPS port open: probe it (TLS evidence/JARM).
+            // Plain-HTTP fingerprint next, then known HTTP ports,
+            // then a single unknown open port.
+            if let Some(p) = [443u16, 8443, 9443]
+                .iter()
+                .copied()
+                .find(|p| report.open_ports.contains(p))
+            {
+                return Some(format!("https://{}/", authority(p)));
             }
+            if let Some(row) = open.iter().find(|r| {
+                r.fingerprint.as_ref().map(|f| f.service)
+                    == Some(crate::checks::ServiceKind::Http)
+            }) {
+                return Some(format!("http://{}/", authority(row.port)));
+            }
+            if let Some(p) = [80u16, 8000, 8080, 8008, 8888, 3000, 5000]
+                .iter()
+                .copied()
+                .find(|p| report.open_ports.contains(p))
+            {
+                return Some(format!("http://{}/", authority(p)));
+            }
+            let unknown: Vec<u16> = open
+                .iter()
+                .filter(|r| {
+                    r.fingerprint.as_ref().map(|f| f.service)
+                        == Some(crate::checks::ServiceKind::Unknown)
+                })
+                .map(|r| r.port)
+                .collect();
+            if unknown.len() == 1 {
+                return Some(format!("http://{}/", authority(unknown[0])));
+            }
+            None
         });
-        let probe = http_probe(&url, options.policy, timeout, options.do_jarm);
-        log("http", "http-probe",
-            format!("{} status={:?} title={:?}", probe.final_url, probe.status, probe.title), &mut timeline);
-        Some(probe)
+        match options.http_url.clone().or(derived_url) {
+            Some(url) => {
+                let probe = http_probe(&url, options.policy, timeout, options.do_jarm);
+                log("http", "http-probe",
+                    format!(
+                        "{} status={:?} title={:?} tls_version={:?} cert={} jarm={} latency_us={} error={:?}",
+                        probe.final_url, probe.status, probe.title, probe.tls_version,
+                        probe.tls.as_ref().map(|t| t.certificate.is_some()).unwrap_or(false),
+                        probe.jarm.is_some(), probe.latency_us, probe.error
+                    ), &mut timeline);
+                Some(probe)
+            }
+            None => {
+                log("http", "http-probe-skipped",
+                    format!(
+                        "no open web port in --ports {:?}; default 80/443 not probed",
+                        options.ports
+                    ), &mut timeline);
+                None
+            }
+        }
     } else {
         None
     };
@@ -1588,14 +1924,26 @@ pub fn run_suite(host: &str, options: &SuiteOptions) -> Result<SuiteReport, Stri
     }
 
     let templates = if options.do_templates {
+        // Wave 21: no derived/explicit web URL = no template
+        // traffic. The old fallback probed http://host/ (port 80)
+        // even when --ports never named it.
         let base = http.as_ref().map(|h| h.final_url.clone())
-            .or_else(|| options.http_url.clone())
-            .unwrap_or_else(|| format!("http://{host}/"));
-        let findings = run_templates(&base, &builtin_templates(), options.policy, timeout)?;
-        log("templates", "safe-template-checks",
-            format!("{} run, {} matched", findings.len(),
-                findings.iter().filter(|f| f.matched).count()), &mut timeline);
-        findings
+            .or_else(|| options.http_url.clone());
+        match base {
+            Some(base) => {
+                let findings = run_templates(&base, &builtin_templates(), options.policy, timeout)?;
+                log("templates", "safe-template-checks",
+                    format!("{} run, {} matched", findings.len(),
+                        findings.iter().filter(|f| f.matched).count()), &mut timeline);
+                findings
+            }
+            None => {
+                log("templates", "safe-template-checks-skipped",
+                    "no open web port in --ports and no explicit URL; default 80 not probed".into(),
+                    &mut timeline);
+                Vec::new()
+            }
+        }
     } else {
         Vec::new()
     };
@@ -1621,6 +1969,7 @@ pub fn run_suite(host: &str, options: &SuiteOptions) -> Result<SuiteReport, Stri
         registry_coverage: registry_coverage(),
         timeline,
         elapsed_ms: started.elapsed().as_millis(),
+        elapsed_us: started.elapsed().as_micros(),
         notes: vec![
             "JSON is the single output schema".into(),
             "SYN/ICMP/SCTP/DCCP raw scans are permission-required and fail closed".into(),
@@ -1676,6 +2025,26 @@ mod tests {
     }
 
     #[test]
+    fn http_parse_skips_interim_and_interim_only_has_no_status() {
+        let raw = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\nServer: interim\r\n\r\nHTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n<html><head><title>Final</title></head></html>";
+        let parsed = parse_http_response(raw);
+        assert_eq!(parsed.status, Some(200));
+        assert!(parsed.headers.iter().any(|(n, v)| n == "server" && v == "nginx"));
+        assert_eq!(extract_title(&parsed.body).as_deref(), Some("Final"));
+        // Interim only: no final status/headers/body to report.
+        let parsed = parse_http_response(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n",
+        );
+        assert_eq!(parsed.status, None);
+        assert!(parsed.headers.is_empty() && parsed.body.is_empty());
+        // 101 is final.
+        let parsed = parse_http_response(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+        );
+        assert_eq!(parsed.status, Some(101));
+    }
+
+    #[test]
     fn templates_safe_and_match() {
         for template in builtin_templates() {
             validate_template(&template).unwrap();
@@ -1704,6 +2073,132 @@ mod tests {
         // Inventory is JSON-serializable for agents.
         assert!(serde_json::to_string(&options_inventory()).is_ok());
         assert!(serde_json::to_string(&agent_tool_scenarios()).is_ok());
+    }
+
+    #[test]
+    fn discovery_and_udp_probe_every_address_not_only_first() {
+        // Discovery merge: a filtered first address must not hide
+        // an answering later address, and no-answer rows name
+        // every address. (A live filtered address cannot be
+        // fixture-built portably: loopback refuses, and some
+        // sandboxes intercept unroutable connects.)
+        let (result, detail) = merge_discovery_outcomes(
+            443,
+            2,
+            vec![
+                DiscoveryOutcome::NoAnswer("[::1]:443: timed out".into()),
+                DiscoveryOutcome::Answered("connect succeeded via 127.0.0.1:443".into()),
+            ],
+        );
+        assert_eq!(result, "up");
+        assert!(detail.contains("127.0.0.1:443"), "{detail}");
+        let (result, detail) = merge_discovery_outcomes(
+            443,
+            2,
+            vec![
+                DiscoveryOutcome::NoAnswer("[::1]:443: timed out".into()),
+                DiscoveryOutcome::NoAnswer("127.0.0.1:443: network unreachable".into()),
+            ],
+        );
+        assert_eq!(result, "down-or-filtered");
+        assert!(detail.contains("[::1]:443"), "{detail}");
+        assert!(detail.contains("127.0.0.1:443"), "{detail}");
+        // Single-address detail shapes are unchanged.
+        let (result, detail) = merge_discovery_outcomes(
+            443, 1,
+            vec![DiscoveryOutcome::Answered("refused via 127.0.0.1:443: host answered RST".into())],
+        );
+        assert_eq!((result, detail.as_str()), ("up", "tcp/443 refused: host answered RST"));
+
+        // Live probing continues past a non-answering first entry
+        // to the IPv4-only service on the later address.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                if listener.accept().is_err() {
+                    return;
+                }
+            }
+        });
+        let resolved = vec!["not-an-address".to_string(), "127.0.0.1".to_string()];
+        let (up, probes) =
+            discover_on_addresses(&resolved, &[port], Duration::from_millis(400)).unwrap();
+        assert!(up, "{probes:?}");
+        let ping = probes.iter().find(|p| p.method == "tcp-ping").unwrap();
+        assert_eq!(ping.result, "up");
+        assert!(ping.detail.contains("127.0.0.1"), "{ping:?}");
+        // Public path over `localhost`, whichever order the
+        // resolver returns.
+        let report = discover_host_ports(
+            "localhost", TargetPolicy::LoopbackOnly, Duration::from_millis(600), &[port],
+        )
+        .unwrap();
+        assert!(report.up, "{report:?}");
+
+        // UDP: echo service only on IPv4 loopback, ::1 first.
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((n, from)) = udp.recv_from(&mut buf) {
+                let _ = udp.connect(from);
+                let _ = udp.send(&buf[..n]);
+            }
+        });
+        let results = udp_scan_addresses(
+            "localhost",
+            &["::1".to_string(), "127.0.0.1".to_string()],
+            &[udp_port],
+            Duration::from_millis(600),
+            0,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].state, "open", "{results:?}");
+        assert!(results[0].detail.contains("127.0.0.1"), "{results:?}");
+    }
+
+    #[test]
+    fn udp_merge_open_wins_silence_dominates_closed() {
+        let row = |state: &str, detail: &str| UdpProbeResult {
+            port: 53,
+            service: "domain".into(),
+            state: state.into(),
+            response_preview: None,
+            latency_ms: 1,
+            latency_us: 1,
+            detail: detail.into(),
+        };
+        // Closed first, silent second: open-or-filtered, never
+        // plain closed.
+        let merged = merge_udp_results(
+            vec![
+                ("::1".into(), row("closed", "ICMP port unreachable")),
+                ("127.0.0.1".into(), row("open-or-filtered", "no response (open or filtered)")),
+            ],
+            Instant::now(),
+        );
+        assert_eq!(merged.state, "open-or-filtered");
+        assert!(merged.detail.contains("::1:"), "{merged:?}");
+        assert!(merged.detail.contains("127.0.0.1:"), "{merged:?}");
+        // Open on a later address wins over closed.
+        let merged = merge_udp_results(
+            vec![
+                ("::1".into(), row("closed", "ICMP port unreachable")),
+                ("127.0.0.1".into(), row("open", "12 byte response")),
+            ],
+            Instant::now(),
+        );
+        assert_eq!(merged.state, "open");
+        // Closed only when every address proved it.
+        let merged = merge_udp_results(
+            vec![
+                ("::1".into(), row("closed", "ICMP port unreachable")),
+                ("127.0.0.1".into(), row("closed", "ICMP port unreachable")),
+            ],
+            Instant::now(),
+        );
+        assert_eq!(merged.state, "closed");
     }
 
     #[test]
@@ -1785,4 +2280,153 @@ mod tests {
         });
         assert!(refused.is_err());
     }
+    // Wave 21: self-signed localhost fixture (openssl, CN=localhost,
+    // SAN DNS:localhost + IP:127.0.0.1). Test-only, never a credential.
+    const SS_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBmTCCAT+gAwIBAgIUTrLtgpQwx2qIXhY6YaTpZsd4IaMwCgYIKoZIzj0EAwIw\n\
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyNTE2NDkyNloXDTM2MTIyMjE2\n\
+NDkyNlowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAEHMIYtkft9QPVa1G7qLZIy8Hg4cEUDDQrFVg2gWVsIkFIdMcP6Z41nF95\n\
+HANXg/7U/Pa6TAtQ59GpMLUT2b0JDaNvMG0wHQYDVR0OBBYEFJLtdTEjH794hquA\n\
+saZXX9l9MHVnMB8GA1UdIwQYMBaAFJLtdTEjH794hquAsaZXX9l9MHVnMA8GA1Ud\n\
+EwEB/wQFMAMBAf8wGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49\n\
+BAMCA0gAMEUCIFQ+eafNIxshuF1gcHEcwSaQuHJpv4yLpdP9RHjKO/L5AiEA2yPT\n\
+NAp9KkSnAs0H3Q7qZOZZI8csCeFywqAhI828GaA=\n\
+-----END CERTIFICATE-----\n";
+    const SS_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgmG71JAw7v2+LpiIb\n\
+mWKGBtacvsILw+/xwfOxG0MYmiKhRANCAAQcwhi2R+31A9VrUbuotkjLweDhwRQM\n\
+NCsVWDaBZWwiQUh0xw/pnjWcX3kcA1eD/tT89rpMC1Dn0akwtRPZvQkN\n\
+-----END PRIVATE KEY-----\n";
+
+    fn spawn_self_signed_tls(connections: usize) -> u16 {
+        use rustls::pki_types::pem::PemObject;
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls::pki_types::CertificateDer::pem_slice_iter(SS_CERT_PEM.as_bytes())
+                .map(|c| c.unwrap().into_owned())
+                .collect();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(SS_KEY_PEM.as_bytes())
+            .unwrap()
+            .clone_key();
+        let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let config = std::sync::Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..connections {
+                let Ok((tcp, _)) = listener.accept() else { return };
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                let Ok(conn) = rustls::ServerConnection::new(config.clone()) else { continue };
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nServer: selfsigned-fixture\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn wave21_suite_derives_plain_http_and_tls_evidence() {
+        // Plain HTTP on a custom port, no explicit URL: derived
+        // from the open listed port, fingerprinted, latency in µs.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok((mut s, _)) = listener.accept() else { return };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nServer: nginx/1.25.4\r\nContent-Length: 38\r\nConnection: close\r\n\r\n<html><head><title>Dev</title></head></html>",
+                );
+            }
+        });
+        let report = run_suite("127.0.0.1", &SuiteOptions {
+            policy: TargetPolicy::LoopbackOnly,
+            ports: vec![http_port],
+            udp_ports: vec![],
+            do_dns: false,
+            ..Default::default()
+        }).unwrap();
+        let http = report.http.as_ref().expect("derived HTTP probe must run");
+        assert_eq!(http.status, Some(200), "error: {:?}", http.error);
+        assert!(http.final_url.contains(&http_port.to_string()), "{}", http.final_url);
+        assert!(http.latency_us > 0 && http.latency_ms >= 1);
+        let svc = report.services.iter().find(|s| s.port == http_port).unwrap();
+        assert_eq!(svc.identified_service, "http", "{svc:?}");
+        assert!(report.discovery.as_ref().unwrap().probes.iter()
+            .all(|p| p.port.is_none() || p.port == Some(http_port)),
+            "discovery touched unlisted ports: {:?}", report.discovery);
+        assert!(report.timeline.iter().all(|e| e.elapsed_us > 0 || e.seq == 1));
+
+        // Self-signed HTTPS: verified fetch fails, but certificate
+        // evidence + TLS version + JARM must still be present.
+        // Connections: discovery(1) + portscan banner(1) +
+        // https fetch(1) + inspect_tls(2) + jarm(10) + slack.
+        let tls_port = spawn_self_signed_tls(24);
+        let probe = http_probe(
+            &format!("https://localhost:{tls_port}/"),
+            TargetPolicy::LoopbackOnly,
+            Duration::from_secs(3),
+            true,
+        );
+        assert!(probe.error.is_some(), "self-signed must fail verification: {probe:?}");
+        assert!(probe.status.is_none());
+        let tls = probe.tls.as_ref().expect("TLS evidence must be collected");
+        let cert = tls.certificate.as_ref().expect("certificate evidence");
+        assert!(cert.self_signed, "{cert:?}");
+        assert_eq!(cert.subject_cn.as_deref(), Some("localhost"));
+        assert_eq!(cert.issuer_cn.as_deref(), Some("localhost"));
+        assert!(cert.san_dns.iter().any(|n| n == "localhost"), "{cert:?}");
+        assert!(probe.tls_version.is_some(), "TLS version evidence missing");
+        assert!(tls.protocol_version.is_some() && tls.cipher_suite.is_some(), "{tls:?}");
+        let jarm = probe.jarm.as_ref().expect("JARM evidence must be collected");
+        assert_eq!(jarm.probes.len(), 10);
+        assert_eq!(jarm.sha256.len(), 64);
+        assert!(probe.latency_us > 0);
+        // Catalog findings from this evidence name the self-signed cert.
+        let findings = crate::catalog::findings_from_tls(
+            tls, crate::catalog::Exposure::Loopback);
+        let ss = findings.iter().find(|f| f.check_id == "tls.self-signed")
+            .expect("self-signed finding");
+        assert!(ss.evidence.contains("issuer == subject"), "{}", ss.evidence);
+        assert!(ss.evidence.contains("localhost"), "{}", ss.evidence);
+
+        // Refused HTTPS: no fabricated TLS/JARM evidence.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+            .local_addr().unwrap().port();
+        let probe = http_probe(
+            &format!("https://127.0.0.1:{closed}/"),
+            TargetPolicy::LoopbackOnly,
+            Duration::from_millis(800),
+            true,
+        );
+        assert!(probe.error.is_some());
+        assert!(probe.tls.is_none() && probe.jarm.is_none() && probe.tls_version.is_none(),
+            "{probe:?}");
+
+        // Invalid IP literal: refused before traffic, every entry.
+        assert!(run_suite("256.256.256.256", &SuiteOptions::default())
+            .unwrap_err().contains("invalid IP literal"));
+        let probe = http_probe(
+            "http://256.256.256.256/",
+            TargetPolicy::NamedHost,
+            Duration::from_millis(500),
+            false,
+        );
+        assert!(probe.error.as_deref().unwrap().contains("invalid IP literal"),
+            "{:?}", probe.error);
+    }
+
 }

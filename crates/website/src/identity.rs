@@ -260,6 +260,13 @@ pub fn create_model_identity(scope: &IdentityScope<'_>) -> Result<ModelIdentity,
     if value.chars().count() > MAX_VALUE_CHARS || has_control(value) {
         return Err("INVALID_MODEL_IDENTITY: UI value is too long or contains controls".into());
     }
+    // Placeholder trigger text is the absence of a selection;
+    // it must never mint a model identity.
+    if is_placeholder_label(value) {
+        return Err(
+            "INVALID_MODEL_IDENTITY: UI value is placeholder text, not a model".into(),
+        );
+    }
     let name = match scope.name {
         None => None,
         Some(n) => {
@@ -485,9 +492,14 @@ impl ModelTestClaim {
         let mut level: i8 = -1;
         for tier in 0..=5u8 {
             let Some(record) = self.tiers.get(&tier) else { break };
-            let sane = record.expires_at_ms > record.at_ms
-                && record.expires_at_ms - record.at_ms <= MAX_CLAIM_TTL_MS
-                && record.at_ms <= now_ms + CLAIM_CLOCK_SKEW_MS;
+            // Checked arithmetic: a forged record spanning the
+            // whole i64 range must read as expired, not wrap
+            // into a sane-looking window.
+            let sane = record
+                .expires_at_ms
+                .checked_sub(record.at_ms)
+                .is_some_and(|span| span > 0 && span <= MAX_CLAIM_TTL_MS)
+                && record.at_ms <= now_ms.saturating_add(CLAIM_CLOCK_SKEW_MS);
             if !sane || record.expires_at_ms <= now_ms {
                 break;
             }
@@ -538,7 +550,8 @@ impl ModelTestClaim {
                     level,
                     TierRecord {
                         at_ms: now_ms,
-                        expires_at_ms: now_ms + CLAIM_TTL_MS[level as usize],
+                        expires_at_ms: now_ms
+                            .saturating_add(CLAIM_TTL_MS[level as usize]),
                     },
                 );
             }
@@ -674,7 +687,12 @@ pub fn normalize_tool_opt_ins(raw: &serde_json::Value) -> Result<Vec<ToolOptIn>,
         let (Some(issued), Some(expires)) = (issued, expires) else {
             return Err(invalid("opt-in window must be bounded epoch milliseconds"));
         };
-        if expires <= issued || expires - issued > MAX_TOOL_OPT_IN_TTL_MS {
+        // Checked: issued=i64::MIN, expires=i64::MAX used to wrap
+        // the span negative and pass as a bounded window.
+        let bounded = expires
+            .checked_sub(issued)
+            .is_some_and(|span| span > 0 && span <= MAX_TOOL_OPT_IN_TTL_MS);
+        if !bounded {
             return Err(invalid("opt-in window must be bounded epoch milliseconds"));
         }
         out.push(ToolOptIn {
@@ -705,7 +723,7 @@ pub fn active_tool_opt_in(
     let opt_ins = normalize_tool_opt_ins(raw).ok()?;
     let entry = opt_ins.into_iter().find(|e| e.model_id == model_id)?;
     if entry.revoked
-        || entry.issued_at_ms? > now_ms + CLAIM_CLOCK_SKEW_MS
+        || entry.issued_at_ms? > now_ms.saturating_add(CLAIM_CLOCK_SKEW_MS)
         || entry.expires_at_ms? <= now_ms
     {
         return None;

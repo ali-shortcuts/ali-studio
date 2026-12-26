@@ -22,8 +22,21 @@ pub trait CallContext {
     }
 }
 
+/// Cap for the reference in-memory sinks below: they keep the newest
+/// events and drop the oldest, so a long-running embedding cannot
+/// grow them without bound.
+pub const MAX_REFERENCE_EVENTS: usize = 1000;
+
+fn push_bounded<T>(vec: &mut Vec<T>, item: T) {
+    if vec.len() >= MAX_REFERENCE_EVENTS {
+        vec.drain(0..=vec.len() - MAX_REFERENCE_EVENTS);
+    }
+    vec.push(item);
+}
+
 /// A no-op context for tests and simple embeddings. Events are kept in
-/// vectors so callers can assert on them.
+/// vectors so callers can assert on them (newest
+/// [`MAX_REFERENCE_EVENTS`] of each kind).
 #[derive(Debug, Default)]
 pub struct CollectingContext {
     pub events: Vec<KernelEvent>,
@@ -32,10 +45,10 @@ pub struct CollectingContext {
 }
 impl CallContext for CollectingContext {
     fn emit(&mut self, event: KernelEvent) {
-        self.events.push(event);
+        push_bounded(&mut self.events, event);
     }
     fn report(&mut self, event: MonitorEvent) {
-        self.monitor.push(event);
+        push_bounded(&mut self.monitor, event);
     }
     fn call_id(&self) -> Option<&str> {
         self.call_id.as_deref()
@@ -91,7 +104,7 @@ pub struct VecMonitorSink {
 }
 impl MonitorSink for VecMonitorSink {
     fn record(&mut self, event: MonitorEvent) {
-        self.events.push(event);
+        push_bounded(&mut self.events, event);
     }
 }
 
@@ -99,6 +112,24 @@ impl MonitorSink for VecMonitorSink {
 pub mod inmemory {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// Most records the reference store holds; replacing an existing
+    /// record stays allowed at the cap, new ones are refused.
+    pub const MAX_RECORDS: usize = 10_000;
+    /// Most hits one search returns, whatever limit was asked for.
+    pub const MAX_SEARCH_LIMIT: usize = 1000;
+
+    fn validate_key(what: &str, value: &str) -> BridgeResult<()> {
+        if value.trim().is_empty()
+            || value.chars().count() > 128
+            || value.chars().any(|c| c.is_control())
+        {
+            return Err(crate::error::BridgeError::invalid_input(format!(
+                "memory {what} must be non-blank, at most 128 chars, no control chars"
+            )));
+        }
+        Ok(())
+    }
 
     /// Reference in-memory store: substring + tag search, newest first.
     /// A real kernel memory (vector/episodic) implements the same trait.
@@ -109,18 +140,33 @@ pub mod inmemory {
 
     impl MemoryStore for InMemoryStore {
         fn put(&mut self, record: MemoryRecord) -> BridgeResult<()> {
-            if record.id.is_empty() || record.namespace.is_empty() {
+            validate_key("namespace", &record.namespace)?;
+            validate_key("id", &record.id)?;
+            if record.tags.len() > 32
+                || record.tags.iter().any(|t| {
+                    t.trim().is_empty() || t.chars().count() > 64 || t.chars().any(|c| c.is_control())
+                })
+            {
                 return Err(crate::error::BridgeError::invalid_input(
-                    "memory record needs id and namespace",
+                    "memory tags must be at most 32 non-blank tags of at most 64 chars",
                 ));
             }
-            self.records.insert((record.namespace.clone(), record.id.clone()), record);
+            let key = (record.namespace.clone(), record.id.clone());
+            if !self.records.contains_key(&key) && self.records.len() >= MAX_RECORDS {
+                return Err(crate::error::BridgeError::invalid_input(
+                    "in-memory store is full; use a real MemoryStore for more records",
+                ));
+            }
+            self.records.insert(key, record);
             Ok(())
         }
         fn get(&self, namespace: &str, id: &str) -> BridgeResult<Option<MemoryRecord>> {
+            validate_key("namespace", namespace)?;
+            validate_key("id", id)?;
             Ok(self.records.get(&(namespace.to_string(), id.to_string())).cloned())
         }
         fn search(&self, query: &MemoryQuery) -> BridgeResult<Vec<MemoryRecord>> {
+            validate_key("namespace", &query.namespace)?;
             let needle = query.text.to_lowercase();
             let mut hits: Vec<_> = self
                 .records
@@ -131,15 +177,18 @@ pub mod inmemory {
                 .cloned()
                 .collect();
             hits.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(a.id.cmp(&b.id)));
-            hits.truncate(query.limit);
+            hits.truncate(query.limit.min(MAX_SEARCH_LIMIT));
             Ok(hits)
         }
         fn delete(&mut self, namespace: &str, id: &str) -> BridgeResult<bool> {
+            validate_key("namespace", namespace)?;
+            validate_key("id", id)?;
             Ok(self.records.remove(&(namespace.to_string(), id.to_string())).is_some())
         }
     }
 
-    /// Minimal synchronous event bus.
+    /// Minimal synchronous event bus. `published` keeps only the
+    /// newest [`super::MAX_REFERENCE_EVENTS`] events.
     #[derive(Default)]
     pub struct EventBus {
         subscribers: Vec<Box<dyn FnMut(&KernelEvent) + Send>>,
@@ -155,7 +204,7 @@ pub mod inmemory {
             for sub in &mut self.subscribers {
                 sub(&event);
             }
-            self.published.push(event);
+            super::push_bounded(&mut self.published, event);
         }
     }
 

@@ -133,6 +133,30 @@ pub fn classify_scanner_error(err: &str) -> ScannerFailure {
         Some(err.chars().take(300).collect())
     };
     use CauseCategory as C;
+    // Wave 21: validation failures are config particles, never
+    // retryable network/DNS failures. An invalid IP literal
+    // (256.256.256.256) used to read as "DNS failed, retry".
+    if lower.contains("invalid ip literal") || lower.contains("bad address")
+        || lower.contains("not an ip literal")
+    {
+        return classified("SCANNER_BAD_ADDRESS_INVALID", C::Config, false, Outcome::Failed, detail);
+    }
+    if lower.contains("invalid host") || lower.contains("invalid tls server name")
+        || lower.contains("invalid url") || lower.contains("host is required")
+    {
+        return classified("SCANNER_HOSTNAME_INVALID", C::Config, false, Outcome::Failed, detail);
+    }
+    // Verified-TLS failures (self-signed / unknown issuer / expired
+    // chain at the rustls layer): the certificate is the cause,
+    // not the network, and retrying unchanged cannot help.
+    if lower.contains("invalid peer certificate") || lower.contains("unknownissuer")
+        || lower.contains("unknown issuer") || lower.contains("certificate verify failed")
+        || lower.contains("self-signed") || lower.contains("self signed")
+    {
+        return classified(
+            "SCANNER_TLS_CERT_UNVERIFIED_INVALID", C::Config, false, Outcome::Refused, detail,
+        );
+    }
     if lower.contains("no addresses") {
         return classified("SCANNER_DNS_NO_ADDRESSES", C::Mapping, false, Outcome::Refused, detail);
     }
@@ -453,6 +477,12 @@ mod tests {
              "SCANNER_PORTSCAN_INVALID_CONFIG", false),
             ("cidr 10.0.0.0/8: expands to 16777216 addresses, cap is 1024",
              "SCANNER_CIDR_INVALID_CONFIG", false),
+            // Wave 21: invalid IP is config, not retryable DNS.
+            ("invalid IP literal \"256.256.256.256\": dotted numeric address is not a valid IPv4 address",
+             "SCANNER_BAD_ADDRESS_INVALID", false),
+            ("invalid host \"bad host\"", "SCANNER_HOSTNAME_INVALID", false),
+            ("https read: invalid peer certificate: UnknownIssuer",
+             "SCANNER_TLS_CERT_UNVERIFIED_INVALID", false),
         ];
         for (err, code, retryable) in cases {
             let f = classify_scanner_error(err);

@@ -45,33 +45,52 @@ struct BoxHeader {
 }
 
 fn read_box(data: &[u8], offset: usize, limit: usize) -> EResult<Option<BoxHeader>> {
-    if offset + 8 > limit || offset + 8 > data.len() {
-        return Ok(None);
+    // `limit` is the end of the parent box (or of the file at top
+    // level); a child may never claim bytes past it.
+    let limit = limit.min(data.len());
+    match offset.checked_add(8) {
+        Some(header_end) if header_end <= limit => {}
+        _ => return Ok(None),
     }
     let size32 = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
     let kind: [u8; 4] = data[offset + 4..offset + 8].try_into().unwrap();
     let (header, size) = if size32 == 1 {
-        if offset + 16 > data.len() {
+        if offset + 16 > limit {
             return Err(err("truncated 64-bit box size"));
         }
         let size64 = u64::from_be_bytes(data[offset + 8..offset + 16].try_into().unwrap());
-        (16usize, size64 as usize)
+        let size = usize::try_from(size64).map_err(|_| {
+            err(format!(
+                "box {} claims an unrepresentable size of {size64} bytes",
+                String::from_utf8_lossy(&kind)
+            ))
+        })?;
+        (16usize, size)
     } else if size32 == 0 {
         (8usize, limit - offset) // box extends to end of parent
     } else {
         (8usize, size32)
     };
-    if size < header || offset + size > limit.max(data.len()).min(data.len()) && offset + size > data.len() {
-        // A box claiming more than the file holds is corrupt/truncated.
-        if offset + size > data.len() {
-            return Err(err(format!(
-                "box {} claims {} bytes past end of file (truncated?)",
-                String::from_utf8_lossy(&kind),
-                offset + size - data.len()
-            )));
-        }
+    if size < header {
+        return Err(err(format!(
+            "box {} claims {size} bytes, smaller than its {header}-byte header (corrupt?)",
+            String::from_utf8_lossy(&kind)
+        )));
     }
-    Ok(Some(BoxHeader { kind, start: offset + header, end: offset + size }))
+    let end = offset.checked_add(size).ok_or_else(|| {
+        err(format!(
+            "box {} claims {size} bytes, overflowing the file offset (corrupt?)",
+            String::from_utf8_lossy(&kind)
+        ))
+    })?;
+    if end > limit {
+        return Err(err(format!(
+            "box {} claims {} bytes past end of its parent/file (truncated?)",
+            String::from_utf8_lossy(&kind),
+            end - limit
+        )));
+    }
+    Ok(Some(BoxHeader { kind, start: offset + header, end }))
 }
 
 fn fourcc(bytes: &[u8]) -> String {
@@ -90,12 +109,18 @@ fn walk(
         return Err(err("box nesting too deep"));
     }
     let mut offset = start;
+    if end > start && end - start < 8 {
+        return Err(err("truncated box header"));
+    }
     while offset + 8 <= end {
         let Some(b) = read_box(data, offset, end)? else { break };
         let payload = &data[b.start..b.end.min(data.len())];
         match &b.kind {
             b"ftyp" | b"styp" => {
-                if payload.len() >= 8 {
+                if payload.len() < 8 || (payload.len() - 8) % 4 != 0 {
+                    return Err(err("malformed ftyp/styp brand list"));
+                }
+                if probe.major_brand.is_none() {
                     probe.major_brand = Some(fourcc(&payload[0..4]));
                     probe.compatible_brands = payload[8..]
                         .chunks_exact(4)
@@ -104,20 +129,27 @@ fn walk(
                 }
             }
             b"mvhd" if payload.len() >= 20 => {
+                // Version decides the field offsets; a truncated
+                // v1 or an unknown version must not be misread
+                // with v0 offsets.
                 let version = payload[0];
-                let (timescale, duration) = if version == 1 && payload.len() >= 32 {
-                    (
+                let fields = if version == 1 && payload.len() >= 32 {
+                    Some((
                         u32::from_be_bytes(payload[20..24].try_into().unwrap()),
                         u64::from_be_bytes(payload[24..32].try_into().unwrap()),
-                    )
-                } else {
-                    (
+                    ))
+                } else if version == 0 {
+                    Some((
                         u32::from_be_bytes(payload[12..16].try_into().unwrap()),
                         u32::from_be_bytes(payload[16..20].try_into().unwrap()) as u64,
-                    )
+                    ))
+                } else {
+                    None
                 };
-                if timescale > 0 {
-                    probe.duration_s = Some(duration as f64 / timescale as f64);
+                if let Some((timescale, duration)) = fields {
+                    if timescale > 0 && probe.duration_s.is_none() {
+                        probe.duration_s = Some(duration as f64 / timescale as f64);
+                    }
                 }
             }
             b"trak" => {
@@ -132,7 +164,10 @@ fn walk(
                     probe.tracks.push(t);
                 }
             }
-            b"tkhd" if payload.len() >= 8 => {
+            b"tkhd"
+                if payload.len() >= 92
+                    && (payload[0] == 0 || (payload[0] == 1 && payload.len() >= 104)) =>
+            {
                 // Width/height are the last 8 bytes, 16.16 fixed point.
                 let w = u32::from_be_bytes(payload[payload.len() - 8..payload.len() - 4].try_into().unwrap());
                 let h = u32::from_be_bytes(payload[payload.len() - 4..].try_into().unwrap());
@@ -145,7 +180,7 @@ fn walk(
                     }
                 }
             }
-            b"hdlr" if payload.len() >= 12 => {
+            b"hdlr" if payload.len() >= 24 => {
                 let handler = fourcc(&payload[8..12]);
                 if let Some(t) = track.as_mut() {
                     t.kind = match handler.as_str() {
@@ -157,9 +192,17 @@ fn walk(
                 }
             }
             b"stsd" if payload.len() >= 16 => {
-                // version/flags(4) + entry_count(4) + entry size(4) + format(4)
-                if let Some(t) = track.as_mut() {
-                    t.codec = Some(fourcc(&payload[12..16]));
+                // version/flags(4) + entry_count(4) + entry size(4) + format(4);
+                // a zero entry count or an entry claiming bytes past
+                // the box must not invent a codec.
+                let entry_count =
+                    u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                let entry_size =
+                    u32::from_be_bytes(payload[8..12].try_into().unwrap()) as usize;
+                if entry_count >= 1 && entry_size >= 16 && 8 + entry_size <= payload.len() {
+                    if let Some(t) = track.as_mut() {
+                        t.codec = Some(fourcc(&payload[12..16]));
+                    }
                 }
             }
             b"moov" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf" => {
@@ -171,6 +214,9 @@ fn walk(
             break;
         }
         offset = b.end;
+    }
+    if offset < end {
+        return Err(err("trailing bytes shorter than a box header (corrupt?)"));
     }
     Ok(())
 }
@@ -213,7 +259,7 @@ pub fn probe_mp4(data: &[u8]) -> EResult<ContainerProbe> {
         tracks: vec![],
         faststart: match (moov_at, mdat_at) {
             (Some(moov), Some(mdat)) => Some(moov < mdat),
-            (Some(_), None) => Some(true),
+            // No mdat: streamability is unproven, not true.
             _ => None,
         },
         limits: "native subset: brands/duration/track kind/size/codec fourcc only; \
@@ -228,40 +274,80 @@ pub fn probe_mp4(data: &[u8]) -> EResult<ContainerProbe> {
 /// Header dimensions for PNG/JPEG/GIF without decoding pixels.
 /// Returns (format, width, height).
 pub fn probe_image_header(data: &[u8]) -> EResult<(String, u32, u32)> {
-    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) && data.len() >= 24 {
+    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        // First chunk must be a 13-byte IHDR; anything else means
+        // bytes 16..24 are not width/height at all.
+        if data.len() < 24
+            || data[8..12] != 13u32.to_be_bytes()
+            || &data[12..16] != b"IHDR"
+        {
+            return Err(err("PNG without a leading IHDR chunk"));
+        }
         let w = u32::from_be_bytes(data[16..20].try_into().unwrap());
         let h = u32::from_be_bytes(data[20..24].try_into().unwrap());
+        if w == 0 || h == 0 {
+            return Err(err("PNG with zero dimensions"));
+        }
         return Ok(("png".into(), w, h));
     }
-    if data.starts_with(b"GIF8") && data.len() >= 10 {
+    if data.starts_with(b"GIF8") {
+        if data.len() < 10 || (&data[0..6] != b"GIF87a" && &data[0..6] != b"GIF89a") {
+            return Err(err("not a GIF87a/GIF89a header"));
+        }
         let w = u16::from_le_bytes(data[6..8].try_into().unwrap()) as u32;
         let h = u16::from_le_bytes(data[8..10].try_into().unwrap()) as u32;
+        if w == 0 || h == 0 {
+            return Err(err("GIF with zero dimensions"));
+        }
         return Ok(("gif".into(), w, h));
     }
     if data.starts_with(&[0xFF, 0xD8]) {
         // Walk JPEG markers to a Start-Of-Frame segment.
         let mut i = 2usize;
-        while i + 4 <= data.len() {
+        while i + 2 <= data.len() {
             if data[i] != 0xFF {
                 return Err(err("corrupt JPEG marker stream"));
             }
-            let marker = data[i + 1];
+            // Fill bytes: repeated FF before the marker code.
+            let mut j = i + 1;
+            while j < data.len() && data[j] == 0xFF {
+                j += 1;
+            }
+            if j >= data.len() {
+                break;
+            }
+            let marker = data[j];
             if marker == 0xD9 || marker == 0xDA {
                 break;
             }
-            let len = u16::from_be_bytes(data[i + 2..i + 4].try_into().unwrap()) as usize;
-            if len < 2 || i + 2 + len > data.len() {
+            // Standalone markers carry no length field: TEM and
+            // RST0..RST7 (and a repeated SOI).
+            if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                i = j + 1;
+                continue;
+            }
+            if marker == 0x00 {
+                return Err(err("corrupt JPEG marker stream"));
+            }
+            if j + 3 > data.len() {
+                return Err(err("truncated JPEG segment"));
+            }
+            let len = u16::from_be_bytes(data[j + 1..j + 3].try_into().unwrap()) as usize;
+            if len < 2 || j + 1 + len > data.len() {
                 return Err(err("truncated JPEG segment"));
             }
             if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
                 if len < 7 {
                     return Err(err("short JPEG SOF segment"));
                 }
-                let h = u16::from_be_bytes(data[i + 5..i + 7].try_into().unwrap()) as u32;
-                let w = u16::from_be_bytes(data[i + 7..i + 9].try_into().unwrap()) as u32;
+                let h = u16::from_be_bytes(data[j + 4..j + 6].try_into().unwrap()) as u32;
+                let w = u16::from_be_bytes(data[j + 6..j + 8].try_into().unwrap()) as u32;
+                if w == 0 || h == 0 {
+                    return Err(err("JPEG SOF with zero dimensions"));
+                }
                 return Ok(("jpeg".into(), w, h));
             }
-            i += 2 + len;
+            i = j + 1 + len;
         }
         return Err(err("no JPEG SOF marker found"));
     }
@@ -289,9 +375,11 @@ mod tests {
         tkhd[88..92].copy_from_slice(&(360u32 << 16).to_be_bytes());
         let mut hdlr = vec![0u8; 24];
         hdlr[8..12].copy_from_slice(b"vide");
-        let mut stsd = vec![0u8; 8];
-        stsd.extend_from_slice(&16u32.to_be_bytes());
+        let mut stsd = vec![0u8; 4];
+        stsd.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+        stsd.extend_from_slice(&16u32.to_be_bytes()); // entry size
         stsd.extend_from_slice(b"avc1");
+        stsd.extend_from_slice(&[0u8; 8]); // rest of the 16-byte entry
         let trak = bx(b"trak", &[
             bx(b"tkhd", &tkhd),
             bx(b"mdia", &[bx(b"hdlr", &hdlr), bx(b"minf", &bx(b"stbl", &bx(b"stsd", &stsd)))].concat()),
@@ -309,6 +397,39 @@ mod tests {
         assert_eq!(probe.tracks[0].codec.as_deref(), Some("avc1"));
         assert_eq!((probe.tracks[0].width, probe.tracks[0].height), (Some(640), Some(360)));
         assert!(probe_mp4(b"not a container at all.....").is_err());
+    }
+
+    #[test]
+    fn mp4_probe_rejects_malformed_box_sizes_without_panicking() {
+        let ftyp = bx(b"ftyp", b"isom\x00\x00\x02\x00isomiso2");
+        // Box size smaller than its own 8-byte header.
+        let mut tiny = ftyp.clone();
+        tiny.extend_from_slice(&4u32.to_be_bytes());
+        tiny.extend_from_slice(b"free");
+        tiny.extend_from_slice(&[0u8; 16]);
+        assert!(probe_mp4(&tiny).is_err(), "size < header must be an error");
+        // 64-bit largesize smaller than the 16-byte header.
+        let mut tiny64 = ftyp.clone();
+        tiny64.extend_from_slice(&1u32.to_be_bytes());
+        tiny64.extend_from_slice(b"free");
+        tiny64.extend_from_slice(&8u64.to_be_bytes());
+        tiny64.extend_from_slice(&[0u8; 16]);
+        assert!(probe_mp4(&tiny64).is_err(), "largesize < header must be an error");
+        // 64-bit largesize so large the end offset would overflow.
+        let mut huge = ftyp.clone();
+        huge.extend_from_slice(&1u32.to_be_bytes());
+        huge.extend_from_slice(b"free");
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        huge.extend_from_slice(&[0u8; 16]);
+        assert!(probe_mp4(&huge).is_err(), "overflowing largesize must be an error");
+        // Child box claiming bytes past its parent (but inside the file).
+        let mut child = 100u32.to_be_bytes().to_vec();
+        child.extend_from_slice(b"mvhd");
+        child.extend_from_slice(&[0u8; 20]);
+        let mut nested = ftyp;
+        nested.extend_from_slice(&bx(b"moov", &child));
+        nested.extend_from_slice(&[0u8; 100]);
+        assert!(probe_mp4(&nested).is_err(), "child past parent must be an error");
     }
 
     #[test]

@@ -68,11 +68,77 @@ impl Default for BrowserOptions {
 }
 
 fn is_absolute_path(p: &str) -> bool {
-    p.starts_with('/')
-        || (p.len() > 2
-            && p.as_bytes()[1] == b':'
-            && (p.as_bytes()[2] == b'\\' || p.as_bytes()[2] == b'/')
-            && p.as_bytes()[0].is_ascii_alphabetic())
+    // A trusted path carries no padding or control characters
+    // (a newline smuggles a second command into log/launch seams).
+    if p.trim() != p || p.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if p.starts_with('/') {
+        return true;
+    }
+    // Windows drive-absolute: C:\... or C:/...
+    if p.len() > 2
+        && p.as_bytes()[0].is_ascii_alphabetic()
+        && p.as_bytes()[1] == b':'
+        && (p.as_bytes()[2] == b'\\' || p.as_bytes()[2] == b'/')
+    {
+        return true;
+    }
+    // Windows UNC: \\server\share\... (both parts required).
+    if let Some(rest) = p.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\');
+        return matches!(
+            (parts.next(), parts.next()),
+            (Some(server), Some(share)) if !server.is_empty() && !share.is_empty()
+        );
+    }
+    false
+}
+
+/// Selector slot caps, enforced identically at validation and
+/// after [`merge_options`] (two individually valid maps can merge
+/// past every one of these).
+pub const MAX_SELECTOR_KEYS: usize = 64;
+pub const MAX_SELECTOR_KEY_LEN: usize = 64;
+pub const MAX_SELECTORS_BYTES: usize = 8_192;
+
+/// Bounded, prototype-free slot map: config is untrusted input
+/// and must not smuggle keys past a later JS merge. Prototype
+/// keys are refused at any nesting depth: a nested
+/// `{"send":{"__proto__":...}}` smuggles just as well past a
+/// later JS merge as a top-level one.
+fn selectors_within_caps(selectors: &serde_json::Value) -> bool {
+    fn has_prototype_key(value: &serde_json::Value, depth: usize, budget: &mut usize) -> bool {
+        if depth > 8 || *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        match value {
+            serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+                matches!(k.as_str(), "__proto__" | "constructor" | "prototype")
+                    || has_prototype_key(v, depth + 1, budget)
+            }),
+            serde_json::Value::Array(items) => {
+                items.iter().any(|v| has_prototype_key(v, depth + 1, budget))
+            }
+            _ => false,
+        }
+    }
+    let Some(map) = selectors.as_object() else {
+        return false;
+    };
+    // Cheap shape checks first; the serialized-size check (which
+    // allocates) runs last, and the prototype walk is node-
+    // budgeted so a directly constructed huge value cannot make
+    // the check itself unbounded. A value inside the byte cap
+    // cannot hold more nodes than this budget.
+    let mut budget = MAX_SELECTORS_BYTES;
+    map.len() <= MAX_SELECTOR_KEYS
+        && map
+            .keys()
+            .all(|k| !k.is_empty() && k.len() <= MAX_SELECTOR_KEY_LEN)
+        && !has_prototype_key(selectors, 0, &mut budget)
+        && selectors.to_string().len() <= MAX_SELECTORS_BYTES
 }
 
 /// Validate one site's options object. Values are never echoed in
@@ -105,7 +171,7 @@ pub fn validate_browser_options(
     }
     let mut out = BrowserOptions::default();
     if let Some(selectors) = obj.get("selectors") {
-        if !selectors.is_object() {
+        if !selectors_within_caps(selectors) {
             return Err("INVALID_SELECTORS".into());
         }
         out.selectors = Some(selectors.clone());
@@ -123,8 +189,18 @@ pub fn validate_browser_options(
         }
     }
     if let Some(path) = obj.get("executablePath") {
+        // A root or directory path ("/", "C:\\", "/usr/bin/",
+        // "\\server\\share\\") is absolute but is not a browser
+        // binary; refuse it here instead of at launch time.
+        let names_a_file = |p: &str| {
+            !p.ends_with(['/', '\\'])
+                && p.rsplit(['/', '\\']).next().is_some_and(|f| !f.is_empty())
+                && !(p.len() == 3 && p.as_bytes()[1] == b':')
+        };
         match path.as_str().filter(|p| !p.is_empty()) {
-            Some(p) if is_absolute_path(p) => out.executable_path = Some(p.to_string()),
+            Some(p) if is_absolute_path(p) && names_a_file(p) => {
+                out.executable_path = Some(p.to_string())
+            }
             _ => {
                 return Err("INVALID_BROWSER_EXECUTABLE: executablePath must be a non-empty \
                             absolute path to a trusted local browser binary (it overrides \
@@ -141,7 +217,15 @@ pub fn validate_browser_options(
         ("captchaWaitMs", 1_000, 900_000, &mut out.captcha_wait_ms),
     ] {
         if let Some(value) = obj.get(key) {
-            match value.as_i64().filter(|v| (min..=max).contains(v)) {
+            // JSON has one number type: 5000.0 / 5e3 are the same
+            // option as 5000 (JS parity), fractions are not.
+            let parsed = value.as_i64().or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|v| v.is_finite() && v.fract() == 0.0)
+                    .map(|v| v as i64)
+            });
+            match parsed.filter(|v| (min..=max).contains(v)) {
                 Some(v) => *slot = Some(v),
                 None => return Err("INVALID_BROWSER_OPTIONS".into()),
             }
@@ -189,6 +273,8 @@ pub fn parse_browser_config(
     if text.len() > 128_000 {
         return Err("BROWSER_CONFIG_TOO_LARGE".into());
     }
+    // Windows editors prepend a UTF-8 BOM; it is not content.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let parsed: serde_json::Value =
         serde_json::from_str(text).map_err(|_| "BROWSER_CONFIG_INVALID_JSON")?;
     let obj = parsed
@@ -226,6 +312,16 @@ pub fn parse_browser_config(
 /// Merge saved options under explicit overrides. `toolOptIns`
 /// merges by replacement, never union: an explicit override list
 /// (including empty) is the owner's whole decision for the site.
+///
+/// Selector caps are re-enforced on the merged result with the
+/// same bounds as validation ([`MAX_SELECTOR_KEYS`],
+/// [`MAX_SELECTOR_KEY_LEN`], [`MAX_SELECTORS_BYTES`], no
+/// prototype keys): two individually valid maps can merge past
+/// them, and directly constructed options may never have been
+/// validated at all. Fail-closed semantics: a merged selector
+/// map outside the caps is dropped whole (`None`, site defaults)
+/// rather than silently truncated to an arbitrary subset of
+/// slots.
 pub fn merge_options(saved: &BrowserOptions, overrides: &BrowserOptions, overrides_present: &[&str]) -> BrowserOptions {
     let mut merged = saved.clone();
     if overrides_present.contains(&"channel") {
@@ -256,18 +352,36 @@ pub fn merge_options(saved: &BrowserOptions, overrides: &BrowserOptions, overrid
         merged.tool_opt_ins = overrides.tool_opt_ins.clone();
     }
     if overrides_present.contains(&"selectors") {
-        // Shallow per-key selector merge, override wins per slot.
-        let mut base = merged
-            .selectors
-            .take()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        if let Some(extra) = overrides.selectors.as_ref().and_then(|v| v.as_object()) {
-            for (k, v) in extra {
-                base.insert(k.clone(), v.clone());
+        match &overrides.selectors {
+            // Explicit None clears, like every other option.
+            None => merged.selectors = None,
+            Some(serde_json::Value::Object(extra)) => {
+                // Shallow per-key selector merge, override wins per slot.
+                let mut base = merged
+                    .selectors
+                    .take()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                for (k, v) in extra {
+                    base.insert(k.clone(), v.clone());
+                }
+                merged.selectors = Some(serde_json::Value::Object(base));
             }
+            // Non-object override (validation rejects it upstream)
+            // replaces wholesale rather than resurrecting saved slots.
+            Some(other) => merged.selectors = Some(other.clone()),
         }
-        merged.selectors = Some(serde_json::Value::Object(base));
+    }
+    // Caps hold for the merged result, not just each input: drop
+    // an out-of-caps map whole (fail closed, see doc comment).
+    // This also covers a saved map that was never validated and
+    // no selector override was present.
+    if merged
+        .selectors
+        .as_ref()
+        .is_some_and(|s| !selectors_within_caps(s))
+    {
+        merged.selectors = None;
     }
     merged
 }
@@ -302,26 +416,50 @@ pub fn effective_browser(options: &BrowserOptions) -> EffectiveBrowser {
             .map(str::to_string)
             .collect();
         let base = segments.last().cloned().unwrap_or_default();
+        // Playwright installs are chromium-<revision>; a plain
+        // "chromium-tools" directory is somebody's own build.
         let bundled = segments.iter().any(|s| {
             s == "ms-playwright"
-                || s.starts_with("chromium-")
+                || s.strip_prefix("chromium-")
+                    .is_some_and(|rev| !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()))
                 || s == "headless_shell"
                 || s == "chrome-headless-shell"
-        }) || matches!(base.as_str(), "chromium" | "chromium.exe" | "headless_shell" | "headless_shell.exe");
+        }) || matches!(
+            base.as_str(),
+            "chromium"
+                | "chromium.exe"
+                | "headless_shell"
+                | "headless_shell.exe"
+                | "chrome-headless-shell"
+                | "chrome-headless-shell.exe"
+        );
+        // Exact known binary names only: a lookalike such as
+        // msedge-malware.exe must not inherit Edge's guidance.
         let wrapper = if bundled {
             None
         } else if configured == Some("msedge")
-            && (base.starts_with("msedge")
-                || base.starts_with("microsoft-edge")
-                || base.starts_with("microsoft edge")
-                || segments.iter().any(|s| s == "microsoft edge"))
+            && (matches!(
+                base.as_str(),
+                "msedge"
+                    | "msedge.exe"
+                    | "microsoft-edge"
+                    | "microsoft-edge.exe"
+                    | "microsoft edge"
+                    | "microsoft edge.exe"
+            ) || segments.iter().any(|s| s == "microsoft edge"))
         {
             Some("msedge")
         } else if configured == Some("chrome")
-            && (base.starts_with("google-chrome")
-                || base.starts_with("google chrome")
-                || base == "chrome"
-                || base == "chrome.exe")
+            && matches!(
+                base.as_str(),
+                "google-chrome"
+                    | "google-chrome.exe"
+                    | "google-chrome-stable"
+                    | "google chrome"
+                    | "google chrome.exe"
+                    | "chrome"
+                    | "chrome.exe"
+            )
         {
             Some("chrome")
         } else {
@@ -372,7 +510,11 @@ pub fn config_dirs(
     multiverse_env: Option<&str>,
     home: &str,
 ) -> Result<(PathBuf, Vec<PathBuf>), String> {
-    let pinned = maxrouter_env.filter(|v| !v.is_empty()).or_else(|| multiverse_env.filter(|v| !v.is_empty()));
+    // Whitespace-only env values are unset, not a relative path.
+    let pinned = maxrouter_env
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| multiverse_env.map(str::trim).filter(|v| !v.is_empty()));
     if let Some(dir) = pinned {
         if !is_absolute_path(dir) {
             return Err("MAXROUTER_CONFIG_DIR/MULTIVERSE_CONFIG_DIR must be absolute".into());
@@ -470,5 +612,137 @@ mod wave17_tests {
         let eff = effective_browser(&edge);
         assert_eq!(eff.browser_class, "msedge");
         assert!(eff.channel_overridden);
+    }
+
+    #[test]
+    fn config_path_merge_and_classification_regressions() {
+        // Windows UNC paths are absolute; control characters and
+        // padded paths are not trusted executable paths.
+        assert!(validate_browser_options(
+            "gemma",
+            &serde_json::json!({"executablePath": r"\\server\share\chrome.exe"})
+        )
+        .is_ok());
+        for bad in ["/usr/bin/chrome\n--evil", " /usr/bin/chrome ", "/usr/bin/chro\u{0}me"] {
+            assert!(
+                validate_browser_options(
+                    "gemma",
+                    &serde_json::json!({"executablePath": bad})
+                )
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+        // Integral JSON numbers written as 5000.0 stay valid.
+        let ok = validate_browser_options(
+            "gemma",
+            &serde_json::json!({"timeoutMs": 5000.0}),
+        )
+        .unwrap();
+        assert_eq!(ok.timeout_ms, Some(5000));
+        // Prototype keys / unbounded selector maps fail closed.
+        assert!(validate_browser_options(
+            "gemma",
+            &serde_json::json!({"selectors": {"__proto__": "x"}})
+        )
+        .is_err());
+        // A BOM from a Windows editor must not break the file.
+        assert!(parse_browser_config(
+            "\u{feff}{\"sites\":{\"duckai\":{\"channel\":\"chrome\"}}}",
+            true
+        )
+        .is_ok());
+        // Explicit selector override of None clears, like every
+        // other option; it must not resurrect an empty map.
+        let saved = validate_browser_options(
+            "gemma",
+            &serde_json::json!({"selectors": {"send": "#send"}}),
+        )
+        .unwrap();
+        let merged = merge_options(&saved, &BrowserOptions::default(), &["selectors"]);
+        assert_eq!(merged.selectors, None);
+        // Lookalike names are not the real browser / bundled build.
+        let lookalike = validate_browser_options(
+            "gemma",
+            &serde_json::json!({"channel": "msedge", "executablePath": "/opt/msedge-malware.exe"}),
+        )
+        .unwrap();
+        assert_eq!(effective_browser(&lookalike).browser_class, "custom-executable");
+        let tools = validate_browser_options(
+            "gemma",
+            &serde_json::json!({"executablePath": "/opt/chromium-tools/chrome"}),
+        )
+        .unwrap();
+        assert_eq!(effective_browser(&tools).browser_class, "custom-executable");
+        let shell = validate_browser_options(
+            "gemma",
+            &serde_json::json!({"executablePath": r"C:\cache\chrome-headless-shell.exe"}),
+        )
+        .unwrap();
+        assert_eq!(effective_browser(&shell).browser_class, "bundled-chromium");
+        // Whitespace-only env dirs are unset, not a relative path.
+        let (write, _) = config_dirs(Some("  "), None, "/home/owner").unwrap();
+        assert!(write.ends_with(".config/maxrouter"));
+    }
+
+    #[test]
+    fn merge_options_selector_caps_hold_for_merged_result() {
+        let options_with = |selectors: serde_json::Value| BrowserOptions {
+            selectors: Some(selectors),
+            ..BrowserOptions::default()
+        };
+        let slots = |prefix: &str, n: usize, value: &str| {
+            let mut map = serde_json::Map::new();
+            for i in 0..n {
+                map.insert(format!("{prefix}{i}"), serde_json::json!(value));
+            }
+            serde_json::Value::Object(map)
+        };
+        // Two individually valid 64-key maps merge to 128 keys:
+        // past the cap, so the map is dropped whole (fail closed),
+        // never silently truncated to an arbitrary subset.
+        let saved = options_with(slots("a", MAX_SELECTOR_KEYS, "#x"));
+        let overrides = options_with(slots("b", MAX_SELECTOR_KEYS, "#y"));
+        assert!(validate_browser_options(
+            "gemma",
+            &serde_json::json!({"selectors": saved.selectors.clone().unwrap()})
+        )
+        .is_ok());
+        let merged = merge_options(&saved, &overrides, &["selectors"]);
+        assert_eq!(merged.selectors, None);
+        // Same for the serialized-byte cap: each side fits alone,
+        // the merged map does not.
+        let big = "x".repeat(4_100);
+        let saved = options_with(serde_json::json!({"send": big}));
+        let overrides = options_with(serde_json::json!({"input": "y".repeat(4_100)}));
+        let merged = merge_options(&saved, &overrides, &["selectors"]);
+        assert_eq!(merged.selectors, None);
+        // Unvalidated inputs (direct construction): prototype
+        // keys, over-long keys and non-object selectors never
+        // survive a merge, even with no selector override present.
+        let long_key = {
+            let mut map = serde_json::Map::new();
+            map.insert("k".repeat(MAX_SELECTOR_KEY_LEN + 1), serde_json::json!("#x"));
+            serde_json::Value::Object(map)
+        };
+        for bad in [
+            serde_json::json!({"__proto__": "x"}),
+            serde_json::json!({"send": {"constructor": "x"}}),
+            long_key,
+            serde_json::json!(["#send"]),
+            slots("a", MAX_SELECTOR_KEYS + 1, "#x"),
+        ] {
+            let merged = merge_options(&options_with(bad), &BrowserOptions::default(), &[]);
+            assert_eq!(merged.selectors, None);
+        }
+        // A merge inside the caps still merges per slot, override
+        // winning, exactly as before.
+        let saved = options_with(serde_json::json!({"send": "#old", "input": "#in"}));
+        let overrides = options_with(serde_json::json!({"send": "#new"}));
+        let merged = merge_options(&saved, &overrides, &["selectors"]);
+        assert_eq!(
+            merged.selectors,
+            Some(serde_json::json!({"send": "#new", "input": "#in"}))
+        );
     }
 }

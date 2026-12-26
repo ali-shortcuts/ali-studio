@@ -117,7 +117,24 @@ const STATE_PROPERTIES: &[&str] = &[
 ];
 
 fn cap(s: &str, max: usize) -> String {
-    let s = s.trim();
+    // Page text must not inject lines/control sequences into the
+    // text tree or logs that quote it.
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            // Controls and bidi/format characters: page text must
+            // not spoof the text tree's reading order either.
+            if c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}' | '\u{feff}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let s = cleaned.trim();
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -126,7 +143,34 @@ fn cap(s: &str, max: usize) -> String {
 }
 
 fn ax_value(node: &serde_json::Value, key: &str) -> String {
-    node[key]["value"].as_str().unwrap_or("").to_string()
+    // AX values are not always strings: slider/spinbutton values
+    // arrive as numbers and some names as booleans.
+    match &node[key]["value"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A field name that marks its value as a secret. Short words
+/// (pin/otp) match whole tokens only, so "footprint" or
+/// "shipping" values stay visible.
+fn sensitive_name(name_lower: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "password", "passcode", "passphrase", "one-time", "one time", "totp",
+        "secret", "api key", "api-key", "apikey", "token", "credential",
+        "verification code", "security code", "confirmation code",
+        "auth code", "cvv", "cvc", "card number", "credit card",
+        "private key", "seed phrase", "access key", "bearer",
+        "session cookie", "recovery code", "backup code",
+    ];
+    if PHRASES.iter().any(|p| name_lower.contains(p)) {
+        return true;
+    }
+    name_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| matches!(token, "pin" | "otp"))
 }
 
 struct RawNode {
@@ -146,42 +190,64 @@ const MAX_AX_CHILDREN: usize = 2_000;
 const MAX_AX_DEPTH: u32 = 128;
 const MAX_SNAPSHOT_NODES: usize = 5_000;
 
-fn parse_raw(result: &serde_json::Value) -> HashMap<String, RawNode> {
+/// Parsed tree plus input order (deterministic root choice) and
+/// whether anything had to be dropped to stay inside the bounds.
+fn parse_raw(result: &serde_json::Value) -> (HashMap<String, RawNode>, Vec<String>, bool) {
     let mut map = HashMap::new();
-    let Some(nodes) = result["nodes"].as_array() else { return map };
+    let mut order = Vec::new();
+    let mut truncated = false;
+    let Some(nodes) = result["nodes"].as_array() else {
+        return (map, order, truncated);
+    };
+    if nodes.len() > MAX_AX_NODES {
+        truncated = true;
+    }
     for node in nodes.iter().take(MAX_AX_NODES) {
-        let Some(id) = node["nodeId"].as_str() else { continue };
+        let Some(id) = node["nodeId"].as_str() else {
+            truncated = true;
+            continue;
+        };
         if id.len() > 128 || map.contains_key(id) {
             // Duplicate node ids are ambiguous tree evidence:
             // keep the first, never silently overwrite.
+            truncated = true;
             continue;
         }
         let role = cap(&ax_value(node, "role"), 64);
-        let name = cap(&ax_value(node, "name"), 200);
+        let raw_name = ax_value(node, "name");
+        let name = cap(&raw_name, 200);
         let raw_value = ax_value(node, "value");
-        // Never surface a password field's value.
-        let name_lower = name.to_lowercase();
-        let sensitive_name = [
-            "password", "passcode", "one-time", "otp", "totp", "secret",
-            "api key", "api-key", "token", "credential", "verification code",
-        ]
-        .iter()
-        .any(|word| name_lower.contains(word));
+        // Never surface a password field's value. Sensitivity is
+        // judged on the FULL name: capping first would let a long
+        // label push "password" past the cap and leak the value.
         let value = if raw_value.is_empty() {
             None
-        } else if sensitive_name || role == "password" {
+        } else if sensitive_name(&raw_name.to_lowercase()) || role == "password" {
             Some("[redacted]".to_string())
         } else {
             Some(cap(&raw_value, 200))
         };
         let mut states = Vec::new();
         if let Some(props) = node["properties"].as_array() {
+            if props.len() > 64 {
+                truncated = true;
+            }
             for prop in props.iter().take(64) {
                 let pname = prop["name"].as_str().unwrap_or("");
-                if STATE_PROPERTIES.contains(&pname)
-                    && prop["value"]["value"].as_bool() == Some(true)
-                {
-                    states.push(pname.to_string());
+                if !STATE_PROPERTIES.contains(&pname) {
+                    continue;
+                }
+                // CDP sends checked/pressed as tristate strings
+                // ("true"/"false"/"mixed"), the rest as booleans.
+                match &prop["value"]["value"] {
+                    serde_json::Value::Bool(true) => states.push(pname.to_string()),
+                    serde_json::Value::String(s) if s == "true" => {
+                        states.push(pname.to_string())
+                    }
+                    serde_json::Value::String(s) if s == "mixed" => {
+                        states.push(format!("{pname}-mixed"))
+                    }
+                    _ => {}
                 }
             }
         }
@@ -190,12 +256,16 @@ fn parse_raw(result: &serde_json::Value) -> HashMap<String, RawNode> {
         let child_ids = node["childIds"]
             .as_array()
             .map(|a| {
+                if a.len() > MAX_AX_CHILDREN {
+                    truncated = true;
+                }
                 a.iter()
                     .take(MAX_AX_CHILDREN)
                     .filter_map(|c| c.as_str().filter(|id| id.len() <= 128).map(str::to_string))
                     .collect()
             })
             .unwrap_or_default();
+        order.push(id.to_string());
         map.insert(
             id.to_string(),
             RawNode {
@@ -209,7 +279,7 @@ fn parse_raw(result: &serde_json::Value) -> HashMap<String, RawNode> {
             },
         );
     }
-    map
+    (map, order, truncated)
 }
 
 fn keep(mode: SnapshotMode, node: &RawNode) -> bool {
@@ -227,7 +297,7 @@ fn keep(mode: SnapshotMode, node: &RawNode) -> bool {
 
 /// FNV-1a over the url and every kept node's signature: same page,
 /// same tree ⇒ same snapshot id and refs.
-fn snapshot_id(url: &str, nodes: &[SnapshotNode]) -> String {
+fn snapshot_id(url: &str, title: &str, mode: SnapshotMode, nodes: &[SnapshotNode]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for b in bytes {
@@ -235,17 +305,26 @@ fn snapshot_id(url: &str, nodes: &[SnapshotNode]) -> String {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    mix(url.as_bytes());
+    // Length-prefixed fields: page text containing separators
+    // cannot forge another tree's signature, and a value-only
+    // change (already redacted where sensitive) changes the id.
+    let mut field = |s: &str| {
+        mix(&(s.len() as u64).to_le_bytes());
+        mix(s.as_bytes());
+    };
+    field(url);
+    field(title);
+    field(match mode {
+        SnapshotMode::Interactive => "interactive",
+        SnapshotMode::Full => "full",
+    });
     for n in nodes {
-        mix(format!(
-            "|{}:{}:{}:{}:{}",
-            n.depth,
-            n.role,
-            n.name,
-            n.backend_node_id.unwrap_or(0),
-            n.states.join(",")
-        )
-        .as_bytes());
+        field(&n.depth.to_string());
+        field(&n.role);
+        field(&n.name);
+        field(n.value.as_deref().unwrap_or(""));
+        field(&n.backend_node_id.map(|v| v.to_string()).unwrap_or_default());
+        field(&n.states.join(","));
     }
     format!("snap-{hash:016x}")
 }
@@ -265,70 +344,105 @@ pub fn build_snapshot(
     let url = url_owned.as_str();
     let title_owned: String = title.chars().filter(|c| !c.is_control()).take(300).collect();
     let title = title_owned.as_str();
-    let raw_node_count = ax_result["nodes"].as_array().map(|a| a.len()).unwrap_or(0);
-    let raw = parse_raw(ax_result);
-    // Root = node that is nobody's child (the WebArea), else first.
+    let (raw, order, parse_truncated) = parse_raw(ax_result);
+    // Roots = nodes that are nobody's child, RootWebArea first,
+    // then input order. Frames produce extra orphan roots and a
+    // hostile tree may contain a detached cycle; every component
+    // is walked (deterministically) instead of silently dropped.
     let mut is_child: std::collections::HashSet<&str> = Default::default();
     for node in raw.values() {
         for c in &node.child_ids {
             is_child.insert(c.as_str());
         }
     }
-    let root_id = raw
+    let orphans: Vec<String> = order
         .iter()
-        .find(|(id, n)| !is_child.contains(id.as_str()) && n.role == "RootWebArea")
-        .or_else(|| raw.iter().find(|(id, _)| !is_child.contains(id.as_str())))
-        .map(|(id, _)| id.clone());
+        .filter(|id| !is_child.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let mut seeds: Vec<String> = orphans
+        .iter()
+        .filter(|id| raw.get(*id).is_some_and(|n| n.role == "RootWebArea"))
+        .cloned()
+        .collect();
+    seeds.extend(
+        orphans
+            .iter()
+            .filter(|id| !raw.get(*id).is_some_and(|n| n.role == "RootWebArea"))
+            .cloned(),
+    );
+    seeds.extend(order.iter().cloned());
 
-    let find_role = options.find_role.as_deref().map(str::to_lowercase);
-    let find_name = options.find_name.as_deref().map(str::to_lowercase);
+    // Empty/blank filters mean "no filter".
+    let find_role = options
+        .find_role
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let find_name = options
+        .find_name
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
     let max_nodes = options.max_nodes.min(MAX_SNAPSHOT_NODES);
     let mut nodes: Vec<SnapshotNode> = Vec::new();
-    let mut truncated = raw_node_count > MAX_AX_NODES;
+    let mut truncated = parse_truncated;
 
-    // Iterative DFS; depth counts kept ancestors only.
-    let mut stack: Vec<(String, u32)> = root_id.map(|id| vec![(id, 0)]).unwrap_or_default();
+    // Iterative DFS per component; depth counts kept ancestors only.
     let mut visited: std::collections::HashSet<String> = Default::default();
-    while let Some((id, depth)) = stack.pop() {
-        if !visited.insert(id.clone()) {
+    for seed in seeds {
+        if visited.contains(&seed) {
             continue;
         }
-        let Some(node) = raw.get(&id) else { continue };
-        let kept = keep(options.mode, node);
-        let child_depth = if kept { depth + 1 } else { depth };
-        if child_depth > MAX_AX_DEPTH {
-            truncated = true;
-        } else {
-            for child in node.child_ids.iter().rev() {
-                stack.push((child.clone(), child_depth));
-            }
-        }
-        if !kept {
-            continue;
-        }
-        if let Some(role) = &find_role {
-            if node.role.to_lowercase() != *role {
+        let mut queued: std::collections::HashSet<String> = [seed.clone()].into();
+        let mut stack: Vec<(String, u32)> = vec![(seed, 0)];
+        while let Some((id, depth)) = stack.pop() {
+            if !visited.insert(id.clone()) {
                 continue;
             }
-        }
-        if let Some(name) = &find_name {
-            if !node.name.to_lowercase().contains(name.as_str()) {
+            let Some(node) = raw.get(&id) else { continue };
+            let kept = keep(options.mode, node);
+            let child_depth = if kept { depth + 1 } else { depth };
+            if child_depth > MAX_AX_DEPTH {
+                truncated = true;
+            } else {
+                for child in node.child_ids.iter().rev() {
+                    if visited.contains(child) || !queued.insert(child.clone()) {
+                        // Shared/cyclic child reference: ambiguous
+                        // evidence, walked once and reported.
+                        truncated = true;
+                        continue;
+                    }
+                    stack.push((child.clone(), child_depth));
+                }
+            }
+            if !kept {
                 continue;
             }
+            if let Some(role) = &find_role {
+                if node.role.to_lowercase() != *role {
+                    continue;
+                }
+            }
+            if let Some(name) = &find_name {
+                if !node.name.to_lowercase().contains(name.as_str()) {
+                    continue;
+                }
+            }
+            if nodes.len() >= max_nodes {
+                truncated = true;
+                continue;
+            }
+            nodes.push(SnapshotNode {
+                ref_id: format!("e{}", nodes.len() + 1),
+                role: node.role.clone(),
+                name: node.name.clone(),
+                value: node.value.clone(),
+                states: node.states.clone(),
+                backend_node_id: node.backend_node_id,
+                depth,
+            });
         }
-        if nodes.len() >= max_nodes {
-            truncated = true;
-            continue;
-        }
-        nodes.push(SnapshotNode {
-            ref_id: format!("e{}", nodes.len() + 1),
-            role: node.role.clone(),
-            name: node.name.clone(),
-            value: node.value.clone(),
-            states: node.states.clone(),
-            backend_node_id: node.backend_node_id,
-            depth,
-        });
     }
 
     let mut text = String::new();
@@ -345,7 +459,7 @@ pub fn build_snapshot(
     }
 
     WebsiteSnapshot {
-        snapshot_id: snapshot_id(url, &nodes),
+        snapshot_id: snapshot_id(url, title, options.mode, &nodes),
         site: site.to_string(),
         url: url.to_string(),
         title: title.to_string(),
@@ -366,6 +480,8 @@ pub fn find_nodes<'a>(
     role: Option<&str>,
     name: Option<&str>,
 ) -> Vec<&'a SnapshotNode> {
+    let role = role.map(str::trim).filter(|r| !r.is_empty());
+    let name = name.map(str::trim).filter(|q| !q.is_empty());
     snapshot
         .nodes
         .iter()
@@ -587,5 +703,46 @@ mod wave16_tests {
         assert!(snap.text.len() < 200_000, "text tree bounded: {}", snap.text.len());
         assert!(!snap.text.contains("sk-do-not-render"), "sensitive value redacted");
         assert!(snap.text.contains("[redacted]"));
+    }
+
+    #[test]
+    fn tristate_numeric_orphan_and_sensitive_snapshot_regressions() {
+        // CDP reports checked/pressed as tristate strings, slider
+        // values as numbers; a second orphan root (frame) and a
+        // PIN field must not vanish or leak.
+        let ax = serde_json::json!({"nodes": [
+            {"nodeId":"1","ignored":false,"role":{"value":"RootWebArea"},"name":{"value":"Chat"},
+             "childIds":["2","3","4"]},
+            {"nodeId":"2","ignored":false,"role":{"value":"checkbox"},"name":{"value":"Agree"},
+             "properties":[{"name":"checked","value":{"type":"tristate","value":"true"}}],"childIds":[]},
+            {"nodeId":"3","ignored":false,"role":{"value":"slider"},"name":{"value":"Volume"},
+             "value":{"value":7},"childIds":[]},
+            {"nodeId":"4","ignored":false,"role":{"value":"textbox"},"name":{"value":"PIN"},
+             "value":{"value":"1234"},"childIds":[]},
+            {"nodeId":"9","ignored":false,"role":{"value":"button"},"name":{"value":"Frame action"},
+             "childIds":[]}
+        ]});
+        let snap = build_snapshot("gemma", "https://x/", "t", true, &ax, &SnapshotOptions::default());
+        let names: Vec<&str> = snap.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["Agree", "Volume", "PIN", "Frame action"]);
+        assert_eq!(snap.nodes[0].states, vec!["checked"]);
+        assert_eq!(snap.nodes[1].value.as_deref(), Some("7"));
+        assert_eq!(snap.nodes[2].value.as_deref(), Some("[redacted]"));
+        assert!(!snap.text.contains("1234"));
+
+        // A value-only change is a different tree: id must change.
+        let mut ax2 = ax.clone();
+        ax2["nodes"][2]["value"]["value"] = serde_json::json!(8);
+        let snap2 = build_snapshot("gemma", "https://x/", "t", true, &ax2, &SnapshotOptions::default());
+        assert_ne!(snap.snapshot_id, snap2.snapshot_id);
+
+        // Empty find filters mean "no filter", not match-nothing.
+        let opts = SnapshotOptions {
+            find_role: Some("  ".into()),
+            find_name: Some(String::new()),
+            ..Default::default()
+        };
+        let snap3 = build_snapshot("gemma", "https://x/", "t", true, &ax, &opts);
+        assert_eq!(snap3.node_count, snap.node_count);
     }
 }

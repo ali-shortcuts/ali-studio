@@ -2,6 +2,7 @@
 # unified v0.1 — build the Linux release tarball:
 #   dist/unified-v0.1-linux-x86_64.tar.gz
 # containing unified (binary) + install.sh + uninstall.sh + README.md +
+# webchat/ (English web-chat assets) +
 # LICENSE-MIT + LICENSE-APACHE + THIRD-PARTY-NOTICES.md + OFL.txt
 # (bundled Liberation Sans licence),
 # plus a .sha256 checksum file beside it.
@@ -70,6 +71,13 @@ for f in LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md; do
 done
 OFL_SRC="$REPO_DIR/crates/ali-studio/assets/OFL.txt"
 [ -f "$OFL_SRC" ] || { echo "package: missing crates/ali-studio/assets/OFL.txt" >&2; exit 1; }
+# Web-chat assets ship beside the binary; install.sh requires them.
+# (This packager previously omitted webchat/ entirely, so its tarball
+# installed without the web-chat files rebuild-dist.sh ships.)
+for f in index.html style.css logic.js app.js README.md; do
+    [ -f "$REPO_DIR/webchat/$f" ] || { echo "package: missing webchat/$f" >&2; exit 1; }
+done
+command -v sha256sum >/dev/null 2>&1 || { echo "package: sha256sum not found" >&2; exit 1; }
 
 # Stage under target/, not /tmp: the binary is tens of MB and /tmp may be a
 # small tmpfs.
@@ -79,17 +87,34 @@ trap 'rm -rf "$STAGE"' EXIT INT TERM
 mkdir -p "$STAGE/$PKG_NAME" "$DIST_DIR"
 cp "$BIN" "$STAGE/$PKG_NAME/unified"
 if [ "${UNIFIED_STRIP:-1}" != 0 ] && command -v strip >/dev/null 2>&1; then
-    strip "$STAGE/$PKG_NAME/unified"
-    echo "Stripped packaged binary copy (UNIFIED_STRIP=0 to keep symbols)."
+    if strip "$STAGE/$PKG_NAME/unified" 2>/dev/null; then
+        echo "Stripped packaged binary copy (UNIFIED_STRIP=0 to keep symbols)."
+    else
+        echo "package: strip failed; packaging unstripped binary copy" >&2
+    fi
 fi
 cp "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/uninstall.sh" "$SCRIPT_DIR/README.md" "$STAGE/$PKG_NAME/"
 cp "$REPO_DIR/LICENSE-MIT" "$REPO_DIR/LICENSE-APACHE" \
    "$REPO_DIR/THIRD-PARTY-NOTICES.md" "$STAGE/$PKG_NAME/"
 cp "$OFL_SRC" "$STAGE/$PKG_NAME/OFL.txt"
+mkdir -p "$STAGE/$PKG_NAME/webchat"
+cp "$REPO_DIR/webchat/index.html" "$REPO_DIR/webchat/style.css" \
+   "$REPO_DIR/webchat/logic.js" "$REPO_DIR/webchat/app.js" \
+   "$REPO_DIR/webchat/README.md" "$STAGE/$PKG_NAME/webchat/"
 chmod 755 "$STAGE/$PKG_NAME/unified" "$STAGE/$PKG_NAME/install.sh" "$STAGE/$PKG_NAME/uninstall.sh"
 chmod 644 "$STAGE/$PKG_NAME/README.md" "$STAGE/$PKG_NAME/LICENSE-MIT" \
           "$STAGE/$PKG_NAME/LICENSE-APACHE" \
-          "$STAGE/$PKG_NAME/THIRD-PARTY-NOTICES.md" "$STAGE/$PKG_NAME/OFL.txt"
+          "$STAGE/$PKG_NAME/THIRD-PARTY-NOTICES.md" "$STAGE/$PKG_NAME/OFL.txt" \
+          "$STAGE/$PKG_NAME/webchat/"*
+
+# Version guard: user-visible version is exactly v0.1 (two numbers). Any
+# three-number form in the staged text files fails the package.
+if grep -nE 'v[0-9]+\.[0-9]+\.[0-9]+' \
+        "$STAGE/$PKG_NAME/install.sh" "$STAGE/$PKG_NAME/uninstall.sh" \
+        "$STAGE/$PKG_NAME/README.md" "$STAGE/$PKG_NAME/webchat/"*; then
+    echo "package: FAIL three-number version found above (must be exactly $VERSION)" >&2
+    exit 1
+fi
 
 rm -f "$TARBALL" "$TARBALL.sha256"
 # Reproducible-ish archive when GNU tar is available; plain tar otherwise.
@@ -100,9 +125,8 @@ else
     tar -czf "$TARBALL" -C "$STAGE" "$PKG_NAME"
 fi
 
-if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$DIST_DIR" && sha256sum "$PKG_NAME.tar.gz" > "$PKG_NAME.tar.gz.sha256")
-fi
+(cd "$DIST_DIR" && sha256sum "$PKG_NAME.tar.gz" > "$PKG_NAME.tar.gz.sha256")
+(cd "$DIST_DIR" && sha256sum -c "$PKG_NAME.tar.gz.sha256" >/dev/null)
 
 echo "Package: $TARBALL"
 echo "Size:    $(wc -c < "$TARBALL" | tr -d ' ') bytes"

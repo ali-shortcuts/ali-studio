@@ -484,6 +484,8 @@ impl EngineRunner {
                     preset: plan.preset.name.to_string(),
                     fit: "crop".into(),
                     allow_long: false,
+                    // Pipeline work-dir artifact, regenerated per run.
+                    overwrite: true,
                     timeout_secs: 900,
                     ffmpeg_skill_dir: crate::ffmpeg_skill_dir(),
                 };

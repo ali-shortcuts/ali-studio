@@ -1,1 +1,31 @@
-{"action":{"default_popup":"popup.html","default_title":"Unified Companion"},"background":{"service_worker":"background.js"},"description":"Reports this already-open Chrome's site tabs to the local unified tool over localhost, opens/focuses the one tab per site, and reports login/verification state. Never clicks, types, signs in, or reads cookies.","host_permissions":["http://127.0.0.1:17321/*","https://duck.ai/*","https://gemmaai.online/*","https://chat.deepseek.com/*","https://g4f.dev/*","https://askai.free/*","https://t3.chat/*","https://app.infinall.ai/*","https://arena.ai/*"],"manifest_version":3,"name":"Unified Companion (one browser)","permissions":["tabs","scripting","storage","alarms"],"version":"0.1"}
+{
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Unified Companion"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "description": "Reports this already-open Chrome's site tabs to the local unified tool over localhost, opens/focuses the one tab per site, and reports login/verification state. Never clicks, types, signs in, or reads cookies.",
+  "host_permissions": [
+    "http://127.0.0.1:17321/*",
+    "https://duck.ai/*",
+    "https://gemmaai.online/*",
+    "https://chat.deepseek.com/*",
+    "https://g4f.dev/*",
+    "https://askai.free/*",
+    "https://t3.chat/*",
+    "https://app.infinall.ai/*",
+    "https://arena.ai/*"
+  ],
+  "manifest_version": 3,
+  "name": "Unified Companion (one browser)",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "version": "0.1",
+  "version_name": "v0.1"
+}

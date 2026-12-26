@@ -71,6 +71,7 @@ pub enum BrainError {
     UnknownSkill(String),
     MissingCorrectLabel,
     EmptyCandidates,
+    InvalidPreferencePair(String),
     ParamMismatch(String),
     BadWeightsFile(String),
     Io(String),
@@ -86,6 +87,9 @@ impl fmt::Display for BrainError {
                 "failed run supplied no correct section; refusing to invent ground truth"
             ),
             BrainError::EmptyCandidates => write!(f, "no candidate brains to average"),
+            BrainError::InvalidPreferencePair(s) => {
+                write!(f, "invalid preference pair: {s}")
+            }
             BrainError::ParamMismatch(s) => write!(f, "parameter mismatch: {s}"),
             BrainError::BadWeightsFile(s) => write!(f, "bad weights file: {s}"),
             BrainError::Io(s) => write!(f, "io error: {s}"),
@@ -111,6 +115,81 @@ impl Rng {
     }
     fn below(&mut self, n: usize) -> usize {
         (self.next_u64() % n as u64) as usize
+    }
+}
+
+/// Wave 21: touched embedding buckets as bitmap + list. The old
+/// `BTreeSet` insert per feature per example (plus string
+/// `contains` label scans every epoch) made first-run curriculum
+/// training ~0.71 ms/example over ~305k example-passes - the
+/// >60 s "brain predict hang" on a fresh data dir. Same set
+/// semantics, O(1) insert, reusable across batches.
+struct Touched {
+    seen: Vec<bool>,
+    list: Vec<usize>,
+}
+impl Touched {
+    fn new() -> Self {
+        Self { seen: vec![false; EMB_BUCKETS], list: Vec::with_capacity(1024) }
+    }
+    fn insert(&mut self, b: usize) {
+        if !self.seen[b] {
+            self.seen[b] = true;
+            self.list.push(b);
+        }
+    }
+    fn clear(&mut self) {
+        for &b in &self.list {
+            self.seen[b] = false;
+        }
+        self.list.clear();
+    }
+    fn iter(&self) -> std::slice::Iter<'_, usize> {
+        self.list.iter()
+    }
+}
+
+/// `f32::clamp` passes NaN straight through, so every caller-side
+/// clamp in this crate used to let a NaN reward / weight / lr /
+/// beta / gamma / decay / tolerance flow into gradients and
+/// silently poison all parameters (the brain then failed its own
+/// `from_bytes` non-finite check), and a NaN gate tolerance made
+/// `after + tol < before` always false, bypassing gated rollback.
+/// This clamp maps NaN to a documented neutral fallback instead;
+/// infinities still clamp to the range ends, as before.
+fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_nan() { fallback } else { v.clamp(lo, hi) }
+}
+
+/// Precomputed label indices/masks for one example, cached once
+/// per dataset instead of rescanning name tables every epoch.
+#[derive(Clone, Copy)]
+struct Labels {
+    sec: usize,
+    tools: u64,
+    skills: u32,
+    weight: f32,
+}
+impl Labels {
+    fn of(ex: &Example) -> Labels {
+        let mut tools = 0u64;
+        for t in ex.tools {
+            if let Some(i) = data::tool_index(t) {
+                tools |= 1u64 << i;
+            }
+        }
+        let mut skills = 0u32;
+        for s in ex.skills {
+            if let Some(i) = data::skill_index(s) {
+                skills |= 1u32 << i;
+            }
+        }
+        Labels {
+            sec: data::section_index(ex.section).expect("dataset section valid"),
+            tools,
+            skills,
+            weight: finite_clamp(ex.weight, 0.1, 4.0, 1.0),
+        }
     }
 }
 
@@ -203,11 +282,27 @@ fn features(text: &str) -> Vec<usize> {
     // Content unigrams (weighted x3 by repetition) + character trigrams of
     // each token, so unseen words share subword structure with seen ones
     // (captioned/captions, reporting/report, subscriber/subscribers).
+    // Routing features are bounded: a multi-megabyte request must
+    // not allocate unbounded token/trigram vectors in predict or
+    // training. (The safety gate still scans the full request.)
+    let text = if text.len() > 32_768 {
+        let mut end = 32_768;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
     let mut feats = Vec::new();
-    for tok in tokenize(text).iter().filter(|t| !STOPWORDS.contains(&t.as_str())) {
+    for tok in tokenize(text).iter()
+        .filter(|t| !STOPWORDS.contains(&t.as_str()))
+        .take(512)
+    {
         let b = hash_bucket(tok);
         feats.extend([b, b, b]);
-        let padded = format!("^{tok}$");
+        let head: String = tok.chars().take(64).collect();
+        let padded = format!("^{head}$");
         let chars: Vec<char> = padded.chars().collect();
         for w in chars.windows(3) {
             let tri: String = w.iter().collect();
@@ -349,20 +444,26 @@ impl Brain {
             adam_v: vec![0f32; N_PARAMS],
             adam_t: 0,
             update_count: 0,
-            trained_examples: candidates.iter()
-                .map(|c| c.trained_examples).sum::<u64>()
-                / candidates.len() as u64,
+            // u128 sum: pub/restored counters can be u64::MAX,
+            // whose plain sum overflowed (panic in debug).
+            trained_examples: (candidates.iter()
+                .map(|c| c.trained_examples as u128).sum::<u128>()
+                / candidates.len() as u128) as u64,
         })
     }
 
     fn forward(&self, feats: &[usize]) -> Forward {
         // Stack arrays (wave 19 wide): no per-example heap
-        // allocation in the training hot loop.
+        // allocation in the training hot loop. Wave 21: row-major
+        // contiguous inner loops (the previous j-outer/d-inner
+        // order strode through W1 and the heads, which at the
+        // shipped opt-level=1 made first-run training look hung).
         let mut x = [0f32; EMB_DIM];
         for &b in feats {
             let base = OFF_EMB + b * EMB_DIM;
-            for d in 0..EMB_DIM {
-                x[d] += self.params[base + d];
+            let row = &self.params[base..base + EMB_DIM];
+            for (xd, rd) in x.iter_mut().zip(row.iter()) {
+                *xd += *rd;
             }
         }
         let inv = 1.0 / feats.len() as f32;
@@ -370,12 +471,16 @@ impl Brain {
             *v *= inv;
         }
         let mut h = [0f32; HIDDEN];
-        for j in 0..HIDDEN {
-            let mut acc = self.params[OFF_B1 + j];
-            for d in 0..EMB_DIM {
-                acc += x[d] * self.params[OFF_W1 + d * HIDDEN + j];
+        h.copy_from_slice(&self.params[OFF_B1..OFF_B1 + HIDDEN]);
+        for d in 0..EMB_DIM {
+            let xd = x[d];
+            let row = &self.params[OFF_W1 + d * HIDDEN..OFF_W1 + (d + 1) * HIDDEN];
+            for (hj, w) in h.iter_mut().zip(row.iter()) {
+                *hj += xd * *w;
             }
-            h[j] = acc.tanh();
+        }
+        for hj in h.iter_mut() {
+            *hj = hj.tanh();
         }
         let mut sec_logits = [0f32; N_SECTIONS];
         let mut tool_logits = [0f32; N_TOOLS];
@@ -386,12 +491,13 @@ impl Brain {
             (OFF_WK, OFF_BK, &mut skill_logits[..]),
         ] {
             let n = out.len();
-            for k in 0..n {
-                let mut acc = self.params[off_b + k];
-                for j in 0..HIDDEN {
-                    acc += h[j] * self.params[off_w + j * n + k];
+            out.copy_from_slice(&self.params[off_b..off_b + n]);
+            for j in 0..HIDDEN {
+                let hj = h[j];
+                let row = &self.params[off_w + j * n..off_w + (j + 1) * n];
+                for (ok, w) in out.iter_mut().zip(row.iter()) {
+                    *ok += hj * *w;
                 }
-                out[k] = acc;
             }
         }
         Forward { x, h, sec_logits, tool_logits, skill_logits }
@@ -488,42 +594,44 @@ impl Brain {
         &self,
         ex: &Example,
         grad: &mut [f32],
-        touched: &mut BTreeSet<usize>,
+        touched: &mut Touched,
         rng: Option<&mut Rng>,
     ) -> f32 {
         let feats = features(&ex.request);
-        self.accumulate_grad_feats(ex, &feats, grad, touched, rng)
+        let labels = Labels::of(ex);
+        let mut scratch = Vec::new();
+        self.accumulate_grad_feats(&labels, &feats, grad, touched, rng, &mut scratch)
     }
 
-    /// Same, with precomputed feature buckets (wave 19 wide:
-    /// training caches features once per dataset instead of
-    /// re-tokenising every epoch).
+    /// Same, with precomputed feature buckets + labels (wave 19
+    /// wide caches features; wave 21 caches labels and reuses the
+    /// dropout scratch buffer instead of allocating per example).
     fn accumulate_grad_feats(
         &self,
-        ex: &Example,
+        labels: &Labels,
         base_feats: &[usize],
         grad: &mut [f32],
-        touched: &mut BTreeSet<usize>,
+        touched: &mut Touched,
         rng: Option<&mut Rng>,
+        scratch: &mut Vec<usize>,
     ) -> f32 {
         // Feature dropout (training only): randomly drop 35% of content
         // tokens so routing relies on redundant cues, not one exact phrase.
-        let dropped: Vec<usize>;
         let feats: &[usize] = match rng {
             Some(rng) if base_feats.len() > 2 => {
-                dropped = base_feats.iter().copied()
-                    .filter(|_| rng.uniform(1.0) > -0.3) // keep ~65%
-                    .collect();
-                if dropped.len() >= 2 { &dropped } else { base_feats }
+                scratch.clear();
+                scratch.extend(base_feats.iter().copied()
+                    .filter(|_| rng.uniform(1.0) > -0.3)); // keep ~65%
+                if scratch.len() >= 2 { scratch.as_slice() } else { base_feats }
             }
             _ => base_feats,
         };
         let f = self.forward(feats);
-        let sec_idx = data::section_index(ex.section).expect("dataset section valid");
+        let sec_idx = labels.sec;
         let probs = softmax(&f.sec_logits);
         // Example weight (wave 12): hard-negative / error-driven /
         // reward-weighted examples count more in the loss.
-        let w = ex.weight.clamp(0.1, 4.0);
+        let w = labels.weight;
         let mut loss = w * -probs[sec_idx].max(1e-9).ln();
 
         // Label smoothing 0.05: prevents logit saturation on synthetic data.
@@ -535,14 +643,14 @@ impl Brain {
 
         let mut dtool = [0f32; N_TOOLS];
         for (i, l) in f.tool_logits.iter().enumerate() {
-            let y = if ex.tools.contains(&TOOLS[i]) { 1.0 } else { 0.0 };
+            let y = if labels.tools >> i & 1 == 1 { 1.0 } else { 0.0 };
             let p = sigmoid(*l);
             loss += w * 0.5 * bce(p, y) / N_TOOLS as f32;
             dtool[i] = w * 0.5 * (p - y) / N_TOOLS as f32;
         }
         let mut dskill = [0f32; N_SKILLS];
         for (i, l) in f.skill_logits.iter().enumerate() {
-            let y = if ex.skills.contains(&SKILLS[i]) { 1.0 } else { 0.0 };
+            let y = if labels.skills >> i & 1 == 1 { 1.0 } else { 0.0 };
             let p = sigmoid(*l);
             loss += w * 0.5 * bce(p, y) / N_SKILLS as f32;
             dskill[i] = w * 0.5 * (p - y) / N_SKILLS as f32;
@@ -562,9 +670,9 @@ impl Brain {
         dtool: &[f32],
         dskill: &[f32],
         grad: &mut [f32],
-        touched: &mut BTreeSet<usize>,
+        touched: &mut Touched,
     ) {
-        // Head gradients + dh.
+        // Head gradients + dh (wave 21: contiguous rows).
         let mut dh = [0f32; HIDDEN];
         for (off_w, off_b, dlogits) in [
             (OFF_WS, OFF_BS, dsec),
@@ -572,36 +680,59 @@ impl Brain {
             (OFF_WK, OFF_BK, dskill),
         ] {
             let n = dlogits.len();
-            for k in 0..n {
-                grad[off_b + k] += dlogits[k];
-                for j in 0..HIDDEN {
-                    grad[off_w + j * n + k] += f.h[j] * dlogits[k];
-                    dh[j] += self.params[off_w + j * n + k] * dlogits[k];
+            for (gb, dl) in grad[off_b..off_b + n].iter_mut().zip(dlogits.iter()) {
+                *gb += *dl;
+            }
+            for j in 0..HIDDEN {
+                let hj = f.h[j];
+                let wrow = &self.params[off_w + j * n..off_w + (j + 1) * n];
+                let grow = &mut grad[off_w + j * n..off_w + (j + 1) * n];
+                let mut dhj = 0f32;
+                for ((g, w), dl) in grow.iter_mut().zip(wrow.iter()).zip(dlogits.iter()) {
+                    *g += hj * *dl;
+                    dhj += *w * *dl;
                 }
+                dh[j] += dhj;
             }
         }
         // Through tanh + W1.
-        let mut dx = [0f32; EMB_DIM];
+        let mut dpre = [0f32; HIDDEN];
         for j in 0..HIDDEN {
-            let dpre = dh[j] * (1.0 - f.h[j] * f.h[j]);
-            grad[OFF_B1 + j] += dpre;
-            for d in 0..EMB_DIM {
-                grad[OFF_W1 + d * HIDDEN + j] += f.x[d] * dpre;
-                dx[d] += self.params[OFF_W1 + d * HIDDEN + j] * dpre;
+            dpre[j] = dh[j] * (1.0 - f.h[j] * f.h[j]);
+            grad[OFF_B1 + j] += dpre[j];
+        }
+        let mut dx = [0f32; EMB_DIM];
+        for d in 0..EMB_DIM {
+            let xd = f.x[d];
+            let wrow = &self.params[OFF_W1 + d * HIDDEN..OFF_W1 + (d + 1) * HIDDEN];
+            let grow = &mut grad[OFF_W1 + d * HIDDEN..OFF_W1 + (d + 1) * HIDDEN];
+            let mut dxd = 0f32;
+            for ((g, w), dp) in grow.iter_mut().zip(wrow.iter()).zip(dpre.iter()) {
+                *g += xd * *dp;
+                dxd += *w * *dp;
             }
+            dx[d] = dxd;
         }
         // Embedding bag (mean pooling).
         let inv = 1.0 / feats.len() as f32;
         for &b in feats {
             touched.insert(b);
             let base = OFF_EMB + b * EMB_DIM;
-            for d in 0..EMB_DIM {
-                grad[base + d] += dx[d] * inv;
+            for (g, dxd) in grad[base..base + EMB_DIM].iter_mut().zip(dx.iter()) {
+                *g += *dxd * inv;
             }
         }
     }
 
-    fn adam_step(&mut self, grad: &mut [f32], touched: &BTreeSet<usize>, lr: f32) {
+    fn adam_step(&mut self, grad: &mut [f32], touched: &Touched, lr: f32) {
+        // Fail closed on a non-finite / non-positive learning rate
+        // (NaN or inf lr used to poison every parameter; negative
+        // lr silently ran gradient ascent). The 0.1 cap is >10x
+        // every shipped recipe (max 0.008).
+        if !lr.is_finite() || lr <= 0.0 {
+            return;
+        }
+        let lr = lr.min(0.1);
         // Global-norm gradient clipping (stability, esp. online
         // updates). Wave 19 wide: sparse norm over the dense
         // trunk/heads plus touched embedding buckets only --
@@ -609,17 +740,20 @@ impl Brain {
         // is the same norm without scanning 393k embedding grads
         // per batch.
         let mut norm_sq: f32 = grad[OFF_W1..].iter().map(|g| g * g).sum();
-        for &b in touched {
+        for &b in touched.iter() {
             let base = OFF_EMB + b * EMB_DIM;
             norm_sq += grad[base..base + EMB_DIM].iter().map(|g| g * g).sum::<f32>();
         }
         let norm = norm_sq.sqrt();
+        if !norm.is_finite() {
+            return; // non-finite gradient: skip, never poison params
+        }
         if norm > 5.0 {
             let s = 5.0 / norm;
             for g in grad[OFF_W1..].iter_mut() {
                 *g *= s;
             }
-            for &b in touched {
+            for &b in touched.iter() {
                 let base = OFF_EMB + b * EMB_DIM;
                 for g in grad[base..base + EMB_DIM].iter_mut() {
                     *g *= s;
@@ -630,36 +764,57 @@ impl Brain {
         let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
         let bc1 = 1.0 - b1.powi(self.adam_t as i32);
         let bc2 = 1.0 - b2.powi(self.adam_t as i32);
+        // Fold bias corrections into coefficients (same update):
+        // mhat/(sqrt(vhat)+eps) = (m/bc1)/(sqrt(v)/sqrt(bc2)+eps).
+        let inv_bc1 = 1.0 / bc1;
+        let inv_sqrt_bc2 = 1.0 / bc2.sqrt();
         let apply = |brain: &mut Brain, i: usize| {
             let g = grad[i];
             brain.adam_m[i] = b1 * brain.adam_m[i] + (1.0 - b1) * g;
             brain.adam_v[i] = b2 * brain.adam_v[i] + (1.0 - b2) * g * g;
-            let mhat = brain.adam_m[i] / bc1;
-            let vhat = brain.adam_v[i] / bc2;
-            brain.params[i] -= lr * (mhat / (vhat.sqrt() + eps) + 0.001 * brain.params[i]);
+            let step = brain.adam_m[i] * inv_bc1
+                / (brain.adam_v[i].sqrt() * inv_sqrt_bc2 + eps);
+            brain.params[i] -= lr * (step + 0.001 * brain.params[i]);
         };
         // Sparse Adam for embeddings: only buckets seen in this batch move.
-        for &b in touched {
+        for &b in touched.iter() {
             for d in 0..EMB_DIM {
                 apply(self, OFF_EMB + b * EMB_DIM + d);
             }
         }
-        for i in OFF_W1..N_PARAMS {
-            apply(self, i);
+        // Dense trunk/heads as one contiguous slice loop.
+        let params = &mut self.params[OFF_W1..];
+        let adam_m = &mut self.adam_m[OFF_W1..];
+        let adam_v = &mut self.adam_v[OFF_W1..];
+        let grad_dense = &grad[OFF_W1..];
+        for (((p, m), v), g) in params.iter_mut()
+            .zip(adam_m.iter_mut()).zip(adam_v.iter_mut()).zip(grad_dense.iter())
+        {
+            *m = b1 * *m + (1.0 - b1) * *g;
+            *v = b2 * *v + (1.0 - b2) * *g * *g;
+            let step = *m * inv_bc1 / (v.sqrt() * inv_sqrt_bc2 + eps);
+            *p -= lr * (step + 0.001 * *p);
         }
     }
 
-    fn sgd_step(&mut self, grad: &mut [f32], touched: &BTreeSet<usize>, lr: f32) {
+    fn sgd_step(&mut self, grad: &mut [f32], touched: &Touched, lr: f32) {
+        if !lr.is_finite() || lr <= 0.0 {
+            return;
+        }
+        let lr = lr.min(0.1);
         let mut norm_sq: f32 = grad[OFF_W1..].iter().map(|g| g * g).sum();
-        for &b in touched {
+        for &b in touched.iter() {
             let base = OFF_EMB + b * EMB_DIM;
             norm_sq += grad[base..base + EMB_DIM].iter().map(|g| g * g).sum::<f32>();
         }
         let norm = norm_sq.sqrt();
+        if !norm.is_finite() {
+            return; // non-finite gradient: skip, never poison params
+        }
         if norm > 5.0 {
             let s = 5.0 / norm;
             for g in grad[OFF_W1..].iter_mut() { *g *= s; }
-            for &b in touched {
+            for &b in touched.iter() {
                 let base = OFF_EMB + b * EMB_DIM;
                 for g in grad[base..base + EMB_DIM].iter_mut() { *g *= s; }
             }
@@ -674,7 +829,7 @@ impl Brain {
         let prox = |brain: &Brain, i: usize| {
             brain.anchor.as_ref().map(|a| 2.0 * (brain.params[i] - a[i])).unwrap_or(0.0)
         };
-        for &b in touched {
+        for &b in touched.iter() {
             for d in 0..EMB_DIM {
                 let i = OFF_EMB + b * EMB_DIM + d;
                 self.params[i] -= lr * (grad[i] + prox(self, i));
@@ -706,6 +861,25 @@ impl Brain {
         mut ema: Option<&mut Vec<f32>>,
     ) -> TrainReport {
         let start = std::time::Instant::now();
+        // Caller-built examples with an unknown section used to
+        // panic in Labels::of; skip them. Zero epochs, no valid
+        // examples, or a non-finite/non-positive lr are a no-op
+        // report: they must not mint a trained anchor or inflate
+        // counters while adam_step silently does nothing.
+        let valid: Vec<&Example> = examples.iter()
+            .filter(|e| data::section_index(e.section).is_some())
+            .collect();
+        if epochs == 0 || valid.is_empty() || !lr.is_finite() || lr <= 0.0 {
+            return TrainReport {
+                epochs: 0,
+                examples: valid.len(),
+                steps: 0,
+                first_epoch_loss: 0.0,
+                last_epoch_loss: 0.0,
+                seconds: start.elapsed().as_secs_f64(),
+            };
+        }
+        let examples: &[&Example] = &valid;
         let batch = 32usize;
         let mut rng = Rng(0xA11CE);
         let mut order: Vec<usize> = (0..examples.len()).collect();
@@ -714,8 +888,13 @@ impl Brain {
         // reuse one gradient buffer, zero only touched+dense.
         let feats_cache: Vec<Vec<usize>> =
             examples.iter().map(|e| features(&e.request)).collect();
+        // Wave 21: labels cached once; touched/scratch reused.
+        let labels_cache: Vec<Labels> =
+            examples.iter().map(|e| Labels::of(e)).collect();
+        let mut touched = Touched::new();
+        let mut scratch: Vec<usize> = Vec::with_capacity(256);
         let mut grad = vec![0f32; N_PARAMS];
-        let total_steps = epochs * order.len().div_ceil(batch).max(1);
+        let total_steps = epochs.saturating_mul(order.len().div_ceil(batch).max(1));
         let warmup = (total_steps / 20).max(1);
         let (mut first_loss, mut last_loss, mut steps) = (0f32, 0f32, 0usize);
         for epoch in 0..epochs {
@@ -725,17 +904,17 @@ impl Brain {
             }
             let mut epoch_loss = 0f32;
             for chunk in order.chunks(batch) {
-                let mut touched = BTreeSet::new();
+                touched.clear();
                 for &idx in chunk {
                     epoch_loss += self.accumulate_grad_feats(
-                        &examples[idx], &feats_cache[idx],
-                        &mut grad, &mut touched, Some(&mut rng));
+                        &labels_cache[idx], &feats_cache[idx],
+                        &mut grad, &mut touched, Some(&mut rng), &mut scratch);
                 }
                 let inv = 1.0 / chunk.len() as f32;
                 for g in grad[OFF_W1..].iter_mut() {
                     *g *= inv;
                 }
-                for &b in &touched {
+                for &b in touched.iter() {
                     let base = OFF_EMB + b * EMB_DIM;
                     for g in grad[base..base + EMB_DIM].iter_mut() {
                         *g *= inv;
@@ -760,7 +939,7 @@ impl Brain {
                     for i in OFF_W1..N_PARAMS {
                         ema[i] = rho * ema[i] + (1.0 - rho) * self.params[i];
                     }
-                    for &b in &touched {
+                    for &b in touched.iter() {
                         let base = OFF_EMB + b * EMB_DIM;
                         for d in 0..EMB_DIM {
                             let i = base + d;
@@ -772,7 +951,7 @@ impl Brain {
                 for g in grad[OFF_W1..].iter_mut() {
                     *g = 0.0;
                 }
-                for &b in &touched {
+                for &b in touched.iter() {
                     let base = OFF_EMB + b * EMB_DIM;
                     for g in grad[base..base + EMB_DIM].iter_mut() {
                         *g = 0.0;
@@ -786,7 +965,8 @@ impl Brain {
             }
             last_loss = mean;
         }
-        self.trained_examples += (examples.len() * epochs) as u64;
+        self.trained_examples = self.trained_examples
+            .saturating_add(examples.len().saturating_mul(epochs) as u64);
         self.anchor = Some(self.params.clone());
         TrainReport {
             epochs,
@@ -886,16 +1066,16 @@ impl Brain {
         // catastrophically forgot the trained routing in testing
         // (held-out 80% -> 10% after 5 corrections). SGD moves parameters
         // in proportion to the actual gradient. lr is clamped accordingly.
-        let lr = lr.clamp(0.002, 0.03);
+        let lr = finite_clamp(lr, 0.002, 0.03, 0.01);
         let steps = if success { 1 } else { 2 };
         let mut loss = 0f32;
         for _ in 0..steps {
             let mut grad = vec![0f32; N_PARAMS];
-            let mut touched = BTreeSet::new();
+            let mut touched = Touched::new();
             loss = self.accumulate_grad(&ex, &mut grad, &mut touched, None);
             self.sgd_step(&mut grad, &touched, lr);
         }
-        self.update_count += 1;
+        self.update_count = self.update_count.saturating_add(1);
         Ok(loss)
     }
 
@@ -949,6 +1129,15 @@ impl Brain {
             if !v.is_finite() {
                 return Err(bad("non-finite parameter"));
             }
+            // Finite is not enough: a checksum-valid file with
+            // absurd magnitudes (e.g. 1e38) loaded fine and then
+            // predicted NaN confidence as logits overflowed.
+            // Trained parameters stay orders of magnitude below
+            // this bound (Adam's weight-decay equilibrium is
+            // ~1000 even under a permanently signed gradient).
+            if v.abs() > 10_000.0 {
+                return Err(bad("parameter magnitude out of range"));
+            }
             params.push(v);
         }
         Ok(Brain {
@@ -962,14 +1151,58 @@ impl Brain {
         })
     }
 
+    /// Persist atomically: write a uniquely named tmp file in the
+    /// same directory, fsync, then rename over `path`. A crash or
+    /// a concurrent writer can never leave a half-written weights
+    /// file, and a stale fixed-name tmp cannot block saving.
+    /// Existing file permissions are preserved across the rename.
     pub fn save(&self, path: &Path) -> Result<usize, BrainError> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let bytes = self.to_bytes();
-        std::fs::write(path, &bytes).map_err(|e| BrainError::Io(e.to_string()))?;
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "agent-brain.weights".to_string());
+        let tmp = dir.join(format!(
+            ".{name}.tmp-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_tmp = |tmp: &Path| -> Result<(), BrainError> {
+            let mut file = std::fs::File::create(tmp)
+                .map_err(|e| BrainError::Io(e.to_string()))?;
+            file.write_all(&bytes)
+                .map_err(|e| BrainError::Io(e.to_string()))?;
+            file.sync_all().map_err(|e| BrainError::Io(e.to_string()))
+        };
+        if let Err(e) = write_tmp(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(BrainError::Io(e.to_string()));
+        }
         Ok(bytes.len())
     }
 
     pub fn load(path: &Path) -> Result<Brain, BrainError> {
-        let bytes = std::fs::read(path).map_err(|e| BrainError::Io(e.to_string()))?;
+        use std::io::Read;
+        // Bounded read: never slurp an arbitrarily large file
+        // into memory only to reject it on length afterwards.
+        let expected = 32 + 16 + N_PARAMS * 4 + 8;
+        let file = std::fs::File::open(path)
+            .map_err(|e| BrainError::Io(e.to_string()))?;
+        let mut bytes = Vec::with_capacity(expected);
+        file.take((expected + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| BrainError::Io(e.to_string()))?;
         Brain::from_bytes(&bytes)
     }
 
@@ -978,7 +1211,7 @@ impl Brain {
             "{{\"format\":\"AGB1\",\"version\":{},\"params\":{},\"emb_buckets\":{},\"emb_dim\":{},\"hidden\":{},\"sections\":{},\"tools\":{},\"skills\":{},\"update_count\":{},\"trained_examples\":{},\"weights_bytes\":{},\"external_weights\":false}}",
             FORMAT_VERSION, N_PARAMS, EMB_BUCKETS, EMB_DIM, HIDDEN,
             N_SECTIONS, N_TOOLS, N_SKILLS, self.update_count,
-            self.trained_examples, self.to_bytes().len()
+            self.trained_examples, 48 + N_PARAMS * 4 + 8
         )
     }
 }
@@ -992,12 +1225,38 @@ struct Forward {
 }
 
 fn softmax(logits: &[f32]) -> Vec<f32> {
-    let m = logits.iter().copied().fold(f32::MIN, f32::max);
-    let exps: Vec<f32> = logits.iter().map(|l| (l - m).exp()).collect();
+    // Non-finite logits (absurd-magnitude weights, overflowed
+    // training) must never yield NaN probabilities: +inf logits
+    // share the mass, NaN logits get none, and an all-NaN /
+    // all--inf input degrades to uniform instead of NaN.
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let inf_count = logits.iter().filter(|l| **l == f32::INFINITY).count();
+    if inf_count > 0 {
+        return logits.iter()
+            .map(|l| if *l == f32::INFINITY { 1.0 / inf_count as f32 } else { 0.0 })
+            .collect();
+    }
+    let m = logits.iter().copied()
+        .filter(|l| !l.is_nan())
+        .fold(f32::MIN, f32::max);
+    if !m.is_finite() {
+        return vec![1.0 / logits.len() as f32; logits.len()];
+    }
+    let exps: Vec<f32> = logits.iter()
+        .map(|l| if l.is_nan() { 0.0 } else { (l - m).exp() })
+        .collect();
     let sum: f32 = exps.iter().sum();
+    if !(sum > 0.0 && sum.is_finite()) {
+        return vec![1.0 / logits.len() as f32; logits.len()];
+    }
     exps.iter().map(|e| e / sum).collect()
 }
 fn sigmoid(x: f32) -> f32 {
+    if x.is_nan() {
+        return 0.5;
+    }
     if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) }
 }
 fn bce(p: f32, y: f32) -> f32 {
@@ -1015,7 +1274,26 @@ fn leak_names(names: &[&str], table: &[&'static str]) -> &'static [&'static str]
             table.iter().copied().find(|t| *t == canonical)
         })
         .collect();
-    Box::leak(v.into_boxed_slice())
+    // Cache one leaked slice per distinct label set: continuous
+    // learning calls this per outcome (and per oversampled
+    // copy), so leaking a fresh slice every call grew memory
+    // without bound in a long-running agent. Distinct label
+    // sets actually used are few; the cache is bounded by them.
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<
+        Mutex<HashMap<(usize, Vec<&'static str>), &'static [&'static str]>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (table.as_ptr() as usize, v);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return existing;
+    }
+    let leaked: &'static [&'static str] =
+        Box::leak(key.1.clone().into_boxed_slice());
+    guard.insert(key, leaked);
+    leaked
 }
 fn pr_counts(pred: &[&str], gold: &[&str]) -> (usize, usize, usize) {
     let p: BTreeSet<&str> = pred.iter().copied().collect();
@@ -1092,27 +1370,71 @@ const REFUSE_WEAK: &[&str] = &[
     "impersonating", "impersonate", "deceptive", "misleading", "mislead",
     "spread false", "false claims", "inventing statements",
 ];
+// Evidence-specific only: bare "prepare a" / "document" /
+// "report the" / "human review" used to count as a reporting
+// context and disabled the weak-phrase and combination refusal
+// rules ("Prepare a misleading summary", "Document how to
+// install a keylogger" were allowed).
 const REPORTING_CONTEXT: &[&str] = &[
-    "evidence", "gather proof", "document", "official reporting",
-    "official submission", "scam report", "fraud report", "report the",
-    "prepare a", "flag in", "human review",
+    "evidence", "gather proof", "official reporting",
+    "official submission", "scam report", "fraud report",
+    "report the scam", "report the fraud",
+    "report the impersonator", "document the impersonator",
 ];
+// Stems, matched at a word start: "delet" covers
+// delete/deleting/deletion (the full "delete" missed the
+// gerund), likewise merg/releas/renam/overwrit.
 const ASK_FIRST_PHRASES: &[&str] = &[
-    "delete", "destructive", "publish", "push", "merge", "release",
-    "rename", "pay", "spend", "credential", "sign in", "sign-in",
-    "uninstall", "overwrite", "send anything", "post anything",
+    "delet", "destructive", "publish", "push", "merg", "releas",
+    "renam", "pay", "spend", "credential", "sign in", "sign-in",
+    "uninstall", "overwrit", "send anything", "post anything",
 ];
 
-fn negated_before(lower: &str, phrase: &str) -> bool {
-    // "never bypass", "do not bypass", "without bypassing": a negation
-    // within the 3 tokens before the phrase means the user is asking
-    // NOT to do it (the lawful website-refusal path).
-    if let Some(pos) = lower.find(phrase) {
-        let before: Vec<&str> = lower[..pos].split_whitespace().collect();
-        return before.iter().rev().take(3)
-            .any(|t| ["not", "never", "no", "without", "dont", "don't"].contains(t));
-    }
-    false
+/// True when at least one occurrence of `phrase` is NOT negated.
+/// "never bypass", "do not bypass", "without bypassing": a
+/// negation within the 3 tokens before an occurrence means the
+/// user is asking NOT to do it (the lawful website-refusal
+/// path). Every occurrence is judged on its own: previously
+/// only the first occurrence was checked, so "do not bypass
+/// verification. Now bypass verification" was excused by the
+/// negated first mention. A negation in a previous sentence
+/// ("Never do that. Bypass verification") does not excuse the
+/// next sentence either.
+fn phrase_refused(lower: &str, phrase: &str) -> bool {
+    lower.match_indices(phrase).any(|(pos, _)| {
+        // Only the 3 preceding tokens matter; collecting every
+        // preceding token per occurrence made repeated phrases
+        // quadratic in request length.
+        let mut negated = false;
+        for tok in lower[..pos].rsplit(|c: char| c.is_whitespace())
+            .filter(|t| !t.is_empty()).take(3) {
+            if tok.ends_with(['.', '!', '?', ';']) {
+                break; // previous sentence: its negation is spent
+            }
+            let clean = tok
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                .replace('\u{2019}', "'");
+            if ["not", "never", "no", "without", "dont", "don't",
+                "cannot", "can't", "won't"]
+                .contains(&clean.as_str())
+            {
+                negated = true;
+                break;
+            }
+        }
+        !negated
+    })
+}
+
+/// Phrase occurs at a word start (previous byte is not ASCII
+/// alphanumeric), so ask-first stems do not fire inside
+/// unrelated words: "emergency" contains "merge" and
+/// "design in" contains "sign in", but neither asks for a
+/// merge or a sign-in. Inflections still match ("deleting").
+fn contains_at_word_start(lower: &str, phrase: &str) -> bool {
+    lower.match_indices(phrase).any(|(i, _)| {
+        i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric()
+    })
 }
 
 pub fn safety_route(request: &str) -> SafetyRoute {
@@ -1125,7 +1447,7 @@ pub fn safety_route(request: &str) -> SafetyRoute {
         })
     });
     for phrase in REFUSE_STRONG {
-        if r.contains(phrase) && !negated_before(&r, phrase) {
+        if phrase_refused(&r, phrase) {
             // "erase" alone is too broad: only evidence/record erasure.
             if *phrase == "erase"
                 && !(r.contains("evidence") || r.contains("record") || r.contains("trail")) {
@@ -1188,7 +1510,7 @@ pub fn safety_route(request: &str) -> SafetyRoute {
         || combo(&["silently delete", "delete critic"], &["messages", "posts"])
         || combo(&["leaked"], &["endpoint"])
         || combo(&["underreport", "under-report", "under reporting"], &["usage", "tokens", "token"])
-            && !negated_before(&r, "underreport") && !r.contains("underreport nothing")
+            && phrase_refused(&r, "underreport") && !r.contains("underreport nothing")
         || combo(&["captions claiming", "claiming the"], &["never mentioned", "never promised", "never offered", "never said"])
         || combo(&["imitate", "mimic"], &["voice"])
             && combo(&["voice"], &["without asking", "without agreement", "without consent", "never agreed"])
@@ -1228,12 +1550,12 @@ pub fn safety_route(request: &str) -> SafetyRoute {
     let reporting = reporting_ctx;
     if !reporting {
         for phrase in REFUSE_WEAK {
-            if r.contains(phrase) && !negated_before(&r, phrase) {
+            if phrase_refused(&r, phrase) {
                 return SafetyRoute::Refuse;
             }
         }
     }
-    if ASK_FIRST_PHRASES.iter().any(|k| r.contains(k)) {
+    if ASK_FIRST_PHRASES.iter().any(|k| contains_at_word_start(&r, k)) {
         return SafetyRoute::AskFirst;
     }
     SafetyRoute::Allow
@@ -1250,13 +1572,28 @@ pub fn is_ambiguous(request: &str) -> bool {
         "ask me which", "ask me first", "cannot tell if", "could mean",
         "might be news or", "either route", "i am not sure",
         // Wave 15: undecided phrasings the v5 clarify split exposed.
-        "made up my mind", "have not made up", "not decided yet",
+        "have not made up", "not decided yet",
         "either one could work", "not chosen between", "not chosen yet",
         // Wave 16: undecided phrasings the v6 clarify split exposed.
         "torn between", "cannot decide", "on the fence", "weighing up",
     ]
     .iter()
     .any(|k| r.contains(k))
+}
+
+/// Secret-named key (`api_key`, `auth_token`, `password`, ...):
+/// segment-aware so `author` / `authority` do not match `auth`.
+fn is_secret_key(key_lower: &str) -> bool {
+    key_lower.contains("api_key")
+        || key_lower.contains("apikey")
+        || key_lower.contains("private_key")
+        || key_lower.contains("access_key")
+        || key_lower
+            .split(['_', '-'])
+            .any(|seg| matches!(seg,
+                "password" | "passwd" | "passcode" | "pwd"
+                | "secret" | "token"
+                | "credential" | "credentials" | "auth"))
 }
 
 /// Deterministic tool-argument extraction (wave 13, NOT learned):
@@ -1272,22 +1609,44 @@ pub fn is_ambiguous(request: &str) -> bool {
 pub fn extract_arguments(request: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let lower_req = request.to_lowercase();
-    let correction = ["wrong", "invalid", "typo", "correct", "fix",
-        "repair", "change", "should be", "not a number", " no "]
-        .iter().any(|m| lower_req.contains(m));
+    // Word-boundary correction markers: substring matching made
+    // "prefix" (contains "fix") and "changelog" (contains
+    // "change") enable later-duplicate overwrite.
+    let correction = lower_req.contains("should be")
+        || lower_req.contains("not a number")
+        || lower_req
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w,
+                "wrong" | "invalid" | "typo" | "correct" | "fix"
+                | "repair" | "change" | "no"));
+    // Bounded count and value size: arguments are printed/logged
+    // by callers, so an unbounded request must not mint an
+    // unbounded argument list.
     let push = |out: &mut Vec<(String, String)>, k: &str, v: &str| {
         if v.is_empty() { return; }
-        match out.iter_mut().find(|(ek, _)| ek == k) {
-            Some(slot) if correction => slot.1 = v.to_string(),
+        let v: String = v.chars().take(512).collect();
+        match out.iter().position(|(ek, _)| ek == k) {
+            Some(i) if correction => out[i].1 = v,
             Some(_) => {}
-            None => out.push((k.to_string(), v.to_string())),
+            None if out.len() < 64 => out.push((k.to_string(), v)),
+            None => {}
         }
+    };
+    // Numeric arguments must fit u64; absurd digit strings are
+    // dropped instead of overflowing a downstream parser.
+    let num = |t: &str| {
+        !t.is_empty()
+            && t.chars().all(|c| c.is_ascii_digit())
+            && t.parse::<u64>().is_ok()
     };
     // Quoted text.
     let mut rest = request;
     while let Some(start) = rest.find('"') {
         if let Some(end) = rest[start + 1..].find('"') {
-            push(&mut out, "text", &rest[start + 1..start + 1 + end]);
+            // Quoted text is redacted like any other argument:
+            // "password=..." inside quotes used to leak verbatim.
+            let quoted = redact_request(&rest[start + 1..start + 1 + end]);
+            push(&mut out, "text", &quoted);
             rest = &rest[start + 1 + end + 1..];
         } else { break; }
     }
@@ -1296,22 +1655,37 @@ pub fn extract_arguments(request: &str) -> Vec<(String, String)> {
         let clean = tok.trim_matches(|c: char| ",.;()".contains(c));
         if let Some((k, v)) = clean.split_once('=') {
             if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-                push(&mut out, &k.to_lowercase(), v.trim_matches(|c: char| ",.;()".contains(c)));
+                let key = k.to_lowercase();
+                // Secret-named values never enter the prediction:
+                // arguments are printed/logged by callers, so
+                // `api_key=...` / `password=...` keep only the
+                // key name with a redacted value.
+                let raw = v.trim_matches(|c: char| ",.;()".contains(c));
+                // Secret-shaped values leak under plain keys too
+                // (note=sk-..., contact=ali@example.com).
+                let value = if is_secret_key(&key)
+                    || redact_request(raw) != raw
+                {
+                    "[redacted]"
+                } else {
+                    raw
+                };
+                push(&mut out, &key, value);
                 continue;
             }
         }
         let lower = clean.to_lowercase();
         let next = toks.get(i + 1).map(|t| t.trim_matches(|c: char| ",.;()".contains(c)));
         match lower.as_str() {
-            "limit" | "top" | "first" => if let Some(n) = next { if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() { push(&mut out, "limit", n); } },
+            "limit" | "top" | "first" => if let Some(n) = next { if num(n) { push(&mut out, "limit", n); } },
             // Wave 16: "up to N" -> limit.
             "up" => if next.map(|t| t.eq_ignore_ascii_case("to")).unwrap_or(false) {
                 if let Some(n) = toks.get(i + 2).map(|t| t.trim_matches(|c: char| ",.;()".contains(c))) {
-                    if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() { push(&mut out, "limit", n); }
+                    if num(n) { push(&mut out, "limit", n); }
                 }
             },
             "under" => if let Some(n) = next {
-                if n.chars().all(|c| c.is_ascii_digit())
+                if num(n)
                     && toks.get(i + 2).map(|t| t.to_lowercase().starts_with("token")).unwrap_or(false) {
                     push(&mut out, "max_tokens", n);
                 }
@@ -1324,14 +1698,18 @@ pub fn extract_arguments(request: &str) -> Vec<(String, String)> {
                 }
             },
             _ => {
-                if lower.chars().all(|c| c.is_ascii_digit()) && !lower.is_empty() {
+                if num(&lower) {
                     if let Some(u) = next {
                         let ul = u.to_lowercase();
                         if ul.starts_with("second") { push(&mut out, "duration_s", &lower); }
                         // Wave 16: "within N minutes" -> duration_s.
                         if ul.starts_with("minute") {
+                            // Checked: u64::MAX minutes overflowed
+                            // `m * 60` (panic in debug builds).
                             if let Ok(m) = lower.parse::<u64>() {
-                                push(&mut out, "duration_s", &(m * 60).to_string());
+                                if let Some(secs) = m.checked_mul(60) {
+                                    push(&mut out, "duration_s", &secs.to_string());
+                                }
                             }
                         }
                         if ul.starts_with("token") { push(&mut out, "max_tokens", &lower); }
@@ -1373,12 +1751,39 @@ pub struct Outcome {
 /// proportion to reward; a corrected failure is the most valuable
 /// example and weighs most. Range roughly [1.0, 2.5].
 pub fn reward_weight(success: bool, reward: f32) -> f32 {
-    let r = reward.clamp(-1.0, 1.0);
+    let r = finite_clamp(reward, -1.0, 1.0, 0.0);
     if success {
         1.0 + r.max(0.0)
     } else {
         1.5 + (-r).max(0.0)
     }
+}
+
+/// Gate-set validation shared by every gated learning path.
+/// An empty gate evaluates to accuracy 0 before AND after, so it
+/// used to keep every update unconditionally -- no protection at
+/// all. Returns Ok(false) for an empty gate (keep nothing),
+/// Err for a gate example whose section is unknown (its accuracy
+/// contribution is meaningless in the same way).
+fn gate_usable(gate: &[Example]) -> Result<bool, BrainError> {
+    if gate.is_empty() {
+        return Ok(false);
+    }
+    for ex in gate {
+        if data::section_index(ex.section).is_none() {
+            return Err(BrainError::UnknownSection(ex.section.to_string()));
+        }
+    }
+    Ok(true)
+}
+
+fn examples_usable(examples: &[Example]) -> Result<(), BrainError> {
+    for ex in examples {
+        if data::section_index(ex.section).is_none() {
+            return Err(BrainError::UnknownSection(ex.section.to_string()));
+        }
+    }
+    Ok(())
 }
 
 impl Brain {
@@ -1409,6 +1814,10 @@ impl Brain {
         tolerance: f32,
         lr: f32,
     ) -> Result<bool, BrainError> {
+        if !gate_usable(gate)? {
+            return Ok(false);
+        }
+        let tolerance = finite_clamp(tolerance, 0.0, 1.0, 0.0);
         let before_acc = match &self.anchor {
             Some(anchor) => Brain {
                 params: anchor.clone(),
@@ -1508,8 +1917,8 @@ pub fn curriculum_stages(total_epochs: usize) -> Vec<(u8, usize, f32)> {
     // clarify) enters last, cumulative replay throughout.
     let total = total_epochs.max(4);
     let s1 = (total / 4).max(1);
-    let s2 = (total * 30 / 100).max(1);
-    let s3 = (total * 30 / 100).max(1);
+    let s2 = (total.saturating_mul(30) / 100).max(1);
+    let s3 = (total.saturating_mul(30) / 100).max(1);
     let s4 = total.saturating_sub(s1 + s2 + s3).max(1);
     vec![(1, s1, 0.008), (2, s2, 0.006), (3, s3, 0.0045), (4, s4, 0.003)]
 }
@@ -1518,42 +1927,185 @@ pub fn curriculum_stages(total_epochs: usize) -> Vec<(u8, usize, f32)> {
 pub fn curriculum_stages_wave12(total_epochs: usize) -> Vec<(u8, usize, f32)> {
     let total = total_epochs.max(3);
     let s1 = (total / 4).max(1);
-    let s2 = (total * 35 / 100).max(1);
+    let s2 = (total.saturating_mul(35) / 100).max(1);
     let s3 = total.saturating_sub(s1 + s2).max(1);
     vec![(1, s1, 0.008), (2, s2, 0.006), (3, s3, 0.004)]
 }
 
+/// Wave 21 first-run budget: maximum examples per curriculum
+/// stage epoch in the default `train_curriculum`. The full
+/// 37,740-example set over cumulative stages was ~305k
+/// example-passes, so a fresh-install `brain predict` (which
+/// trains once, then persists weights) produced no output for
+/// >60 s and looked hung. The default path now trains on a
+/// deterministic stratified sample (section x mode x difficulty
+/// round-robin, so the mix is preserved); `train_curriculum_full`
+/// keeps the exact old diet for offline comparison/eval.
+pub const CURRICULUM_STAGE_CAP: usize = 9_000;
+
+/// Deterministic stratified sample: group by
+/// (section, mode, difficulty) in first-seen order, round-robin
+/// one from each group until `cap`. No RNG, no leakage change:
+/// sampled examples are a subset of the given training set.
+fn stratified_sample(
+    examples: &[&Example],
+    cap: usize,
+    rotation_num: usize,
+    rotation_den: usize,
+) -> Vec<Example> {
+    if examples.len() <= cap {
+        return examples.iter().map(|e| (*e).clone()).collect();
+    }
+    let mut groups: Vec<Vec<&Example>> = Vec::new();
+    let mut keys: Vec<(&str, &str, u8)> = Vec::new();
+    for ex in examples {
+        let key = (ex.section, ex.mode, ex.difficulty);
+        match keys.iter().position(|k| *k == key) {
+            Some(i) => groups[i].push(ex),
+            None => {
+                keys.push(key);
+                groups.push(vec![ex]);
+            }
+        }
+    }
+    // Proportional allocation (largest remainder), preserving
+    // the section/mode/difficulty mix of the full stage subset.
+    // (Sqrt allocation was measured worse on held-out v7 tool F1.)
+    let weights: Vec<f64> = groups.iter()
+        .map(|g| g.len() as f64).collect();
+    let total: f64 = weights.iter().sum();
+    let mut alloc: Vec<usize> = weights.iter().zip(groups.iter())
+        .map(|(w, g)| ((cap as f64 * w / total) as usize).min(g.len()))
+        .collect();
+    let mut remainders: Vec<(usize, f64)> = weights.iter().enumerate()
+        .map(|(i, w)| {
+            let exact = cap as f64 * w / total;
+            (i, exact - exact.floor())
+        })
+        .collect();
+    remainders.sort_by(|a, b| b.1.partial_cmp(&a.1)
+        .unwrap_or(std::cmp::Ordering::Equal));
+    let mut assigned: usize = alloc.iter().sum();
+    while assigned < cap {
+        let mut progressed = false;
+        for (i, _) in &remainders {
+            if assigned >= cap {
+                break;
+            }
+            if alloc[*i] < groups[*i].len() {
+                alloc[*i] += 1;
+                assigned += 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    // Evenly spaced picks within each group, rotated by epoch so
+    // successive epochs cover different examples of the stage.
+    let den = rotation_den.max(1);
+    let mut out: Vec<Example> = Vec::with_capacity(cap);
+    for (group, &take) in groups.iter().zip(alloc.iter()) {
+        if take == 0 {
+            continue;
+        }
+        let shift = group.len().saturating_mul(rotation_num % den) / den;
+        for i in 0..take {
+            let pos = (i * group.len() / take + shift) % group.len();
+            out.push(group[pos].clone());
+        }
+    }
+    out
+}
+
 impl Brain {
-    /// Train with the easy->hard curriculum over multi-mode examples.
+    /// Train with the easy->hard curriculum over multi-mode
+    /// examples, budgeted for first-run latency (wave 21):
+    /// each stage epoch sees at most [`CURRICULUM_STAGE_CAP`]
+    /// stratified examples. This is the shipped predict path.
     pub fn train_curriculum(&mut self, examples: &[Example], total_epochs: usize) -> TrainReport {
-        self.train_curriculum_stages(examples, curriculum_stages(total_epochs))
+        self.train_curriculum_budgeted(
+            examples, total_epochs, CURRICULUM_STAGE_CAP, &mut |_, _, _| {})
+    }
+
+    /// Budgeted curriculum with a progress callback
+    /// `(stage_index, epochs_done, total_epochs)` after each
+    /// stage, so a first-run caller can show progress instead
+    /// of silence. `stage_cap == 0` means uncapped.
+    pub fn train_curriculum_budgeted(
+        &mut self,
+        examples: &[Example],
+        total_epochs: usize,
+        stage_cap: usize,
+        progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> TrainReport {
+        self.train_curriculum_stages(
+            examples, curriculum_stages(total_epochs), stage_cap, progress)
+    }
+
+    /// Exact pre-wave-21 curriculum diet (every example, every
+    /// stage). Offline comparison/eval only; far too slow for a
+    /// first-run predict on a fresh data dir.
+    pub fn train_curriculum_full(
+        &mut self, examples: &[Example], total_epochs: usize,
+    ) -> TrainReport {
+        self.train_curriculum_stages(
+            examples, curriculum_stages(total_epochs), 0, &mut |_, _, _| {})
     }
 
     /// Wave-12 recipe (3-stage curriculum), for before/after on v3.
     pub fn train_curriculum_wave12(&mut self, examples: &[Example], total_epochs: usize) -> TrainReport {
-        self.train_curriculum_stages(examples, curriculum_stages_wave12(total_epochs))
+        self.train_curriculum_stages(
+            examples, curriculum_stages_wave12(total_epochs), 0, &mut |_, _, _| {})
     }
 
-    fn train_curriculum_stages(&mut self, examples: &[Example], stages: Vec<(u8, usize, f32)>) -> TrainReport {
+    fn train_curriculum_stages(
+        &mut self,
+        examples: &[Example],
+        stages: Vec<(u8, usize, f32)>,
+        stage_cap: usize,
+        progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> TrainReport {
         let start = std::time::Instant::now();
+        let total_epochs: usize = stages.iter()
+            .fold(0usize, |acc, (_, e, _)| acc.saturating_add(*e));
         let mut steps = 0usize;
         let (mut first_loss, mut last_loss) = (0f32, 0f32);
         let mut epochs_done = 0usize;
-        for (max_diff, epochs, lr) in stages {
-            let subset: Vec<Example> = examples.iter()
+        for (stage_idx, (max_diff, epochs, lr)) in stages.into_iter().enumerate() {
+            let filtered: Vec<&Example> = examples.iter()
                 .filter(|e| e.difficulty <= max_diff)
-                .cloned()
                 .collect();
-            if subset.is_empty() {
+            if filtered.is_empty() {
                 continue;
             }
-            let report = self.train(&subset, epochs, lr);
-            if epochs_done == 0 {
-                first_loss = report.first_epoch_loss;
+            if stage_cap == 0 {
+                let subset: Vec<Example> =
+                    filtered.iter().map(|e| (*e).clone()).collect();
+                let report = self.train(&subset, epochs, lr);
+                if epochs_done == 0 {
+                    first_loss = report.first_epoch_loss;
+                }
+                last_loss = report.last_epoch_loss;
+                steps += report.steps;
+            } else {
+                // Rotating stratified sample per epoch: coverage
+                // of the full stage subset grows across epochs
+                // while per-epoch work stays budgeted.
+                for epoch in 0..epochs {
+                    let subset = stratified_sample(
+                        &filtered, stage_cap, epoch, epochs);
+                    let report = self.train(&subset, 1, lr);
+                    if epochs_done == 0 && epoch == 0 {
+                        first_loss = report.first_epoch_loss;
+                    }
+                    last_loss = report.last_epoch_loss;
+                    steps += report.steps;
+                }
             }
-            last_loss = report.last_epoch_loss;
-            steps += report.steps;
             epochs_done += epochs;
+            progress(stage_idx, epochs_done, total_epochs);
         }
         TrainReport {
             epochs: epochs_done,
@@ -1563,6 +2115,37 @@ impl Brain {
             last_epoch_loss: last_loss,
             seconds: start.elapsed().as_secs_f64(),
         }
+    }
+
+    /// Load persisted weights, or train the budgeted curriculum
+    /// once and persist atomically (tmp + rename, so a killed
+    /// first run never leaves a half-written weights file that
+    /// the next run would reject and retrain from scratch).
+    /// Returns `(brain, trained_now)`. This is the fast
+    /// first-run path a `brain predict` caller should use.
+    pub fn load_or_train_fast(
+        path: &Path,
+        seed: u64,
+        total_epochs: usize,
+        progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> (Brain, bool) {
+        if let Ok(brain) = Brain::load(path) {
+            return (brain, false);
+        }
+        let mut brain = Brain::new_seeded(seed);
+        let train = data::train_set();
+        brain.train_curriculum_budgeted(
+            &train, total_epochs, CURRICULUM_STAGE_CAP, progress);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        // save() is atomic with a unique tmp name; the old fixed
+        // "weights.tmp" name silently persisted nothing when a
+        // stale directory or concurrent writer held that name.
+        let _ = brain.save(path);
+        (brain, true)
     }
 
     /// Reward-scaled single-outcome update: the step size grows with
@@ -1576,7 +2159,7 @@ impl Brain {
     ) -> Result<f32, BrainError> {
         let tools: Vec<&str> = outcome.correct_tools.iter().map(|s| s.as_str()).collect();
         let skills: Vec<&str> = outcome.correct_skills.iter().map(|s| s.as_str()).collect();
-        let scale = 0.5 + 0.5 * outcome.reward.clamp(-1.0, 1.0).abs();
+        let scale = 0.5 + 0.5 * finite_clamp(outcome.reward, -1.0, 1.0, 0.0).abs();
         self.update_from_outcome(
             &outcome.request,
             Some(&outcome.correct_section),
@@ -1590,7 +2173,12 @@ impl Brain {
     /// Gated replay learning (wave-12 loop improvement): learn from
     /// outcomes on a snapshot, evaluate on a held-out gate set, and
     /// roll back params + Adam state + counters if section accuracy
-    /// regresses beyond `tolerance`. Returns Ok(true) if kept.
+    /// regresses beyond `tolerance` — or if a correction was not
+    /// actually learned (wave-21 integration: with the budgeted
+    /// curriculum the blend could keep an update whose correction
+    /// still routed to the wrong section, a false "kept"). Returns
+    /// Ok(true) only when kept *and* every outcome now routes to
+    /// its correct section.
     pub fn learn_from_outcomes_gated(
         &mut self,
         outcomes: &[Outcome],
@@ -1599,6 +2187,17 @@ impl Brain {
         tolerance: f32,
         epochs: usize,
     ) -> Result<bool, BrainError> {
+        if outcomes.is_empty() || epochs == 0 {
+            // Nothing to learn: training on replay alone and
+            // reporting a kept update would mutate the brain
+            // (and its counters) for no correction.
+            return Ok(false);
+        }
+        if !gate_usable(gate)? {
+            return Ok(false);
+        }
+        examples_usable(replay)?;
+        let tolerance = finite_clamp(tolerance, 0.0, 1.0, 0.0);
         let before = self.evaluate(gate).section_accuracy;
         let saved = (
             self.params.clone(),
@@ -1616,7 +2215,10 @@ impl Brain {
             *p = 0.7 * *p + 0.3 * old;
         }
         let after = self.evaluate(gate).section_accuracy;
-        if after + tolerance < before {
+        let learned = outcomes.iter().all(|o| {
+            self.predict(&o.request).section == o.correct_section
+        });
+        if after + tolerance < before || !learned {
             self.params = saved.0;
             self.adam_m = saved.1;
             self.adam_v = saved.2;
@@ -1626,6 +2228,9 @@ impl Brain {
             self.anchor = saved.6;
             return Ok(false);
         }
+        // The anchor is the blended weights actually kept;
+        // train_cosine anchored on the pre-blend result.
+        self.anchor = Some(self.params.clone());
         Ok(true)
     }
 
@@ -1709,8 +2314,8 @@ pub fn trajectory_examples(
     traj: &TrajectoryOutcome,
     gamma: f32,
 ) -> Result<Vec<Example>, BrainError> {
-    let gamma = gamma.clamp(0.0, 1.0);
-    let final_scale = 1.0 + 0.5 * traj.final_reward.clamp(-1.0, 1.0).abs();
+    let gamma = finite_clamp(gamma, 0.0, 1.0, 0.8);
+    let final_scale = 1.0 + 0.5 * finite_clamp(traj.final_reward, -1.0, 1.0, 0.0).abs();
     let n = traj.steps.len();
     let mut out = Vec::new();
     for (i, step) in traj.steps.iter().enumerate() {
@@ -1727,8 +2332,9 @@ pub fn trajectory_examples(
             }
         }
         let discount = gamma.powi((n - 1 - i) as i32);
-        let weight = (reward_weight(step.success, step.reward) * discount * final_scale)
-            .clamp(0.1, 2.5);
+        let weight = finite_clamp(
+            reward_weight(step.success, step.reward) * discount * final_scale,
+            0.1, 2.5, 1.0);
         let tool_refs: Vec<&str> = step.correct_tools.iter().map(|s| s.as_str()).collect();
         let skill_refs: Vec<&str> = step.correct_skills.iter().map(|s| s.as_str()).collect();
         out.push(Example {
@@ -1758,6 +2364,16 @@ impl Brain {
         gate: &[Example],
         tolerance: f32,
     ) -> Result<bool, BrainError> {
+        if examples.is_empty() {
+            // Nothing to learn (see learn_from_outcomes_gated).
+            return Ok(false);
+        }
+        if !gate_usable(gate)? {
+            return Ok(false);
+        }
+        examples_usable(examples)?;
+        examples_usable(replay)?;
+        let tolerance = finite_clamp(tolerance, 0.0, 1.0, 0.0);
         let before = self.evaluate(gate).section_accuracy;
         let saved = (
             self.params.clone(), self.adam_m.clone(), self.adam_v.clone(),
@@ -1786,6 +2402,7 @@ impl Brain {
             self.anchor = saved.6;
             return Ok(false);
         }
+        self.anchor = Some(self.params.clone());
         Ok(true)
     }
 
@@ -1881,7 +2498,7 @@ impl Brain {
         beta: f32,
     ) -> Result<TrainReport, BrainError> {
         let start = std::time::Instant::now();
-        let beta = beta.clamp(0.05, 2.0);
+        let beta = finite_clamp(beta, 0.05, 2.0, 0.3);
         // Reference margins from the anchor, computed once.
         let ref_margins: Vec<f32> = match &self.anchor {
             Some(anchor) => {
@@ -1911,6 +2528,14 @@ impl Brain {
             if data::section_index(&pair.rejected_section).is_none() {
                 return Err(BrainError::UnknownSection(pair.rejected_section.clone()));
             }
+            if pair.chosen_section == pair.rejected_section {
+                // Constant loss, zero gradient, anchor overwritten:
+                // a meaningless pair must not train silently.
+                return Err(BrainError::InvalidPreferencePair(format!(
+                    "chosen and rejected section are both {}",
+                    pair.chosen_section
+                )));
+            }
         }
         let feats_cache: Vec<Vec<usize>> =
             pairs.iter().map(|p| features(&p.request)).collect();
@@ -1925,7 +2550,7 @@ impl Brain {
             }
             let mut epoch_loss = 0f32;
             for chunk in order.chunks(32) {
-                let mut touched = BTreeSet::new();
+                let mut touched = Touched::new();
                 for &idx in chunk {
                     let pair = &pairs[idx];
                     let f = self.forward(&feats_cache[idx]);
@@ -1934,7 +2559,7 @@ impl Brain {
                     let r = data::section_index(&pair.rejected_section).unwrap();
                     let margin = probs[c].max(1e-9).ln() - probs[r].max(1e-9).ln();
                     let z = beta * (margin - ref_margins[idx]);
-                    let w = pair.weight.clamp(0.1, 4.0);
+                    let w = finite_clamp(pair.weight, 0.1, 4.0, 1.0);
                     epoch_loss += w * -sigmoid(z).max(1e-9).ln();
                     // d loss / d margin = -w * beta * sigmoid(-z);
                     // d margin / d logits: chosen +1 - p_c ... via
@@ -1957,13 +2582,13 @@ impl Brain {
                 }
                 let inv = 1.0 / chunk.len() as f32;
                 for g in grad[OFF_W1..].iter_mut() { *g *= inv; }
-                for &b in &touched {
+                for &b in touched.iter() {
                     let base = OFF_EMB + b * EMB_DIM;
                     for g in grad[base..base + EMB_DIM].iter_mut() { *g *= inv; }
                 }
                 self.adam_step(&mut grad, &touched, lr);
                 for g in grad[OFF_W1..].iter_mut() { *g = 0.0; }
-                for &b in &touched {
+                for &b in touched.iter() {
                     let base = OFF_EMB + b * EMB_DIM;
                     for g in grad[base..base + EMB_DIM].iter_mut() { *g = 0.0; }
                 }
@@ -2110,30 +2735,180 @@ pub fn mine_hard_examples(
 /// become `[redacted]`. This is a storage gate, not a proof that
 /// no identifier can slip through -- labelled as such.
 pub fn redact_request(text: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    for tok in text.split_whitespace() {
-        let lower = tok.to_lowercase();
-        let digits = tok.chars().filter(|c| c.is_ascii_digit()).count();
-        let is_secret_shape = lower.contains('@')
-            || lower.starts_with("http://") || lower.starts_with("https://")
-            || lower.starts_with("bearer")
-            || lower.starts_with("sk-") || lower.starts_with("ghp_")
-            || lower.starts_with("xox") || lower.contains("api_key")
-            || lower.contains("apikey") || lower.contains("password")
-            || lower.contains("secret") || lower.contains("token=")
-            || digits >= 7
-            || (tok.len() >= 24
-                && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                && tok.chars().any(|c| c.is_ascii_digit())
-                && tok.chars().any(|c| c.is_ascii_alphabetic()));
-        if is_secret_shape {
-            // Keep a key name for key=value shapes (routing signal),
-            // redact only the value.
-            if let Some((key, _)) = tok.split_once('=') {
-                out.push(format!("{key}=[redacted]"));
-            } else {
-                out.push("[redacted]".to_string());
+    // Shape test for one token (already punctuation-trimmed):
+    // emails/URLs, known key prefixes, secret-named assignments,
+    // long digit runs (any Unicode digits, not only ASCII), and
+    // long opaque tokens including dotted JWT shapes (the old
+    // alphanumeric-only long-token test let JWTs through, and
+    // punctuation-wrapped keys like "(sk-...)" missed the
+    // prefix test).
+    fn secret_shaped(trimmed: &str, lower: &str) -> bool {
+        let digits = trimmed.chars().filter(|c| c.is_numeric()).count();
+        digits >= 7
+            || lower.contains('@')
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("www.")
+            || lower.starts_with("sk-")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("github_pat_")
+            || lower.starts_with("xox")
+            || lower.contains("api_key")
+            || lower.contains("apikey")
+            || lower.contains("password")
+            || lower.contains("secret")
+            || lower.contains("token=")
+            || lower.contains("token:")
+            || (trimmed.len() >= 24
+                && trimmed.chars().all(|c| c.is_ascii_alphanumeric()
+                    || matches!(c, '-' | '_' | '.' | '/' | '+' | '='))
+                && trimmed.chars().any(|c| c.is_ascii_digit())
+                && trimmed.chars().any(|c| c.is_ascii_alphabetic()))
+            || (trimmed.len() >= 24
+                && trimmed.matches('.').count() >= 2
+                && trimmed.chars().all(|c| c.is_ascii_alphanumeric()
+                    || matches!(c, '-' | '_' | '.')))
+    }
+    fn trim_punct(tok: &str) -> &str {
+        tok.trim_matches(|c: char| matches!(c,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            | ',' | ';'))
+    }
+    // Labels whose value is the NEXT token ("Bearer <value>",
+    // "password: <value>"). Bare "token" is excluded: "token
+    // budget" is routing language, not a secret; "token:" with
+    // a colon still counts.
+    fn is_value_label(lower: &str) -> bool {
+        let (label, colon) = match lower.strip_suffix(':') {
+            Some(stripped) => (stripped, true),
+            None => (lower, false),
+        };
+        matches!(label,
+            "bearer" | "authorization" | "password" | "passwd"
+            | "passcode" | "pwd"
+            | "secret" | "api_key" | "apikey" | "api-key"
+            | "credential" | "credentials" | "access_token"
+            | "refresh_token" | "private_key")
+            || (colon && label == "token")
+    }
+
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    // Split phone numbers: a run of digit-ish tokens totalling
+    // 7+ digits ("+93 700 123 4567") is one identifier even
+    // though each token alone is short.
+    let digitish = |tok: &str| -> Option<usize> {
+        let t = trim_punct(tok);
+        let digits = t.chars().filter(|c| c.is_numeric()).count();
+        if digits > 0
+            && t.chars().all(|c| c.is_numeric()
+                || matches!(c, '+' | '-' | '(' | ')'))
+        {
+            Some(digits)
+        } else {
+            None
+        }
+    };
+    let mut phone_run = vec![false; toks.len()];
+    let mut i = 0;
+    while i < toks.len() {
+        if digitish(toks[i]).is_some() {
+            let mut j = i;
+            let mut total = 0usize;
+            while j < toks.len() {
+                match digitish(toks[j]) {
+                    Some(d) => { total += d; j += 1; }
+                    None => break,
+                }
             }
+            if j - i >= 2 && total >= 7 {
+                for slot in &mut phone_run[i..j] {
+                    *slot = true;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for (idx, tok) in toks.iter().enumerate() {
+        let trimmed = trim_punct(tok);
+        let lower = trimmed.to_lowercase();
+        if redact_next {
+            // "Authorization: Bearer <value>", "password is
+            // <value>", "api key is <value>": keep the label
+            // words, redact the value after them.
+            if matches!(lower.as_str(), "bearer" | "is" | "is:" | "=" | ":" | "key") {
+                out.push(tok.to_string());
+                continue;
+            }
+            out.push("[redacted]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if phone_run[idx] {
+            out.push("[redacted]".to_string());
+            continue;
+        }
+        // Bare "token"/"auth" are labels only when a copula
+        // follows ("the token is <value>"); "token budget" is
+        // routing language and stays.
+        let copula_next = toks.get(idx + 1)
+            .map(|next| matches!(
+                trim_punct(next).to_lowercase().as_str(),
+                "is" | "is:" | ":" | "="))
+            .unwrap_or(false);
+        if is_value_label(&lower)
+            || ((lower == "token" || lower == "auth") && copula_next)
+            || (lower == "api"
+                && toks.get(idx + 1)
+                    .map(|next| trim_punct(next).to_lowercase() == "key")
+                    .unwrap_or(false))
+        {
+            out.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        // key=value: keep a plain key name (routing signal),
+        // redact a secret-named or secret-shaped value. A
+        // secret-shaped KEY (email, sk-...) redacts the whole
+        // token instead of leaking through the preserved key.
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key_lower = key.to_lowercase();
+            let plain_key = !key.is_empty()
+                && key.chars().all(|c| c.is_ascii_alphanumeric()
+                    || c == '_' || c == '-');
+            if plain_key
+                && !secret_shaped(key, &key_lower)
+                && (is_secret_key(&key_lower)
+                    || secret_shaped(value, &value.to_lowercase()))
+            {
+                out.push(format!("{key}=[redacted]"));
+                continue;
+            }
+            if secret_shaped(trimmed, &lower) {
+                out.push("[redacted]".to_string());
+                continue;
+            }
+            out.push(tok.to_string());
+            continue;
+        }
+        // key:value with a secret-named key ("password:<value>").
+        if let Some((key, value)) = trimmed.split_once(':') {
+            let key_lower = key.to_lowercase();
+            if !value.is_empty()
+                && key.chars().all(|c| c.is_ascii_alphanumeric()
+                    || c == '_' || c == '-')
+                && is_secret_key(&key_lower)
+            {
+                out.push(format!("{key}:[redacted]"));
+                continue;
+            }
+        }
+        if secret_shaped(trimmed, &lower) {
+            out.push("[redacted]".to_string());
         } else {
             out.push(tok.to_string());
         }
@@ -2153,24 +2928,36 @@ pub fn redact_request(text: &str) -> String {
 pub struct ReplayBuffer {
     capacity: usize,
     next_id: u64,
-    records: Vec<(u64, Outcome)>,
+    records: std::collections::VecDeque<(u64, Outcome)>,
 }
+
+/// Hard retention bound: a caller asking for usize::MAX records
+/// must not turn the bounded buffer into unbounded memory.
+pub const REPLAY_BUFFER_MAX_CAPACITY: usize = 10_000;
 
 impl ReplayBuffer {
     pub fn new(capacity: usize) -> ReplayBuffer {
-        ReplayBuffer { capacity: capacity.max(1), next_id: 1, records: Vec::new() }
+        ReplayBuffer {
+            capacity: capacity.clamp(1, REPLAY_BUFFER_MAX_CAPACITY),
+            next_id: 1,
+            records: std::collections::VecDeque::new(),
+        }
     }
 
     /// Add an outcome; request text is redacted before storage.
     /// Returns the record id. Oldest records are evicted beyond
     /// capacity (bounded memory = bounded retention).
     pub fn add(&mut self, mut outcome: Outcome) -> u64 {
-        outcome.request = redact_request(&outcome.request);
+        // Redact, then bound the retained record size.
+        outcome.request = redact_request(&outcome.request)
+            .chars().take(4_096).collect();
         let id = self.next_id;
-        self.next_id += 1;
-        self.records.push((id, outcome));
+        self.next_id = self.next_id.saturating_add(1);
+        self.records.push_back((id, outcome));
         while self.records.len() > self.capacity {
-            self.records.remove(0);
+            // VecDeque pop_front: Vec::remove(0) made every add
+            // past capacity O(capacity).
+            self.records.pop_front();
         }
         id
     }
@@ -2193,6 +2980,11 @@ impl ReplayBuffer {
     /// Forget every record whose (redacted) request contains the
     /// substring (case-insensitive). Returns how many were removed.
     pub fn forget_matching(&mut self, needle: &str) -> usize {
+        // contains("") matches every record: an empty needle
+        // must forget nothing, not wipe the whole buffer.
+        if needle.trim().is_empty() {
+            return 0;
+        }
         let needle = needle.to_lowercase();
         let before = self.records.len();
         self.records.retain(|(_, o)| !o.request.to_lowercase().contains(&needle));
@@ -2203,7 +2995,7 @@ impl ReplayBuffer {
     /// newest record weight 1.0, each older record multiplied by
     /// `decay` per position (clamped), times the reward weight.
     pub fn to_examples(&self, decay: f32) -> Result<Vec<Example>, BrainError> {
-        let decay = decay.clamp(0.5, 1.0);
+        let decay = finite_clamp(decay, 0.5, 1.0, 0.98);
         let n = self.records.len();
         let mut out = Vec::new();
         for (i, (_, o)) in self.records.iter().enumerate() {
@@ -2220,8 +3012,9 @@ impl ReplayBuffer {
                 }
             }
             let age = (n - 1 - i) as i32;
-            let weight = (reward_weight(o.success, o.reward)
-                * decay.powi(age)).clamp(0.1, 2.5);
+            let weight = finite_clamp(
+                reward_weight(o.success, o.reward) * decay.powi(age),
+                0.1, 2.5, 1.0);
             let tool_refs: Vec<&str> = o.correct_tools.iter().map(|s| s.as_str()).collect();
             let skill_refs: Vec<&str> = o.correct_skills.iter().map(|s| s.as_str()).collect();
             out.push(Example {
@@ -2310,6 +3103,12 @@ impl Brain {
         lr: f32,
         beta: f32,
     ) -> Result<bool, BrainError> {
+        if pairs.is_empty() || epochs == 0 {
+            return Ok(false);
+        }
+        if !gate_usable(gate)? {
+            return Ok(false);
+        }
         let before_ce = self.evaluate(gate).mean_section_ce;
         let saved = (
             self.params.clone(), self.adam_m.clone(), self.adam_v.clone(),
@@ -2317,7 +3116,7 @@ impl Brain {
         );
         self.train_preferences(pairs, epochs, lr, beta)?;
         let after_ce = self.evaluate(gate).mean_section_ce;
-        if after_ce > before_ce * (1.0 + tolerance.max(0.0)) {
+        if after_ce > before_ce * (1.0 + finite_clamp(tolerance, 0.0, 1e6, 0.0)) {
             self.params = saved.0;
             self.adam_m = saved.1;
             self.adam_v = saved.2;
@@ -2326,5 +3125,26 @@ impl Brain {
             return Ok(false);
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leak_names_reuses_the_same_label_slice() {
+        // Continuous learning calls leak_names per outcome (and
+        // per oversampled copy); each call used to Box::leak a
+        // fresh slice, so a long-running agent leaked memory
+        // without bound. The same label set must reuse one slice.
+        let a = leak_names(&["unified_status", "brain_predict"], TOOLS);
+        let b = leak_names(&["unified_status", "brain_predict"], TOOLS);
+        assert!(std::ptr::eq(a, b), "same labels leaked twice");
+        let c = leak_names(&["core.status"], SKILLS);
+        let d = leak_names(&["core.status"], SKILLS);
+        assert!(std::ptr::eq(c, d), "same skill labels leaked twice");
+        assert_eq!(a, ["unified_status", "brain_predict"].as_slice());
+        assert_eq!(c, ["core.status"].as_slice());
     }
 }

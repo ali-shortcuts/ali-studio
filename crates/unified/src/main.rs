@@ -1,7 +1,7 @@
 //! Unified native tool — one Rust binary.
 //! Sections: gateway (NexaRoute role), orchestration (Matrix role),
 //! website (MaxRouter role, native CDP), media (Ali Studio core crate),
-//! news (afghanistan-news backend role), scanner (mr-scanner core role).
+//! news (feeds and reader), scanner (host scanner).
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::collections::BTreeMap;
@@ -33,6 +33,9 @@ mod wave10;
 // loopback Host/Origin + admin-token gates as /admin/*).
 mod wave11_api;
 mod wave11_cli;
+// Wave 21 ext-crate agent tools (web/data/ops), one strict
+// dispatcher shared by MCP, CLI, repl and admin routes.
+mod ext_tools;
 
 // ---------------------------------------------------------------------------
 // Wave 5 lane D: monitor wiring for every path reachable from main, plus
@@ -79,7 +82,12 @@ fn run_monitored(bugs: &BugMonitor, section: Section, site: Option<&str>,
                  ok_codes: &[i32], f: impl FnOnce() -> i32) -> i32 {
     let op = bugs.begin(section, site, kind, operation);
     let code = f();
-    if ok_codes.contains(&code) {
+    // Exit 2 is a usage error for most commands — expected caller
+    // traffic, not a bug (wave 21 monitor inflation). Doctor and
+    // config keep 2 as a real failure finding.
+    let usage_error = code == 2
+        && !matches!(operation, "doctor" | "cli_config");
+    if ok_codes.contains(&code) || usage_error {
         let outcome = if code == 0 { Outcome::Ok } else { Outcome::Observed };
         op.finish_with(outcome, move |e| e.detail_int("exit_code", code as i64));
     } else {
@@ -127,6 +135,19 @@ fn print_help() {
     println!("                                  /api/v1/scanner/last-report  /api/v1/studio/projects  /api/v1/studio/templates");
     println!("                                  /api/v1/studio/queue  /api/v1/orchestration/runs");
     println!("                                  send header X-Unified-Token: <token from: unified admin-token show>");
+    println!("                                  gateway spend routes (/v1/chat/completions, /v1/messages,");
+    println!("                                  /v1/embeddings, /v1/models) and full /status also require that");
+    println!("                                  token (X-Unified-Token, Authorization: Bearer, or x-api-key);");
+    println!("                                  /health and minimal /status stay open for liveness. Local-only");
+    println!("                                  opt-out: UNIFIED_ALLOW_UNAUTHENTICATED_GATEWAY=1 (any local");
+    println!("                                  process can then spend configured provider keys)");
+    println!("                                  more admin routes: /status /v1/embeddings /admin/telegram");
+    println!("                                  /admin/skills /admin/media/tools /admin/pipeline/runs");
+    println!("                                  /admin/engines /admin/agent/summary /admin/agent/behavior");
+    println!("                                  POST /admin/media/run /admin/news/fetch /admin/scan");
+    println!("                                  POST /admin/pipeline/plan /admin/token/rotate");
+    println!("                                  POST /admin/companion/open|list (GET /admin/companion/list");
+    println!("                                  reads the last tab report; POST queues a fresh list)");
     println!("                                  the console asks for the token and keeps it in sessionStorage only");
     println!("                                  web chat (same origin, loopback): http://127.0.0.1:<port>/chat/");
     println!("  unified admin-token show|rotate|path [--config=FILE]");
@@ -183,12 +204,188 @@ fn print_help() {
     println!("  unified agent summary|prompt <request...>  agent training pack");
     println!("  unified engines [probe|ffmpeg-native] [--json]");
     println!("                                  Blender/FFmpeg detection (native vs engine-driven labels, 34 rows)");
-    println!("  unified browser-use probe|plan|actions [--port=N] [--json]");
+    println!("  unified browser-use probe|plan|actions [--port=N] [--json] [--actions-file=F]");
     println!("                                  probe/plan read-only; actions dispatch only into the");
     println!("                                  one already-open tab (never launches a browser)");
-    println!("  unified computer-use probe|plan|actions [--json]");
+    println!("  unified computer-use probe|plan|actions [--json] [--actions-file=F]");
+    println!("  unified help [command]          help for one command (also: <command> --help|-h|help;");
+    println!("                                  help never runs the command; use -- before literal text)");
     println!("                                  capability report + plan; live desktop fails closed");
     println!("  unified dag-demo                orchestration DAG demo through the gateway");
+}
+
+// ---------------------------------------------------------------------------
+// Wave 21: help must never execute. One intercept in `main`, before
+// config discovery, monitor creation, or any command dispatch, covers
+// every command and subcommand uniformly:
+//
+//   unified --help | -h | help [command [subcommand]]
+//   unified <command> --help | -h            (any position before `--`)
+//   unified <command> [subcommand...] --help (e.g. `goal stop --help`)
+//   unified <command> help | <command> <subcommand> help
+//
+// Help prints usage to stdout and exits 0. It creates no config, data
+// dir, monitor file, certificate, server, or state mutation — the
+// wave-21 audit found `serve --help` starting the server, `goal stop
+// --help` stopping goals, `config init --help` writing a file, and
+// `tls-self-signed --help` generating certificates. A literal
+// `--help`/`help` as prompt/request text stays available after `--`
+// (e.g. `unified chat -- --help`), which stops the scan.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+enum HelpRequest {
+    Top,
+    Command(String, Vec<String>),
+    UnknownTopic(String),
+}
+
+fn is_help_flag(token: &str) -> bool {
+    token == "--help" || token == "-h" || token.starts_with("--help=")
+}
+
+fn known_command(name: &str) -> bool {
+    wave10::CLI_COMMANDS.iter().any(|(n, _, _)| *n == name)
+}
+
+/// Plain subcommand-shaped word (no flag, path, URL, or free text),
+/// used to decide whether a following `help` sits in subcommand
+/// position rather than inside a prompt/request.
+fn subcommand_word(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 40
+        && token.chars().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '/'))
+        && !token.starts_with('-')
+}
+
+fn help_request(args: &[String]) -> Option<HelpRequest> {
+    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
+    if is_help_flag(cmd) {
+        return Some(HelpRequest::Top);
+    }
+    if cmd == "help" {
+        return Some(match args.get(2).map(|s| s.as_str()) {
+            None => HelpRequest::Top,
+            Some(topic) if is_help_flag(topic) || topic == "help" =>
+                HelpRequest::Command("help".to_string(), Vec::new()),
+            Some(topic) if known_command(topic) => HelpRequest::Command(
+                topic.to_string(),
+                args.iter().skip(3)
+                    .take_while(|a| subcommand_word(a))
+                    .cloned().collect()),
+            Some(topic) => HelpRequest::UnknownTopic(topic.to_string()),
+        });
+    }
+    // Scan the tail up to a literal `--` separator.
+    let tail = &args[2.min(args.len())..];
+    for (i, token) in tail.iter().enumerate() {
+        if token == "--" {
+            break;
+        }
+        if is_help_flag(token) {
+            let sub: Vec<String> = tail[..i].iter()
+                .take_while(|a| subcommand_word(a)).cloned().collect();
+            return Some(if known_command(cmd) {
+                HelpRequest::Command(cmd.to_string(), sub)
+            } else {
+                HelpRequest::Top
+            });
+        }
+        // `help` in subcommand position: first tail token, or after
+        // one/two plain subcommand words (`goal stop help`,
+        // `telegram automation dry-run help`). After a flag it is
+        // request text (`chat --model=x help` stays a prompt).
+        if token == "help" && i <= 2
+            && tail[..i].iter().all(|a| subcommand_word(a))
+        {
+            return Some(if known_command(cmd) {
+                HelpRequest::Command(cmd.to_string(),
+                    tail[..i].to_vec())
+            } else {
+                HelpRequest::Top
+            });
+        }
+    }
+    None
+}
+
+/// One usage line per top-level command, for `help <command>` and
+/// `<command> --help`. Kept beside `print_help` so the two agree.
+fn command_usage(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "config" => "unified config init [FILE] [--force] | show [--config=FILE] | validate [--config=FILE] | path",
+        "doctor" => "unified doctor [--json] [--lang=en] [--config=FILE]  (exit 0 pass, 1 warnings, 2 failures; progress on stderr)",
+        "serve" => "unified serve [--config=FILE] [--port=N] [--tls ...] [--companion-port=N | --no-companion]",
+        "console" => "unified console [--config=FILE] [--port=N]  (same server as serve, for the web console)",
+        "admin-token" => "unified admin-token show|rotate|path [--config=FILE]",
+        "tls-self-signed" => "unified tls-self-signed [--out-dir=DIR] [--tls-host=H,...]  (writes CA + leaf cert files)",
+        "mcp" => "unified mcp [--profile=core|website|media|all]  (MCP server on stdio)",
+        "status" => "unified status  (section status JSON)",
+        "sites" => "unified sites  (website-model sites, fail-closed where unmapped)",
+        "media-tools" => "unified media-tools  (media tool catalogue names)",
+        "media-call" => "unified media-call <tool> [json-args]",
+        "scan" => "unified scan <host> [ports]  (ports: comma list, 1..=1024 ports)",
+        "news-fetch" => "unified news-fetch <url>",
+        "chat" => "unified chat [--model=M|website:duckai|website:gemma] [--site=SITE] [--system=T] [--temperature=T] [--max-tokens=N] [--stream] [--json] [--] [prompt...]  (website guest models use the one already-open browser)",
+        "models" => "unified models [--json]  (includes website:duckai / website:gemma guest rows)",
+        "providers" => "unified providers [--json]",
+        "telegram" => "unified telegram status|chats|analytics|automation dry-run|reporting|scam-review|doctor|ingest|webhook|review ...",
+        "repl" => "unified repl [--model=M] [--tools]",
+        "studio" => "unified studio tools|search|describe|doctor|call ...",
+        "news" => "unified news parse|fetch|ingest|feeds|bundled|classify|opml-import|opml-export|search ... (fetch/ingest populate the local store; search reads it)",
+        "scanner" => "unified scanner scan|audit|catalog|checks|resolve|suite|registry|options|apk ...",
+        "completion" => "unified completion bash|zsh|fish|powershell [--json]",
+        "about" => "unified about [--json]",
+        "embed" => "unified embed [--model=M] [--json] [--] <text...>",
+        "memory" => "unified memory remember|recall|list ...",
+        "verify" => "unified verify --criteria=\"contains:TEXT;min_len:N\" [--json] [--] <text...>",
+        "templates" => "unified templates list|show <id> [--json]",
+        "plan" => "unified plan [--json] [--max-steps=N] [--] <request...>",
+        "control" => "unified control [--json] [--area=AREA]",
+        "goal" => "unified goal plan|run|status|resume|cancel|schedule|takeover|stop|connectors|research|schedule-list ...",
+        "behavior" => "unified behavior inventory|status|settings|set|timeline|usage|continue|stop ...",
+        "skills" => "unified skills count [--json] | search <query> [--limit=N] [--offset=N] [--json]",
+        "brain" => "unified brain predict <request...> | eval  (predict is time-bounded; eval trains fully)",
+        "agent" => "unified agent summary | prompt <request...> | tools [--json] | tool <name> [json-args]",
+        "engines" => "unified engines [probe|ffmpeg-native] [--json]",
+        "browser-use" => "unified browser-use probe [--port=N] [--json] | plan|actions --actions-file=F [--json] [objective...]",
+        "computer-use" => "unified computer-use probe [--json] | plan|actions --actions-file=F [--json] [objective...]",
+        "dag-demo" => "unified dag-demo",
+        "help" => "unified help [command [subcommand]]",
+        "version" => "unified --version | -V | version",
+        _ => return None,
+    })
+}
+
+/// First tail argument not in the allowlist (exact flags or
+/// `--name=` prefixes), for commands that take no free arguments.
+/// `status extra` used to be silently ignored (wave 21).
+fn unexpected_arg(args: &[String], allowed: &[&str]) -> Option<String> {
+    args.iter().skip(2).find(|a| {
+        !allowed.iter().any(|ok| {
+            if ok.ends_with('=') { a.starts_with(ok) } else { a.as_str() == *ok }
+        })
+    }).cloned()
+}
+
+fn print_command_help(cmd: &str, sub: &[String]) {
+    println!("unified v0.1 — {cmd}");
+    if let Some(usage) = command_usage(cmd) {
+        println!("usage: {usage}");
+    }
+    if !sub.is_empty() {
+        println!("subcommand: {}", sub.join(" "));
+    }
+    if let Some((_, summary, subs)) = wave10::CLI_COMMANDS.iter()
+        .find(|(n, _, _)| *n == cmd)
+    {
+        println!("{summary}");
+        if !subs.is_empty() {
+            println!("subcommands: {}", subs.join(", "));
+        }
+    }
+    println!("help never runs the command; all commands: unified help");
 }
 
 /// Resolved data dir for CLI section state (Telegram store): the
@@ -325,13 +522,33 @@ fn main() {
     unified_core::reset_sigpipe_to_default();
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help").to_string();
-    // Bare help is read-only and lazy: it creates no data dir, bug file
-    // or `.unified/` anywhere (installer-residue fix).
-    if matches!(cmd.as_str(), "help" | "--help" | "-h") {
-        print_help();
-        return;
+    // Help is read-only and lazy, for EVERY command/subcommand: it
+    // creates no data dir, bug file or `.unified/` anywhere, starts
+    // no server, writes no config/certificates, and mutates no state
+    // (wave 21). This runs before config discovery and monitor
+    // creation so nothing at all executes on a help request.
+    match help_request(&args) {
+        Some(HelpRequest::Top) => {
+            print_help();
+            return;
+        }
+        Some(HelpRequest::Command(topic, sub)) => {
+            print_command_help(&topic, &sub);
+            return;
+        }
+        Some(HelpRequest::UnknownTopic(topic)) => {
+            eprintln!("unknown help topic: {topic}");
+            print_help();
+            std::process::exit(2);
+        }
+        None => {}
     }
     if matches!(cmd.as_str(), "--version" | "-V" | "version") {
+        // Bug hunt 2026-12-26: trailing junk was silently ignored.
+        if args.len() > 2 {
+            eprintln!("usage: unified --version");
+            std::process::exit(2);
+        }
         println!("unified v0.1");
         return;
     }
@@ -372,27 +589,48 @@ fn main() {
         }
         "status" => run_monitored(&bugs, Section::Core, None,
             EventKind::Monitor, "cli_status", "STATUS_FAILED", &[0], || {
+                if let Some(bad) = unexpected_arg(&args, &["--json", "--config="]) {
+                    eprintln!("usage: unified status [--json] [--config=FILE] (unexpected {bad:?})");
+                    return 2;
+                }
                 println!("{}", serde_json::to_string_pretty(&status(&cfg, &bugs)).unwrap());
                 0
             }),
         "sites" => run_monitored(&bugs, Section::Website, None,
             EventKind::Discovery, "cli_sites", "SITES_FAILED", &[0], || {
+                if let Some(bad) = unexpected_arg(&args, &["--json", "--config="]) {
+                    eprintln!("usage: unified sites [--config=FILE] (unexpected {bad:?})");
+                    return 2;
+                }
                 println!("{}", serde_json::to_string_pretty(&unified_website::sites()).unwrap());
                 0
             }),
         "media-tools" => run_monitored(&bugs, Section::Media, None,
             EventKind::Media, "cli_media_tools", "MEDIA_TOOLS_FAILED", &[0], || {
+                if let Some(bad) = unexpected_arg(&args, &["--json", "--config="]) {
+                    eprintln!("usage: unified media-tools [--config=FILE] (unexpected {bad:?})");
+                    return 2;
+                }
                 let names = unified_media::media_tool_names();
-                println!("{} media tools (native ali-studio crate, {} dispatchable in-process)",
-                    names.len(), unified_media::media_dispatchable_count());
-                for n in names { println!("{n}"); }
+                // --json was accepted but emitted plain text.
+                if args.iter().any(|a| a == "--json") {
+                    println!("{}", serde_json::to_string_pretty(&json!({
+                        "count": names.len(),
+                        "dispatchable": unified_media::media_dispatchable_count(),
+                        "tools": names,
+                    })).unwrap());
+                } else {
+                    println!("{} media tools (native ali-studio crate, {} dispatchable in-process)",
+                        names.len(), unified_media::media_dispatchable_count());
+                    for n in names { println!("{n}"); }
+                }
                 0
             }),
         "media-call" => run_monitored(&bugs, Section::Media, None,
             EventKind::Tool, "cli_media_call", "MEDIA_CALL_FAILED", &[0], || {
                 // unified media-call <tool> [json-args]
                 let tool = args.get(2).map(|s| s.as_str()).unwrap_or("");
-                if tool.is_empty() {
+                if tool.is_empty() || args.iter().skip(4).any(|a| !a.starts_with("--config=")) {
                     eprintln!("usage: unified media-call <tool> [json-args]");
                     return 2;
                 }
@@ -414,7 +652,7 @@ fn main() {
         "scan" => run_monitored(&bugs, Section::Scanner, None,
             EventKind::Scanner, "cli_scan", "SCAN_FAILED", &[0], || {
                 let host = args.get(2).map(|s| s.as_str()).unwrap_or("");
-                if host.is_empty() {
+                if host.is_empty() || args.iter().skip(4).any(|a| !a.starts_with("--config=")) {
                     eprintln!("usage: unified scan <host> [ports]");
                     return 2;
                 }
@@ -446,7 +684,7 @@ fn main() {
         "news-fetch" => run_monitored(&bugs, Section::News, None,
             EventKind::News, "cli_news_fetch", "NEWS_FETCH_FAILED", &[0], || {
                 let url = args.get(2).map(|s| s.as_str()).unwrap_or("");
-                if url.is_empty() {
+                if url.is_empty() || args.iter().skip(3).any(|a| !a.starts_with("--config=")) {
                     eprintln!("usage: unified news-fetch <url>");
                     return 2;
                 }
@@ -474,7 +712,7 @@ fn main() {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("status");
             let known = ["status", "chats", "analytics", "automation",
                          "reporting", "scam-review", "doctor", "help",
-                         "ingest", "webhook", "review"];
+                         "ingest", "webhook", "review", "health"];
             let op = if known.contains(&sub) {
                 format!("telegram_cli_{}", sub.replace('-', "_"))
             } else {
@@ -490,7 +728,10 @@ fn main() {
         "studio" => run_monitored(&bugs, Section::Media, None,
             EventKind::Media, "cli_studio", "STUDIO_FAILED", &[0], || wave10::studio_cli(&args)),
         "news" => run_monitored(&bugs, Section::News, None,
-            EventKind::News, "cli_news", "NEWS_FAILED", &[0], || wave10::news_cli(cfg.clone(), &args)),
+            EventKind::News, "cli_news", "NEWS_FAILED", &[0], || {
+                let d = cli_data_dir(&args);
+                wave10::news_cli(cfg.clone(), &args, &d)
+            }),
         "scanner" => run_monitored(&bugs, Section::Scanner, None,
             EventKind::Scanner, "cli_scanner", "SCANNER_FAILED", &[0], || wave10::scanner_cli(&args, &bugs)),
         "completion" => run_monitored(&bugs, Section::Core, None,
@@ -544,6 +785,10 @@ fn main() {
             EventKind::Discovery, "cli_computer_use", "COMPUTER_USE_FAILED", &[0], || { let d = cli_data_dir(&args); wave11_cli::computer_use_cli(&args, std::path::Path::new(&d)) }),
         "dag-demo" => run_monitored(&bugs, Section::Orchestration, None,
             EventKind::Orchestration, "cli_dag_demo", "DAG_DEMO_FAILED", &[0], || {
+                if let Some(bad) = unexpected_arg(&args, &["--config="]) {
+                    eprintln!("usage: unified dag-demo (unexpected {bad:?})");
+                    return 2;
+                }
                 let gw = Arc::new(Gateway::new(cfg));
                 let mut dag = Dag::default();
                 // Honour the configured bug_monitor_path, not the global default.
@@ -593,25 +838,254 @@ fn main() {
     }
 }
 
+/// (total monitor events, actual bug/error events) for a bugs.jsonl.
+/// Wave 21: `bugs_recorded` used to be the raw line count, so every
+/// normal start/finish pair and expected 401 inflated the "bugs"
+/// number (44 -> 353 during one audit; console refresh +~140). A bug
+/// is an error-phase event, or a finish carrying a failure outcome
+/// plus a cause — the same definition the core summary uses.
+/// Cached on (path, length, mtime) so status/console polls do not
+/// re-read the whole file every time.
+fn monitor_counts(path: &std::path::Path) -> (usize, usize) {
+    type Cache = std::collections::HashMap<
+        std::path::PathBuf, (u64, Option<std::time::SystemTime>, usize, usize)>;
+    static CACHE: std::sync::OnceLock<Mutex<Cache>> = std::sync::OnceLock::new();
+    let meta = std::fs::metadata(path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta.and_then(|m| m.modified().ok());
+    let cache = CACHE.get_or_init(|| Mutex::new(Cache::new()));
+    if let Some((clen, cmtime, total, errors)) = cache.lock()
+        .unwrap_or_else(|e| e.into_inner()).get(path).copied()
+    {
+        if clen == len && cmtime == mtime {
+            return (total, errors);
+        }
+    }
+    let (mut total, mut errors) = (0usize, 0usize);
+    if let Ok(file) = std::fs::File::open(path) {
+        for line in std::io::BufReader::new(file).lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() { continue; }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            total += 1;
+            let phase = v.get("phase").and_then(Value::as_str).unwrap_or("");
+            let outcome = v.get("outcome").and_then(Value::as_str).unwrap_or("");
+            // An error-kind point with an observed outcome is
+            // expected traffic (401/framing rejects), not a bug.
+            let is_error = matches!(phase, "error" | "finish")
+                && matches!(outcome,
+                    "failed" | "refused" | "timeout" | "abandoned")
+                && (phase == "error"
+                    || v.get("cause").map(Value::is_object).unwrap_or(false));
+            if is_error { errors += 1; }
+        }
+    }
+    cache.lock().unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), (len, mtime, total, errors));
+    (total, errors)
+}
+
+/// Cached media catalogue (388 KB JSON built per call before wave 21)
+/// with optional validated paging for admin/MCP callers.
+fn media_tools_catalogue_cached() -> Value {
+    static CACHE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    CACHE.get_or_init(unified_media::media_tools_catalogue).clone()
+}
+
+fn media_counts_cached() -> (usize, usize) {
+    static CACHE: std::sync::OnceLock<(usize, usize)> =
+        std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| (
+        unified_media::media_tool_names().len(),
+        unified_media::media_dispatchable_count()))
+}
+
+/// Media doctor spawns engine probes; cache 60 s (doctor + MCP).
+fn media_doctor_cached() -> Value {
+    static CACHE: std::sync::OnceLock<Mutex<Option<(
+        std::time::Instant, Value)>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, value)) = &*guard {
+        if at.elapsed() < std::time::Duration::from_secs(60) {
+            return value.clone();
+        }
+    }
+    let value = unified_media::media_doctor();
+    *guard = Some((std::time::Instant::now(), value.clone()));
+    value
+}
+
+fn media_tools_page(limit: Option<usize>, offset: usize) -> Value {
+    let catalogue = media_tools_catalogue_cached();
+    let tools = catalogue["tools"].as_array().cloned().unwrap_or_default();
+    let total = tools.len();
+    let page: Vec<Value> = tools.into_iter().skip(offset)
+        .take(limit.unwrap_or(usize::MAX)).collect();
+    let returned = page.len();
+    json!({
+        "tools": page,
+        "total": total,
+        "returned": returned,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset.saturating_add(returned) < total,
+    })
+}
+
+
+// --- wave 21 verify: news fetch counts + scanner history -----------
+
+/// Bundled-source title for a feed URL, so a bundled fetch is
+/// stored under the source name the registry counts. Verify
+/// defect: ingest stored `source_name = <url>` while
+/// `/api/v1/news/sources` counted by bundled title, so every
+/// bundled source read "0 stored" with 146 stories in the store.
+fn bundled_source_name(url: &str) -> Option<String> {
+    unified_news::bundled::bundled_pack().feeds.iter()
+        .find(|f| f.xml_url == url)
+        .map(|f| f.title.clone())
+}
+
+/// (stored_total, source_stored, latest source items) from the
+/// local news store. Items are the newest `limit` public stories
+/// for the source, in the article JSON shape the UI normalizes.
+fn news_store_snapshot(
+    store: &std::path::Path,
+    source_name: &str,
+    limit: usize,
+) -> (usize, usize, Vec<Value>) {
+    let Ok(db) = unified_news::store::NewsDb::open(store) else {
+        return (0, 0, Vec::new());
+    };
+    let public: Vec<&unified_news::store::Article> =
+        db.articles.iter().filter(|a| a.is_public()).collect();
+    let mut mine: Vec<&unified_news::store::Article> = public.iter()
+        .copied().filter(|a| a.source_name == source_name).collect();
+    mine.sort_by_key(|a| std::cmp::Reverse(a.discovered_ms));
+    let items = mine.iter().take(limit)
+        .map(|a| unified_news::api::article_json(&db, a)).collect();
+    (public.len(), mine.len(), items)
+}
+
+/// Fetch/ingest completion payload: explicit progress (the fetch
+/// is synchronous, so completion is the signal the panel was
+/// missing), fetched/inserted counts, and stored counts read
+/// back from the store — never just the ingest report.
+fn news_fetch_payload(
+    store: &std::path::Path,
+    source_name: &str,
+    fetched: usize,
+    report: &unified_news::store::IngestReport,
+    extra: Value,
+) -> Value {
+    let (stored_total, source_stored, items) =
+        news_store_snapshot(store, source_name, fetched.min(50));
+    let mut v = json!({
+        "ok": true, "ingested": true,
+        "source_name": source_name,
+        "progress": {
+            "state": "completed", "stage": "stored", "percent": 100,
+            "fetched": fetched, "inserted": report.inserted,
+            "stored_total": stored_total,
+            "source_stored": source_stored,
+        },
+        "fetched_count": fetched,
+        "inserted_count": report.inserted,
+        "stored_count": report.inserted,
+        "stored_total": stored_total,
+        "source_stored_count": source_stored,
+        "items": items,
+        "report": serde_json::to_value(report).unwrap_or(json!({})),
+    });
+    if let (Some(dst), Some(src)) =
+        (v.as_object_mut(), extra.as_object())
+    {
+        for (k, val) in src {
+            dst.insert(k.clone(), val.clone());
+        }
+    }
+    v
+}
+
+fn scan_history_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("scanner").join("history.json")
+}
+
+fn read_scan_history(data_dir: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(scan_history_path(data_dir)).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["scans"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// Persist one scan report to the backend history
+/// (`data_dir/scanner/history.json`, newest first, capped) and
+/// `last-report.json` (the `/api/v1/scanner/last-report` shape).
+/// Verify defect: UI scans lived only in browser localStorage
+/// and `GET /admin/scan/history` was hardcoded empty.
+/// Returns the new history length.
+fn persist_scan_history(
+    data_dir: &std::path::Path,
+    report: &Value,
+) -> Result<usize, String> {
+    let dir = data_dir.join("scanner");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("scan history dir: {e}"))?;
+    let now = unified_core::now_ms();
+    let mut entry = report.clone();
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("at".into(), json!(now));
+        obj.insert("created_at".into(), json!(now));
+        obj.insert("source".into(), json!("backend"));
+    }
+    let mut scans = read_scan_history(data_dir);
+    scans.insert(0, entry);
+    scans.truncate(50);
+    let write_atomic = |path: &std::path::Path, v: &Value|
+        -> Result<(), String> {
+        let tmp = path.with_extension(
+            format!("json.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string(v)
+            .map_err(|e| e.to_string())?)
+            .map_err(|e| format!("scan history write: {e}"))?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| format!("scan history replace: {e}"))
+    };
+    write_atomic(&scan_history_path(data_dir),
+                 &json!({"scans": scans}))?;
+    write_atomic(&dir.join("last-report.json"), report)?;
+    Ok(scans.len())
+}
+
+fn scan_history_payload(data_dir: &std::path::Path) -> Value {
+    let scans = read_scan_history(data_dir);
+    json!({"scans": scans, "count": scans.len(),
+           "available": true, "persisted": true})
+}
+
+
 fn status(cfg: &Config, bugs: &BugMonitor) -> Value {
+    let (monitor_events, bug_errors) = monitor_counts(&bugs.path);
     json!({
         "tool": "unified", "version": "v0.1", "native": "rust",
         "sections": {
-            "gateway": {"role": "nexaroute", "providers": cfg.providers.len(),
+            "gateway": {"role": "model gateway", "providers": cfg.providers.len(),
                         "tls": {"enabled": cfg.tls.enabled, "port": cfg.tls.resolved_port(cfg.port),
                                 "self_signed": cfg.tls.self_signed, "cert_configured": cfg.tls.has_cert_pair()},
                         
                         "models": Gateway::new(cfg.clone()).models()["data"]},
-            "orchestration": {"role": "matrix", "dag": true, "verifier": true, "memory": true},
-            "website": {"role": "maxrouter", "sites": unified_website::sites().len(),
+            "orchestration": {"role": "agent orchestration", "dag": true, "verifier": true, "memory": true},
+            "website": {"role": "website models", "sites": unified_website::sites().len(),
                         "mapped": unified_website::sites().iter().filter(|s| s.mapped).count(),
                         "driver": "native CDP websocket client"},
-            "media": {"role": "ali-studio", "tools": unified_media::media_tool_names().len(),
-                      "dispatchable": unified_media::media_dispatchable_count(),
-                      "engine": "ali-studio Rust crate in-process, per-tool dispatch native"},
-            "news": {"role": "afghanistan-news backend", "feeds_configured": cfg.news_feeds.len()},
-            "scanner": {"role": "mr-scanner core", "probes": ["dns", "tcp", "http-banner", "confidence"]},
+            "media": {"role": "media studio", "tools": media_counts_cached().0,
+                      "dispatchable": media_counts_cached().1,
+                      "engine": "native Rust media engine in-process, per-tool dispatch native"},
+            "news": {"role": "news feeds and reader", "feeds_configured": cfg.news_feeds.len()},
+            "scanner": {"role": "host scanner", "probes": ["dns", "tcp", "http-banner", "confidence"]},
             "agent_behavior": {
+                "role": "agent behavior controls",
                 "execution_mode": "guide by default (behavior status)",
                 "surfaces": wave11_cli::BEHAVIOR_SURFACE_COUNT,
                 "mcp_tools": wave11_cli::BEHAVIOR_TOOL_NAMES.len(),
@@ -623,7 +1097,10 @@ fn status(cfg: &Config, bugs: &BugMonitor) -> Value {
                              .map(|v| !v.trim().is_empty()).unwrap_or(false),
                          "webchat": "/chat/"}
         },
-        "bugs_recorded": bugs.count(),
+        // Actual error events only; normal operations are counted
+        // separately and never labelled bugs (wave 21).
+        "bugs_recorded": bug_errors,
+        "monitor_events_recorded": monitor_events,
     })
 }
 
@@ -910,23 +1387,38 @@ fn serve(mut cfg: Config, args: &[String], bugs: &BugMonitor) -> i32 {
         let gw_tls = Arc::clone(&gw);
         let cfg_tls = cfg.clone();
         let admin_tls = Arc::clone(&admin);
+        let tls_max_conn = max_connections();
         std::thread::spawn(move || {
             for stream in tls_listener.incoming() {
+                let Some(_conn_guard) = ConnGuard::try_acquire(tls_max_conn)
+                else {
+                    // Over the connection cap: drop immediately
+                    // rather than queueing unbounded threads.
+                    continue;
+                };
                 let stream = match stream {
                     Ok(s) => s,
                     Err(_) => {
                         bugs_tls.point(Section::Gateway, None, EventKind::Error,
-                            "tls_accept", Outcome::Failed,
+                            "tls_accept", Outcome::Observed,
                             Some(Cause::new("TLS_ACCEPT_FAILED")));
                         continue;
                     }
                 };
+                // Slowloris: a silent peer must not hold a TLS
+                // handshake slot forever (wave 21; the plain
+                // listener already had per-read timeouts).
+                let _ = stream.set_read_timeout(
+                    Some(std::time::Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(
+                    Some(std::time::Duration::from_secs(30)));
                 let bugs_conn = bugs_tls.clone();
                 let gw = Arc::clone(&gw_tls);
                 let cfg = cfg_tls.clone();
                 let admin = Arc::clone(&admin_tls);
                 let tls_config = Arc::clone(&tls_config);
                 std::thread::spawn(move || {
+                    let _conn_guard = _conn_guard;
                     // Wave 9: ALPN dispatch — h2 gets real HTTP/2,
                     // http/1.1 keeps the existing handler unchanged.
                     let handler: Arc<tls::Http11Handler> = Arc::new(
@@ -944,6 +1436,7 @@ fn serve(mut cfg: Config, args: &[String], bugs: &BugMonitor) -> i32 {
         });
     }
     println!("endpoints: GET /health  GET /v1/models  POST /v1/chat/completions  POST /v1/messages  POST /v1/embeddings  GET /status");
+    println!("gateway auth: /v1/* and full /status require the per-install token (X-Unified-Token / Authorization: Bearer / x-api-key; unified admin-token show); /health + minimal /status open; opt-out UNIFIED_ALLOW_UNAUTHENTICATED_GATEWAY=1");
     println!("console:   http://127.0.0.1:{port}/console  (English; loopback only; paste the admin token when asked)");
     println!("web chat:  http://127.0.0.1:{port}/chat/  (English; same-origin gateway, loopback only)");
     println!("screen APIs: GET /api/v1/dashboard /api/v1/models /api/v1/providers /api/v1/usage /api/v1/monitor/timeline /api/v1/monitor/issues /api/v1/telegram/status /api/v1/telegram/review-queue /api/v1/news/headlines /api/v1/news/search /api/v1/scanner/checks /api/v1/scanner/last-report /api/v1/studio/projects /api/v1/studio/templates /api/v1/studio/queue /api/v1/orchestration/runs (same admin token)");
@@ -961,21 +1454,35 @@ fn serve(mut cfg: Config, args: &[String], bugs: &BugMonitor) -> i32 {
     // Companion extension endpoint (authenticated, loopback). Its
     // failure never stops the gateway; see start_companion.
     start_companion(&admin, &cfg, args);
+    let max_conn = max_connections();
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
             Err(_) => {
                 bugs.point(Section::Gateway, None, EventKind::Error, "http_accept",
-                    Outcome::Failed, Some(Cause::new("HTTP_ACCEPT_FAILED")));
+                    Outcome::Observed, Some(Cause::new("HTTP_ACCEPT_FAILED")));
                 continue;
             }
         };
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+        let Some(conn_guard) = ConnGuard::try_acquire(max_conn) else {
+            let (_, ctype, headers, payload) = json_reply(503, json!({
+                "error": {"code": "TOO_MANY_CONNECTIONS",
+                          "en": format!("connection limit ({max_conn}) reached; retry shortly (UNIFIED_MAX_CONNECTIONS)"),
+                          "fa": ""}}));
+            write_buffered_reply(&mut stream, 503, &ctype, &headers, &payload);
+            continue;
+        };
+        // Per-read timeout well under the handler's overall 10 s
+        // request deadline, so a silent peer frees its slot fast.
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
         let gw = Arc::clone(&gw);
         let cfg = cfg.clone();
         let admin = Arc::clone(&admin);
-        std::thread::spawn(move || handle_conn(&mut stream, &gw, &cfg, &admin));
+        std::thread::spawn(move || {
+            let _conn_guard = conn_guard;
+            handle_conn(&mut stream, &gw, &cfg, &admin);
+        });
     }
     #[allow(unreachable_code)]
     0
@@ -1138,60 +1645,200 @@ fn write_stream_head<S: Write + ?Sized>(stream: &mut S, code: u16, content_type:
 /// listeners so both transports serve identical endpoints.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEADERS: usize = 128;
+/// Overall request-read deadline (headers + body). A per-read
+/// timeout alone is a slowloris invitation: one byte per interval
+/// resets it forever (wave 21). Streaming *responses* are not
+/// bounded by this — only reading the request is.
+const REQUEST_READ_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(10);
+const DEFAULT_MAX_CONNECTIONS: usize = 32;
+
+/// Bounded concurrent connections (HTTP + HTTPS share the budget):
+/// thread-per-connection with no cap let a local peer exhaust
+/// threads/memory (16 MiB body x unbounded connections).
+struct ConnGuard;
+static ACTIVE_CONNECTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+impl ConnGuard {
+    fn try_acquire(max: usize) -> Option<ConnGuard> {
+        use std::sync::atomic::Ordering;
+        let mut current = ACTIVE_CONNECTIONS.load(Ordering::SeqCst);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match ACTIVE_CONNECTIONS.compare_exchange_weak(
+                current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Some(ConnGuard),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn max_connections() -> usize {
+    std::env::var("UNIFIED_MAX_CONNECTIONS").ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| (1..=256).contains(n))
+        .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+}
+
+/// Header-block terminator: CRLF or bare LF (wave 21: an LF-only
+/// request hung until timeout). Returns (head_len, total_len) where
+/// head is `buf[..head_len]` and the body starts at `total_len`.
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i < buf.len() {
+        if buf[i] == b'\n' {
+            if buf.get(i + 1) == Some(&b'\n') {
+                return Some((i, i + 2));
+            }
+            if buf.get(i + 1) == Some(&b'\r')
+                && buf.get(i + 2) == Some(&b'\n')
+            {
+                return Some((i, i + 3));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finish a monitored HTTP operation: 5xx is a bug, expected client
+/// errors (400/401/403/404/405/422/429...) are observed traffic,
+/// never recorded as bugs (wave 21 monitor inflation).
+fn finish_http_op(op: unified_core::bug_monitor::OperationGuard,
+                  code: u16, cause_prefix: &str) {
+    if code >= 500 {
+        op.error_with(Cause::new(format!("{cause_prefix}_{code}")),
+                      move |e| e.detail_int("http_status", code as i64));
+    } else {
+        let outcome = if code < 400 { Outcome::Ok } else { Outcome::Observed };
+        op.finish_with(outcome,
+                       move |e| e.detail_int("http_status", code as i64));
+    }
+}
 
 fn handle_conn<S: Read + Write + ?Sized>(stream: &mut S, gw: &Gateway, cfg: &Config, admin: &AdminState) {
-    // Bounded read: header cap, body cap, exactly one valid
-    // Content-Length, no chunked transfer-encoding (smuggling /
-    // huge-payload defence). Oversized or malformed framing gets a
-    // 413/400 and the connection closes; memory stays bounded no
-    // matter what the peer sends.
+    // Bounded read: header cap + header-count cap, body cap, exactly
+    // one valid Content-Length, no chunked transfer-encoding
+    // (smuggling / huge-payload defence), CRLF or bare-LF header
+    // termination, and an overall read deadline so a slowloris drip
+    // cannot hold the connection (wave 21). Oversized or malformed
+    // framing gets a 413/400/408 and the connection closes; memory
+    // stays bounded no matter what the peer sends.
+    let deadline = std::time::Instant::now() + REQUEST_READ_DEADLINE;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let mut header_end: Option<usize> = None;
+    let mut head_len: usize = 0;
     let mut content_len: Option<usize> = None;
-    let mut framing_error: Option<(u16, &str, &str)> = None;
+    let mut framing_error: Option<(u16, &str, String)> = None;
     loop {
+        if std::time::Instant::now() >= deadline {
+            framing_error = Some((408, "REQUEST_TIMEOUT",
+                "request headers/body did not arrive within 10 seconds".into()));
+            break;
+        }
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);
                 if header_end.is_none() {
-                    if let Some(pos) = find(&buf, b"\r\n\r\n") {
-                        if pos + 4 > MAX_HEADER_BYTES {
+                    if let Some((hl, total)) = find_header_end(&buf) {
+                        if total > MAX_HEADER_BYTES {
                             framing_error = Some((413, "HEADER_TOO_LARGE",
-                                "request headers exceed 64 KiB"));
+                                "request headers exceed 64 KiB".into()));
                             break;
                         }
-                        header_end = Some(pos + 4);
-                        let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
-                        for line in head.lines().skip(1) {
-                            // Trim leading whitespace so a folded /
-                            // indented framing header cannot smuggle
-                            // a second Content-Length past the check.
-                            let line = line.trim_start();
-                            if let Some(v) = line.strip_prefix("content-length:") {
-                                let parsed = v.trim().parse::<usize>().ok();
+                        head_len = hl;
+                        header_end = Some(total);
+                        let head = String::from_utf8_lossy(&buf[..hl]).to_string();
+                        let mut lines = head.split('\n');
+                        let request_line = lines.next().unwrap_or("")
+                            .trim_end_matches('\r');
+                        let mut rl = request_line.split_whitespace();
+                        let (method, path, version) =
+                            (rl.next(), rl.next(), rl.next());
+                        let method_ok = method.map(|m| {
+                            !m.is_empty() && m.len() <= 16
+                                && m.chars().all(|c| c.is_ascii_uppercase()
+                                    || c == '-')
+                        }).unwrap_or(false);
+                        let path_ok = path.map(|p| {
+                            p.starts_with('/') && p.len() <= 8192
+                        }).unwrap_or(false);
+                        let version_ok = matches!(version,
+                            None | Some("HTTP/1.0") | Some("HTTP/1.1"));
+                        if !method_ok || !path_ok || !version_ok
+                            || rl.next().is_some()
+                        {
+                            framing_error = Some((400, "BAD_REQUEST_LINE",
+                                "request line must be: METHOD /path HTTP/1.1".into()));
+                            break;
+                        }
+                        let mut header_count = 0usize;
+                        for raw_line in lines {
+                            let line = raw_line.trim_end_matches('\r');
+                            if line.is_empty() { continue; }
+                            header_count += 1;
+                            if header_count > MAX_HEADERS {
+                                framing_error = Some((413, "TOO_MANY_HEADERS",
+                                    format!("request has more than {MAX_HEADERS} headers")));
+                                break;
+                            }
+                            // No obs-fold: a folded/indented header
+                            // line is rejected, never unfolded into
+                            // a smuggled second framing header.
+                            if line.starts_with([' ', '\t']) {
+                                framing_error = Some((400, "BAD_HEADER",
+                                    "folded header lines are not accepted".into()));
+                                break;
+                            }
+                            let Some((name, value)) = line.split_once(':') else {
+                                framing_error = Some((400, "BAD_HEADER",
+                                    "every header line must be Name: value".into()));
+                                break;
+                            };
+                            let name = name.trim().to_ascii_lowercase();
+                            if name.is_empty()
+                                || !name.chars().all(|c| c.is_ascii_alphanumeric()
+                                    || matches!(c, '-' | '_'))
+                            {
+                                framing_error = Some((400, "BAD_HEADER",
+                                    "invalid header name".into()));
+                                break;
+                            }
+                            if name == "content-length" {
+                                let parsed = value.trim().parse::<usize>().ok();
                                 if content_len.is_some() || parsed.is_none() {
                                     framing_error = Some((400, "BAD_CONTENT_LENGTH",
-                                        "exactly one numeric Content-Length header is required"));
+                                        "exactly one numeric Content-Length header is required".into()));
                                     break;
                                 }
                                 content_len = parsed;
-                            } else if line.starts_with("transfer-encoding:") {
+                            } else if name == "transfer-encoding" {
                                 framing_error = Some((400, "TRANSFER_ENCODING_UNSUPPORTED",
-                                    "chunked transfer-encoding is not accepted; send Content-Length"));
+                                    "chunked transfer-encoding is not accepted; send Content-Length".into()));
                                 break;
                             }
                         }
                         if framing_error.is_some() { break; }
                         if content_len.unwrap_or(0) > MAX_BODY_BYTES {
                             framing_error = Some((413, "BODY_TOO_LARGE",
-                                "request body exceeds 16 MiB"));
+                                "request body exceeds 16 MiB".into()));
                             break;
                         }
                     } else if buf.len() > MAX_HEADER_BYTES {
                         framing_error = Some((413, "HEADER_TOO_LARGE",
-                            "request headers exceed 64 KiB"));
+                            "request headers exceed 64 KiB".into()));
                         break;
                     }
                 }
@@ -1199,7 +1846,7 @@ fn handle_conn<S: Read + Write + ?Sized>(stream: &mut S, gw: &Gateway, cfg: &Con
                     if buf.len() >= he + content_len.unwrap_or(0) { break; }
                     if buf.len() > he + MAX_BODY_BYTES {
                         framing_error = Some((413, "BODY_TOO_LARGE",
-                            "request body exceeds 16 MiB"));
+                            "request body exceeds 16 MiB".into()));
                         break;
                     }
                 }
@@ -1207,9 +1854,14 @@ fn handle_conn<S: Read + Write + ?Sized>(stream: &mut S, gw: &Gateway, cfg: &Con
             Err(_) => break,
         }
     }
+    if framing_error.is_none() && header_end.is_none() && !buf.is_empty() {
+        framing_error = Some((400, "INCOMPLETE_REQUEST",
+            "request headers were not terminated (expected a blank line)".into()));
+    }
     if let Some((code, err_code, message)) = framing_error {
+        // Expected peer misbehaviour is observed traffic, not a bug.
         admin.monitor().point(Section::Gateway, None, EventKind::Error,
-            "http_framing_rejected", Outcome::Failed,
+            "http_framing_rejected", Outcome::Observed,
             Some(Cause::new(err_code)));
         let (_, ctype, headers, payload) = json_reply(code, json!({"error": {
             "code": err_code, "en": message, "fa": message}}));
@@ -1221,18 +1873,46 @@ fn handle_conn<S: Read + Write + ?Sized>(stream: &mut S, gw: &Gateway, cfg: &Con
     if let Some(he) = header_end {
         buf.truncate(he + content_len.unwrap_or(0));
     }
-    let text = String::from_utf8_lossy(&buf).to_string();
-    let mut parts = text.splitn(2, "\r\n\r\n");
-    let head = parts.next().unwrap_or("");
-    let body_text = parts.next().unwrap_or("");
+    let he = header_end.unwrap_or(buf.len());
+    let head_owned = String::from_utf8_lossy(&buf[..head_len]).to_string();
+    let head = head_owned.as_str();
+    let body_text = String::from_utf8_lossy(&buf[he..]).to_string();
     let mut it = head.split_whitespace();
-    let method = it.next().unwrap_or("");
+    let method_owned = it.next().unwrap_or("").to_string();
+    // HEAD is GET without a body (handled at write time).
+    let is_head = method_owned == "HEAD";
+    let method = if is_head { "GET" } else { method_owned.as_str() };
     let raw_path = it.next().unwrap_or("");
     let (path, query) = match raw_path.split_once('?') {
         Some((p, q)) => (p, q),
         None => (raw_path, ""),
     };
-    let body: Value = serde_json::from_str(body_text).unwrap_or(json!({}));
+    // Malformed JSON is a 400 naming the real problem (wave 21: it
+    // used to become {} and surface as "model is required").
+    let body: Value = if body_text.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str::<Value>(&body_text) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) if method == "GET" => json!({}),
+            Ok(_) => {
+                let (_, ctype, headers, payload) = json_reply(400, json!({
+                    "error": {"code": "INVALID_JSON_OBJECT",
+                              "en": "request body must be a JSON object",
+                              "fa": "request body must be a JSON object"}}));
+                write_buffered_reply(stream, 400, &ctype, &headers, &payload);
+                return;
+            }
+            Err(e) => {
+                let message = format!("request body is not valid JSON: {e}");
+                let (_, ctype, headers, payload) = json_reply(400, json!({
+                    "error": {"code": "INVALID_JSON",
+                              "en": message, "fa": message}}));
+                write_buffered_reply(stream, 400, &ctype, &headers, &payload);
+                return;
+            }
+        }
+    };
     // API key for per-key rate limiting: Authorization: Bearer … or
     // x-api-key (Anthropic). The key itself is never logged.
     let api_key = head.lines().find_map(|line| {
@@ -1285,10 +1965,79 @@ fn handle_conn<S: Read + Write + ?Sized>(stream: &mut S, gw: &Gateway, cfg: &Con
         } else {
             None
         };
+
+    // Gateway auth decision (wave 21, fail-closed): loopback alone
+    // is not authentication — any local process could spend the
+    // configured provider keys through unauthenticated chat, and
+    // full /status exposed section state. Spend routes, /v1/models
+    // and full /status now require the per-install admin token
+    // (X-Unified-Token, Authorization: Bearer, or x-api-key — the
+    // shape OpenAI/Anthropic clients already send), or a gateway
+    // virtual key when virtual keys are configured (validated by
+    // the gateway itself). /health and minimal /status stay open
+    // for liveness. Explicit local-only opt-out:
+    // UNIFIED_ALLOW_UNAUTHENTICATED_GATEWAY=1.
+    let allow_unauth_gateway = std::env::var(
+        "UNIFIED_ALLOW_UNAUTHENTICATED_GATEWAY")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let presented_keys: Vec<String> = [
+        header_value(&headers, "x-unified-token").map(|v| v.trim().to_string()),
+        header_value(&headers, "authorization").and_then(|v| {
+            let v = v.trim();
+            v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))
+                .map(|k| k.trim().to_string())
+        }),
+        header_value(&headers, "x-api-key").map(|v| v.trim().to_string()),
+    ].into_iter().flatten().filter(|k| !k.is_empty()).collect();
+    let admin_key_ok = presented_keys.iter()
+        .any(|k| matches!(admin.auth.check(Some(k)), AdminAuthCheck::Ok));
+    let virtual_key_presented = presented_keys.iter()
+        .any(|k| k.starts_with("sk-"))
+        && admin.app.as_ref()
+            .map(|app| feature_sections(app).virtual_keys_enabled)
+            .unwrap_or(false);
+    let gateway_authorized = allow_unauth_gateway || admin_key_ok
+        || virtual_key_presented;
+    let protected_gateway = matches!((method, path),
+        ("POST", "/v1/chat/completions")
+        | ("POST", "/v1/messages")
+        | ("POST", "/v1/embeddings")
+        | ("GET", "/v1/models"));
+    let gateway_auth_reject: Option<HttpReply> =
+        if protected_gateway && !gateway_authorized {
+            if matches!(admin.auth.check(None), AdminAuthCheck::Unavailable)
+                && !virtual_key_presented
+            {
+                Some(json_reply(503, json!({"error": {
+                    "code": "GATEWAY_AUTH_UNAVAILABLE",
+                    "en": "admin token file is unusable, so gateway routes fail closed; repair with: unified admin-token rotate",
+                    "fa": "",
+                }})))
+            } else {
+                Some((401, "application/json".to_string(),
+                    vec![("Cache-Control".into(), "no-store".into()),
+                         ("X-Content-Type-Options".into(), "nosniff".into()),
+                         ("WWW-Authenticate".into(),
+                          "Bearer realm=\"unified-gateway\"".into())],
+                    json!({"error": {
+                        "code": "GATEWAY_TOKEN_REQUIRED",
+                        "en": "gateway routes require the per-install token: send X-Unified-Token, Authorization: Bearer <token>, or x-api-key (get it with: unified admin-token show); local-only opt-out: UNIFIED_ALLOW_UNAUTHENTICATED_GATEWAY=1",
+                        "fa": "",
+                    }}).to_string()))
+            }
+        } else {
+            None
+        };
     let reply = if let Some((operation, cause, reject)) = gate_reject {
         // Cause code only — the rejected Host/Origin value is not recorded.
         admin.monitor().point(Section::Gateway, None, EventKind::Error,
-            operation, Outcome::Failed, Some(Cause::new(cause)));
+            operation, Outcome::Observed, Some(Cause::new(cause)));
+        reject
+    } else if let Some(reject) = gateway_auth_reject {
+        admin.monitor().point(Section::Gateway, None, EventKind::Error,
+            "gateway_auth_rejected", Outcome::Observed,
+            Some(Cause::new("GATEWAY_TOKEN_REQUIRED")));
         reject
     } else if path == "/v1/embeddings" || path.starts_with("/admin/virtual-keys") {
         // Wave 9 wiring: embeddings + virtual-key admin go through
@@ -1301,15 +2050,7 @@ fn handle_conn<S: Read + Write + ?Sized>(stream: &mut S, gw: &Gateway, cfg: &Con
             op = op.model(model.to_string());
         }
         let resp = gw.handle_http(method, path, &headers, &body);
-        if resp.status >= 400 {
-            let code = resp.status;
-            op.error_with(Cause::new(format!("GATEWAY_HTTP_{code}")),
-                          move |e| e.detail_int("http_status", code as i64));
-        } else {
-            let code = resp.status;
-            op.finish_with(Outcome::Ok,
-                           move |e| e.detail_int("http_status", code as i64));
-        }
+        finish_http_op(op, resp.status, "GATEWAY_HTTP");
         (resp.status, resp.content_type, resp.headers, resp.body)
     } else if is_console_or_admin_path(path) {
         // Presented admin token (value never logged/recorded). The
@@ -1385,23 +2126,36 @@ fn handle_conn<S: Read + Write + ?Sized>(stream: &mut S, gw: &Gateway, cfg: &Con
                 .map(|p| p.id.clone()).collect();
             admin.live.record_chat(&model, provider.as_deref(), resp.status,
                                    usage, &candidates);
-            if resp.status >= 400 {
-                let code = resp.status;
-                op.error_with(Cause::new(format!("GATEWAY_HTTP_{code}")),
-                              move |e| e.detail_int("http_status", code as i64));
-            } else {
-                let code = resp.status;
-                op.finish_with(Outcome::Ok,
-                               move |e| e.detail_int("http_status", code as i64));
-            }
+            finish_http_op(op, resp.status, "GATEWAY_HTTP");
             admin.live.record_http(method, path, resp.status);
             return;
         }
         let r: HttpReply = match (method, path) {
             ("GET", "/health") => (200, "application/json".to_string(), Vec::new(),
                 json!({"ok": true, "tool": "unified", "version": "v0.1"}).to_string()),
-            ("GET", "/status") => (200, "application/json".to_string(), Vec::new(),
-                status(cfg, &admin.monitor()).to_string()),
+            ("GET", "/status") => {
+                if gateway_authorized {
+                    (200, "application/json".to_string(), Vec::new(),
+                     status(cfg, &admin.monitor()).to_string())
+                } else if !presented_keys.is_empty() {
+                    // A presented-but-wrong token fails closed; it
+                    // never silently downgrades to the public view.
+                    (401, "application/json".to_string(),
+                     vec![("WWW-Authenticate".into(),
+                           "Bearer realm=\"unified-gateway\"".into())],
+                     json!({"error": {
+                         "code": "GATEWAY_TOKEN_REQUIRED",
+                         "en": "full /status requires the per-install token (unified admin-token show)",
+                         "fa": "",
+                     }}).to_string())
+                } else {
+                    (200, "application/json".to_string(), Vec::new(),
+                     json!({"ok": true, "tool": "unified",
+                            "version": "v0.1", "authenticated": false,
+                            "note": "minimal liveness view; full section status requires the per-install token (X-Unified-Token) or GET /admin/status"})
+                     .to_string())
+                }
+            }
             ("GET", "/v1/models") => {
                 let resp = gw.handle_http(method, path, &headers, &body);
                 (resp.status, resp.content_type, resp.headers, resp.body)
@@ -1423,18 +2177,30 @@ fn handle_conn<S: Read + Write + ?Sized>(stream: &mut S, gw: &Gateway, cfg: &Con
                                        usage, &candidates);
                 (resp.status, resp.content_type, resp.headers, resp.body)
             }
-            _ => (404, "application/json".to_string(), Vec::new(),
-                json!({"error": {"code": "NO_ROUTE", "message": "no such route"}}).to_string()),
+            _ => {
+                let allowed: &[&str] = match path {
+                    "/health" | "/status" | "/v1/models" => &["GET", "HEAD"],
+                    "/v1/chat/completions" | "/v1/messages"
+                    | "/v1/embeddings" => &["POST"],
+                    _ => &[],
+                };
+                if method == "OPTIONS" && !allowed.is_empty() {
+                    (204, "application/json".to_string(),
+                     vec![("Allow".into(), allowed.join(", "))],
+                     String::new())
+                } else if !allowed.is_empty() {
+                    (405, "application/json".to_string(),
+                     vec![("Allow".into(), allowed.join(", "))],
+                     json!({"error": {"code": "METHOD_NOT_ALLOWED",
+                         "message": format!("{path} allows {}", allowed.join(", "))}})
+                     .to_string())
+                } else {
+                    (404, "application/json".to_string(), Vec::new(),
+                     json!({"error": {"code": "NO_ROUTE", "message": "no such route"}}).to_string())
+                }
+            }
         };
-        if r.0 >= 400 {
-            let code = r.0;
-            op.error_with(Cause::new(format!("GATEWAY_HTTP_{code}")),
-                          move |e| e.detail_int("http_status", code as i64));
-        } else {
-            let code = r.0;
-            op.finish_with(Outcome::Ok,
-                           move |e| e.detail_int("http_status", code as i64));
-        }
+        finish_http_op(op, r.0, "GATEWAY_HTTP");
         r
     };
     // A /metrics scrape is not recorded (monitor or counters), or
@@ -1443,7 +2209,24 @@ fn handle_conn<S: Read + Write + ?Sized>(stream: &mut S, gw: &Gateway, cfg: &Con
         admin.live.record_http(method, path, reply.0);
     }
     let (code, content_type, extra_headers, payload) = reply;
-    write_buffered_reply(stream, code, &content_type, &extra_headers, &payload);
+    if is_head {
+        // HEAD: same headers (including Content-Length), no body.
+        let mut head = format!(
+            "HTTP/1.1 {code} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            if code < 400 { "OK" } else { "Error" }, payload.len());
+        for (name, value) in &extra_headers {
+            if name.chars().any(|c| c == '\r' || c == '\n' || c == ':')
+                || value.chars().any(|c| c == '\r' || c == '\n') {
+                continue;
+            }
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.flush();
+    } else {
+        write_buffered_reply(stream, code, &content_type, &extra_headers, &payload);
+    }
 }
 
 /// `unified tls-self-signed [--out-dir=DIR] [--tls-host=H,...]`
@@ -1503,10 +2286,6 @@ fn tls_self_signed(args: &[String]) -> i32 {
     println!("serve:  unified serve --tls-cert={cert} --tls-key={key}");
     println!("verify: curl --cacert {ca} https://127.0.0.1:8788/health");
     0
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// `website_snapshot` tool definition (wave 7 lane E snapshot, wired
@@ -1641,7 +2420,8 @@ fn probe_call_from_args(name: &str, a: &Value) -> Result<Option<u16>, String> {
     };
     for key in obj.keys() {
         if !(name == "browser_use_probe" && key == "debug_port") {
-            return Err(bad(format!("unknown argument '{key}'")));
+            return Err(bad(format!("unknown argument '{}'",
+                mcp_hygiene::bounded_echo(key))));
         }
     }
     match obj.get("debug_port") {
@@ -1650,6 +2430,256 @@ fn probe_call_from_args(name: &str, a: &Value) -> Result<Option<u16>, String> {
             .filter(|n| (1..=65535).contains(n))
             .map(|n| Some(n as u16))
             .ok_or_else(|| bad("'debug_port' must be an integer 1..=65535".into())),
+    }
+}
+
+/// Wave-21 coding-agent tools (agent-ext-code), read-only slice.
+/// The crate was built standalone and never wired in: not a
+/// workspace member and no consumer, so the agent could not use it
+/// at all. Only the read-only operations are exposed here
+/// (repo map, text search, diff review); `apply_patch` and
+/// `run_tests` write/execute and stay unexposed until they sit
+/// behind the approval/sandbox layer. Listed in every profile,
+/// like the probe tools. Search/map output is secret-redacted and
+/// the walk already skips hidden files (`.env` included), ignored
+/// files, binaries and symlinks.
+const CODE_TOOL_NAMES: &[&str] = &[
+    "code_repo_map", "code_search", "code_review_diff",
+];
+
+fn is_code_tool(name: &str) -> bool {
+    CODE_TOOL_NAMES.contains(&name)
+}
+
+fn code_tool_defs() -> Vec<Value> {
+    let annotations = json!({
+        "readOnlyHint": true, "destructiveHint": false,
+        "idempotentHint": true, "openWorldHint": false
+    });
+    let root = json!({ "type": "string", "minLength": 1,
+        "description": "Local project directory to inspect (read-only)." });
+    vec![
+        json!({
+            "name": "code_repo_map",
+            "title": "Ranked repo map",
+            "description": "Read-only ranked map of a local project: ignore-aware walk, definition symbols per file, reference-graph ranking, rendered within a character budget. Focus terms boost files defining or naming them. Hidden/ignored/binary files and symlinks are skipped; output is secret-redacted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root": root.clone(),
+                    "budget_chars": { "type": "integer", "minimum": 500,
+                        "maximum": 64000, "default": 16000 },
+                    "focus": { "type": "array", "maxItems": 20,
+                        "items": { "type": "string", "maxLength": 100 },
+                        "description": "Identifiers to personalise ranking." }
+                },
+                "required": ["root"],
+                "additionalProperties": false
+            },
+            "annotations": annotations.clone()
+        }),
+        json!({
+            "name": "code_search",
+            "title": "Code text search",
+            "description": "Read-only literal text search over a local project (ignore-aware, binary/hidden/symlink skipping, optional whole-word and include glob, capped results with optional context lines). No regex. Returned lines are secret-redacted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root": root,
+                    "query": { "type": "string", "minLength": 1,
+                        "maxLength": 500 },
+                    "case_sensitive": { "type": "boolean", "default": true },
+                    "whole_word": { "type": "boolean", "default": false },
+                    "include_glob": { "type": "string", "maxLength": 200,
+                        "description": "Glob on the relative path, e.g. '*.rs'." },
+                    "max_results": { "type": "integer", "minimum": 1,
+                        "maximum": 200, "default": 50 },
+                    "context_lines": { "type": "integer", "minimum": 0,
+                        "maximum": 5, "default": 0 }
+                },
+                "required": ["root", "query"],
+                "additionalProperties": false
+            },
+            "annotations": annotations.clone()
+        }),
+        json!({
+            "name": "code_review_diff",
+            "title": "Diff review",
+            "description": "Read-only deterministic review of a unified diff before it is applied: possible hard-coded secret (error), deleted/removed tests, panic-prone constructs, unsafe added, debug output, unresolved markers, oversized file change, code change without test change. Applies nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "diff": { "type": "string", "minLength": 1,
+                        "description": "Unified diff text (max 1 MiB)." }
+                },
+                "required": ["diff"],
+                "additionalProperties": false
+            },
+            "annotations": annotations
+        }),
+    ]
+}
+
+/// Strict argument object for a code tool: unknown keys are errors,
+/// matching the declared schemas (same rule as the probe tools).
+fn code_args<'a>(name: &str, a: &'a Value, allowed: &[&str])
+    -> Result<&'a serde_json::Map<String, Value>, String>
+{
+    let obj = match a {
+        Value::Object(o) => o,
+        _ => return Err(format!(
+            "invalid arguments for {name}: arguments must be an object")),
+    };
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "invalid arguments for {name}: unknown argument '{}'",
+                mcp_hygiene::bounded_echo(key)));
+        }
+    }
+    Ok(obj)
+}
+
+fn code_root(name: &str, obj: &serde_json::Map<String, Value>)
+    -> Result<std::path::PathBuf, String>
+{
+    let root = obj.get("root").and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!(
+            "invalid arguments for {name}: missing required 'root'"))?;
+    let path = std::path::Path::new(root);
+    if !path.is_dir() {
+        return Err(format!(
+            "invalid arguments for {name}: 'root' is not an existing directory"));
+    }
+    // Canonicalise so the reported root is the real directory the
+    // walk ran in (symlinked roots resolve once, here).
+    path.canonicalize().map_err(|e| format!("{name}: cannot resolve root: {e}"))
+}
+
+fn code_int(name: &str, obj: &serde_json::Map<String, Value>, key: &str,
+            lo: u64, hi: u64, default: u64) -> Result<u64, String>
+{
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.as_u64().filter(|n| (lo..=hi).contains(n))
+            .ok_or_else(|| format!(
+                "invalid arguments for {name}: '{key}' must be an integer {lo}..={hi}")),
+    }
+}
+
+fn code_bool(name: &str, obj: &serde_json::Map<String, Value>, key: &str,
+             default: bool) -> Result<bool, String>
+{
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!(
+            "invalid arguments for {name}: '{key}' must be a boolean")),
+    }
+}
+
+fn code_tool_dispatch(name: &str, a: &Value) -> Result<Value, String> {
+    use unified_orchestration::assurance::redact_secrets;
+    match name {
+        "code_repo_map" => {
+            let obj = code_args(name, a, &["root", "budget_chars", "focus"])?;
+            let root = code_root(name, obj)?;
+            let budget = code_int(name, obj, "budget_chars", 500, 64_000, 16_000)? as usize;
+            let focus: Vec<String> = match obj.get("focus") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => {
+                    if items.len() > 20 {
+                        return Err(format!(
+                            "invalid arguments for {name}: 'focus' allows at most 20 terms"));
+                    }
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item.as_str().filter(|s| s.chars().count() <= 100) {
+                            Some(s) => out.push(s.to_string()),
+                            None => return Err(format!(
+                                "invalid arguments for {name}: 'focus' terms must be strings of at most 100 characters")),
+                        }
+                    }
+                    out
+                }
+                Some(_) => return Err(format!(
+                    "invalid arguments for {name}: 'focus' must be an array")),
+            };
+            let map = agent_ext_code::build_repo_map(
+                &root, &agent_ext_code::RepoMapOptions::default())
+                .map_err(|e| format!("{name}: {e}"))?;
+            Ok(json!({
+                "root": root.display().to_string(),
+                "file_count": map.files.len(),
+                "symbol_count": map.total_symbols(),
+                "budget_chars": budget,
+                "map": redact_secrets(&map.render(budget, &focus)),
+            }))
+        }
+        "code_search" => {
+            let obj = code_args(name, a, &["root", "query", "case_sensitive",
+                "whole_word", "include_glob", "max_results", "context_lines"])?;
+            let root = code_root(name, obj)?;
+            let query = obj.get("query").and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 500)
+                .ok_or_else(|| format!(
+                    "invalid arguments for {name}: 'query' must be 1..=500 characters"))?;
+            let include_glob = match obj.get("include_glob") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.chars().count() <= 200 => Some(s.clone()),
+                Some(_) => return Err(format!(
+                    "invalid arguments for {name}: 'include_glob' must be a string of at most 200 characters")),
+            };
+            let opts = agent_ext_code::SearchOptions {
+                case_sensitive: code_bool(name, obj, "case_sensitive", true)?,
+                whole_word: code_bool(name, obj, "whole_word", false)?,
+                include_glob,
+                max_results: code_int(name, obj, "max_results", 1, 200, 50)? as usize,
+                context_lines: code_int(name, obj, "context_lines", 0, 5, 0)? as usize,
+                ..agent_ext_code::SearchOptions::default()
+            };
+            let hits = agent_ext_code::search_text(&root, query, &opts)
+                .map_err(|e| format!("{name}: {e}"))?;
+            let redact_lines = |lines: &[String]| -> Vec<String> {
+                lines.iter().map(|l| redact_secrets(l)).collect()
+            };
+            Ok(json!({
+                "root": root.display().to_string(),
+                "query": query,
+                "hit_count": hits.len(),
+                "hits": hits.iter().map(|h| json!({
+                    "path": h.path.to_string_lossy().replace('\\', "/"),
+                    "line": h.line,
+                    "column": h.column,
+                    "text": redact_secrets(&h.text),
+                    "context_before": redact_lines(&h.context_before),
+                    "context_after": redact_lines(&h.context_after),
+                })).collect::<Vec<_>>(),
+            }))
+        }
+        "code_review_diff" => {
+            let obj = code_args(name, a, &["diff"])?;
+            let diff = obj.get("diff").and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 1_048_576)
+                .ok_or_else(|| format!(
+                    "invalid arguments for {name}: 'diff' must be 1..=1048576 bytes"))?;
+            let report = agent_ext_code::review_diff(diff);
+            Ok(json!({
+                "files_changed": report.files_changed,
+                "additions": report.additions,
+                "deletions": report.deletions,
+                "has_errors": report.has_errors(),
+                "findings": report.findings.iter().map(|f| json!({
+                    "severity": f.severity.as_str(),
+                    "path": f.path,
+                    "rule": f.rule,
+                    "message": redact_secrets(&f.message),
+                })).collect::<Vec<_>>(),
+            }))
+        }
+        other => Err(format!("unknown tool: {}",
+            mcp_hygiene::bounded_echo(other))),
     }
 }
 
@@ -1676,8 +2706,39 @@ fn mcp_tools_list(profile: ToolProfile) -> Value {
         // Wave 19 behavior tools (goal/browser/computer/behavior) are
         // listed in every profile, like the probe tools.
         tools.extend(wave11_cli::behavior_mcp_tool_defs());
+        // Wave 21 read-only coding tools, every profile.
+        tools.extend(code_tool_defs());
+        // Wave 21 ext tools (web/data/ops), every profile.
+        tools.extend(ext_tools::ext_tool_defs());
     }
     list
+}
+
+/// MCP initialize result whose instructions state the exact
+/// number of tools `tools/list` returns for this profile
+/// (core + every tool this binary registers on top).
+fn mcp_initialize_result(params: &Value, profile: ToolProfile) -> Value {
+    let mut result = mcp_hygiene::initialize_result_with_count(
+        params, profile, mcp_listed_tool_count(profile));
+    if let Some(text) = result["instructions"].as_str() {
+        result["instructions"] = json!(format!(
+            "{text} website_snapshot (read-only accessibility \
+             snapshot) is listed in the website/all profiles; \
+             telegram_* tools manage the Telegram section \
+             (Bot API only, token from the environment, no \
+             token-connect tool); goal_*/behavior_*/\
+             browser_use_*/computer_use_* tools plan and run \
+             agent goals with guide/do, overlay cards, \
+             sensitive review and budget pause (browser \
+             actions only into the one already-open tab, \
+             live desktop fails closed); code_repo_map/\
+             code_search/code_review_diff inspect a local \
+             project read-only (patch apply and test runs \
+             are not exposed); web_*/data_*/ops_* tools \
+             extract pages/tables and scan/inventory/score \
+             supplied text only (no network, no writes)."));
+    }
+    result
 }
 
 fn mcp_listed_tool_count(profile: ToolProfile) -> usize {
@@ -1686,6 +2747,8 @@ fn mcp_listed_tool_count(profile: ToolProfile) -> usize {
         + wave10::TELEGRAM_TOOL_NAMES.len()
         + PROBE_TOOL_NAMES.len()
         + wave11_cli::BEHAVIOR_TOOL_NAMES.len()
+        + CODE_TOOL_NAMES.len()
+        + ext_tools::EXT_TOOL_NAMES.len()
 }
 
 /// Validate `website_snapshot` arguments strictly (unknown keys and
@@ -1705,7 +2768,8 @@ fn snapshot_call_from_args(
         if !matches!(key.as_str(),
             "site" | "mode" | "find_role" | "find_name" | "max_nodes" | "debug_port")
         {
-            return Err(bad(format!("unknown argument '{key}'")));
+            return Err(bad(format!("unknown argument '{}'",
+                mcp_hygiene::bounded_echo(key))));
         }
     }
     let site = obj.get("site").and_then(Value::as_str)
@@ -1773,6 +2837,10 @@ fn mcp_tool_taxonomy(name: &str) -> (Section, EventKind) {
         | "ffmpeg_native_status" => (Section::Media, EventKind::Media),
         "skills_search" => (Section::Core, EventKind::Discovery),
         "brain_predict" | "agent_summary" | "agent_prompt" =>
+            (Section::Orchestration, EventKind::Tool),
+        "code_repo_map" | "code_search" | "code_review_diff" =>
+            (Section::Orchestration, EventKind::Tool),
+        name if ext_tools::is_ext_tool(name) =>
             (Section::Orchestration, EventKind::Tool),
         other if wave10::is_telegram_tool(other) =>
             (Section::Telegram, EventKind::Tool),
@@ -1969,9 +3037,24 @@ fn mcp_dispatch(
             .map(|items| json!(items)),
         "scanner_scan" => {
             let host = a["host"].as_str().unwrap_or("127.0.0.1");
-            let ports: Vec<u16> = a["ports"].as_array()
-                .map(|arr| arr.iter().filter_map(|p| p.as_u64().map(|p| p as u16)).collect())
-                .unwrap_or_else(|| vec![80, 443]);
+            let ports: Vec<u16> = match a.get("ports") {
+                None | Some(Value::Null) => vec![80, 443],
+                Some(Value::Array(arr)) => {
+                    if arr.is_empty() || arr.len() > 1024 {
+                        return Err("scanner_scan: ports must contain 1..=1024 ports".into());
+                    }
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for p in arr {
+                        match p.as_u64().filter(|n| (1..=65535).contains(n)) {
+                            Some(n) => parsed.push(n as u16),
+                            None => return Err(
+                                "scanner_scan: each port must be an integer 1..=65535".into()),
+                        }
+                    }
+                    parsed
+                }
+                Some(_) => return Err("scanner_scan: ports must be an array".into()),
+            };
             if a["suite"].as_bool().unwrap_or(false) {
                 let mut options = unified_scanner::suite::SuiteOptions {
                     policy: unified_scanner::depth::TargetPolicy::NamedHost,
@@ -1983,9 +3066,21 @@ fn mcp_dispatch(
                 if let Some(timing) = a["timing"].as_u64() {
                     options.timing_level = timing.min(5) as u8;
                 }
-                if let Some(udp) = a["udp_ports"].as_array() {
-                    options.udp_ports = udp.iter()
-                        .filter_map(|p| p.as_u64().map(|p| p as u16)).collect();
+                if let Some(udp) = a.get("udp_ports") {
+                    let arr = udp.as_array()
+                        .ok_or("scanner_scan: udp_ports must be an array")?;
+                    if arr.len() > 1024 {
+                        return Err("scanner_scan: udp_ports must contain at most 1024 ports".into());
+                    }
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for p in arr {
+                        match p.as_u64().filter(|n| (1..=65535).contains(n)) {
+                            Some(n) => parsed.push(n as u16),
+                            None => return Err(
+                                "scanner_scan: each udp port must be an integer 1..=65535".into()),
+                        }
+                    }
+                    options.udp_ports = parsed;
                 }
                 unified_scanner::suite::run_suite(host, &options)
                     .map(|r| serde_json::to_value(r).unwrap())
@@ -2003,17 +3098,51 @@ fn mcp_dispatch(
                 .and_then(|r| serde_json::to_value(&r)
                     .map_err(|e| format!("apk report serialize failed: {e}")))
         }
-        "media_doctor" => Ok(unified_media::media_doctor()),
-        "media_tools" => Ok(unified_media::media_tools_catalogue()),
+        "media_doctor" => Ok(media_doctor_cached()),
+        "media_tools" => {
+            let limit = match a.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64()
+                    .filter(|n| (1..=500).contains(n))
+                    .map(|n| n as usize)
+                    .ok_or("media_tools: limit must be an integer 1..=500")?),
+            };
+            let offset = match a.get("offset") {
+                None | Some(Value::Null) => 0usize,
+                Some(v) => v.as_u64()
+                    .filter(|n| *n <= 100_000)
+                    .map(|n| n as usize)
+                    .ok_or("media_tools: offset must be an integer 0..=100000")?,
+            };
+            Ok(media_tools_page(limit, offset))
+        }
         // Wave 15: skills/brain/agent/engines were CLI/web-only;
         // dispatch through the same wave11_cli helpers as the CLI
         // and admin routes so every surface returns the same shape.
-        "skills_search" => Ok(wave11_cli::skills_search_json(
-            a["query"].as_str().unwrap_or(""),
-            a["limit"].as_u64().unwrap_or(50) as usize)),
-        "brain_predict" => Ok(wave11_cli::brain_predict_json(
+        "skills_search" => {
+            let limit = match a.get("limit") {
+                None | Some(Value::Null) => 50usize,
+                Some(v) => v.as_u64()
+                    .filter(|n| (1..=200).contains(n))
+                    .map(|n| n as usize)
+                    .ok_or("skills_search: limit must be an integer 1..=200")?,
+            };
+            let offset = match a.get("offset") {
+                None | Some(Value::Null) => 0usize,
+                Some(v) => v.as_u64()
+                    .filter(|n| *n <= 100_000)
+                    .map(|n| n as usize)
+                    .ok_or("skills_search: offset must be an integer 0..=100000")?,
+            };
+            let query = a["query"].as_str().unwrap_or("");
+            if query.chars().count() > 500 {
+                return Err("skills_search: query exceeds 500 characters".into());
+            }
+            Ok(wave11_cli::skills_search_page_json(query, limit, offset))
+        }
+        "brain_predict" => wave11_cli::brain_predict_json(
             std::path::Path::new(data_dir),
-            a["request"].as_str().unwrap_or(""))),
+            a["request"].as_str().unwrap_or("")),
         "agent_summary" => Ok(agent_training::pack_summary()),
         "agent_prompt" => Ok(json!(
             agent_training::system_prompt_for(
@@ -2033,6 +3162,9 @@ fn mcp_dispatch(
         other if wave11_cli::is_behavior_tool(other) =>
             wave11_cli::behavior_mcp_dispatch(
                 other, a, std::path::Path::new(data_dir)),
+        other if is_code_tool(other) => code_tool_dispatch(other, a),
+        other if ext_tools::is_ext_tool(other) =>
+            ext_tools::ext_tool_dispatch(other, a),
         other if wave10::is_telegram_tool(other) =>
             wave10::telegram_mcp_dispatch(other, a, data_dir, bugs),
         // Ali Studio catalogue tools dispatch natively in-process.
@@ -2042,7 +3174,8 @@ fn mcp_dispatch(
             unified_media::dispatch_media_tool(other, a)
                 .map_err(|e| e.to_string())
         }
-        other => Err(format!("unknown tool: {other}")),
+        other => Err(format!("unknown tool: {}",
+            mcp_hygiene::bounded_echo(other))),
     }
 }
 
@@ -2085,6 +3218,8 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
     catalogue.extend(wave10::telegram_mcp_tools());
     catalogue.extend(probe_tool_defs());
     catalogue.extend(wave11_cli::behavior_mcp_tool_defs());
+    catalogue.extend(code_tool_defs());
+    catalogue.extend(ext_tools::ext_tool_defs());
 
     bugs.point(Section::Mcp, None, EventKind::Lifecycle, "mcp_start",
         Outcome::Observed, None);
@@ -2175,8 +3310,8 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
         }
         // Notifications (method, no id) are never answered.
         if mcp_hygiene::is_notification(&msg) {
-            bugs.point(Section::Mcp, None, EventKind::Lifecycle,
-                "mcp_notification", Outcome::Observed, None);
+            // Routine notifications are not monitor events
+            // (wave 21 monitor inflation).
             continue;
         }
         let id = msg.get("id").cloned();
@@ -2190,35 +3325,11 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
                     bugs.point(Section::Mcp, None, EventKind::Lifecycle,
                         "mcp_elicitation_offered", Outcome::Observed, None);
                 }
-                let mut result =
-                    mcp_hygiene::initialize_result_with_profile(params, profile);
-                // mcp_hygiene counts its 19 core + meta tools; add the
-                // snapshot tool this binary registers on top.
-                if let Some(text) = result["instructions"].as_str() {
-                    result["instructions"] = json!(format!(
-                        "{text} website_snapshot (read-only accessibility \
-                         snapshot) is listed in the website/all profiles; \
-                         telegram_* tools manage the Telegram section \
-                         (Bot API only, token from the environment, no \
-                         token-connect tool); goal_*/behavior_*/\
-                         browser_use_*/computer_use_* tools plan and run \
-                         agent goals with guide/do, overlay cards, \
-                         sensitive review and budget pause (browser \
-                         actions only into the one already-open tab, \
-                         live desktop fails closed); total listed tools in \
-                         this session: {}.",
-                        mcp_listed_tool_count(profile)));
-                }
-                bugs.point(Section::Mcp, None, EventKind::Lifecycle,
-                    "mcp_initialize", Outcome::Ok, None);
+                let result = mcp_initialize_result(params, profile);
                 Ok(result)
             }
             "ping" => Ok(mcp_hygiene::ping_result()),
-            "tools/list" => {
-                bugs.point(Section::Mcp, None, EventKind::Tool,
-                    "mcp_tools_list", Outcome::Ok, None);
-                Ok(mcp_tools_list(profile))
-            }
+            "tools/list" => Ok(mcp_tools_list(profile)),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
                 let arguments = params.get("arguments")
@@ -2240,6 +3351,8 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
                             .filter(|n| *n == "website_snapshot"
                                 || wave10::is_telegram_tool(n)
                                 || is_probe_tool(n)
+                                || is_code_tool(n)
+                                || ext_tools::is_ext_tool(n)
                                 || wave11_cli::is_behavior_tool(n))
                             .map(|n| n.to_string())
                     } else {
@@ -2276,10 +3389,13 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
                         Some(Ok(MetaOutcome::Dispatch(r))) =>
                             Call::Dispatch(r.name, r.arguments),
                         Some(Err(e)) => Call::Rejected(e),
-                        None => Call::Rejected(format!("unknown tool: {name}")),
+                        None => Call::Rejected(format!("unknown tool: {}",
+                            mcp_hygiene::bounded_echo(name))),
                     }
                 } else if name == "website_snapshot" || wave10::is_telegram_tool(name)
-                    || is_probe_tool(name) || wave11_cli::is_behavior_tool(name) {
+                    || is_probe_tool(name) || is_code_tool(name)
+                    || ext_tools::is_ext_tool(name)
+                    || wave11_cli::is_behavior_tool(name) {
                     match extra_gate(name) {
                         Some(reject) => Call::Rejected(reject),
                         None => Call::Dispatch(name.to_string(), arguments.clone()),
@@ -2339,17 +3455,22 @@ fn mcp(cfg: Config, bugs: &BugMonitor, args: &[String]) -> i32 {
                         Ok(v)
                     }
                     Err(e) => {
-                        op.error(Cause::new("MCP_TOOL_FAILED"));
+                        // Caller errors (bad arguments, unknown
+                        // tool, profile gate) are observed traffic,
+                        // not bugs (wave 21 monitor inflation).
+                        if matches!(mcp_error_kind(&e).as_str(),
+                            "invalid_arguments" | "unknown_tool" | "profile")
+                        {
+                            op.finish(Outcome::Observed);
+                        } else {
+                            op.error(Cause::new("MCP_TOOL_FAILED"));
+                        }
                         Ok(mcp_hygiene::tool_result_error(
                             &mcp_error_kind(&e), &e))
                     }
                 }
             }
-            "resources/list" => {
-                bugs.point(Section::Mcp, None, EventKind::Discovery,
-                    "mcp_resources_list", Outcome::Ok, None);
-                Ok(mcp_hygiene::resources_list())
-            }
+            "resources/list" => Ok(mcp_hygiene::resources_list()),
             "resources/templates/list" =>
                 Ok(mcp_hygiene::resource_templates_list()),
             "resources/read" => {
@@ -3454,9 +4575,69 @@ fn cert_validity(pem: &str) -> Option<(i64, i64)> {
 /// Run every doctor check and return the structured result. Shared by
 /// `unified doctor` (CLI render + exit code) and `GET /admin/doctor`
 /// (console), so both always report the identical checks.
+/// Spawn a doctor probe on a channel so the join can time out:
+/// a hung probe (CDP, media engine, DNS) must degrade to a warning,
+/// never hang doctor/console forever (wave 21 doctor speed).
+fn spawn_timed<T, F>(f: F) -> std::sync::mpsc::Receiver<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(f()); });
+    rx
+}
+
+fn recv_timed<T>(rx: &std::sync::mpsc::Receiver<T>, secs: u64)
+    -> Option<T>
+{
+    rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
+}
+
 fn run_doctor(app: &AppConfig) -> Doctor {
+    run_doctor_progress(app, false)
+}
+
+fn run_doctor_progress(app: &AppConfig, progress: bool) -> Doctor {
     let mut d = Doctor { checks: Vec::new() };
     let cfg = &app.core;
+    // Wave 21: the slow independent probes run in parallel instead
+    // of serially (doctor took 10-15 s CLI, 40 s via admin, with no
+    // progress output). Check order in the report is unchanged;
+    // each thread is joined where its result is rendered.
+    let media_doc_thread = spawn_timed(media_doctor_cached);
+    let cdp_port = app.cdp_port;
+    let cdp_thread = spawn_timed(move || {
+        one_browser::probe_browser(cdp_port).map(|info| {
+            let tabs = one_browser::list_tabs(cdp_port).unwrap_or_default()
+                .iter().map(|t| (t.is_page(), t.url.clone()))
+                .collect::<Vec<_>>();
+            (info.browser, tabs)
+        })
+    });
+    let browser_exe_cfg = app.browser_executable.clone();
+    let browser_exe_thread = spawn_timed(move || {
+        one_browser::find_browser_executable(
+            browser_exe_cfg.as_deref().map(std::path::Path::new))
+    });
+    let scanner_thread = spawn_timed(|| {
+        unified_scanner::resolve("localhost")
+    });
+    let bug_path_thread = {
+        let path = app.bug_monitor_path.clone();
+        spawn_timed(move || {
+            unified_core::validate::summarize_bug_file(
+                std::path::Path::new(&path))
+                .map(|summary| (summary.parsed, summary.malformed))
+                .map_err(|e| (e.kind(), e.to_string()))
+        })
+    };
+    let note = |section: &str| {
+        if progress {
+            eprintln!("doctor: checking {section}...");
+        }
+    };
+    note("config");
 
     // --- config ---
     let (errors, warnings) = validate_app(&app);
@@ -3486,6 +4667,7 @@ fn run_doctor(app: &AppConfig) -> Doctor {
             "see: unified config show", "");
     }
 
+    note("gateway");
     // --- gateway ---
     let enabled: Vec<_> = cfg.providers.iter().filter(|p| p.enabled).collect();
     let model_count: usize = enabled.iter().map(|p| p.models.len()).sum();
@@ -3733,9 +4915,12 @@ fn run_doctor(app: &AppConfig) -> Doctor {
         }
     }
 
+    note("website");
     // --- website: browser / CDP / one-browser state ---
-    match one_browser::find_browser_executable(
-        app.browser_executable.as_deref().map(std::path::Path::new)) {
+    match recv_timed(&browser_exe_thread, 3).unwrap_or_else(|| {
+        one_browser::find_browser_executable(
+            app.browser_executable.as_deref().map(std::path::Path::new))
+    }) {
         Some(exe) if exe.exists() => d.pass("website", "website.browser_executable",
             format!("browser executable found: {}", exe.display()),
             format!("{}", exe.display())),
@@ -3750,20 +4935,20 @@ fn run_doctor(app: &AppConfig) -> Doctor {
             "install Chrome/Edge, or set website.browser_executable in unified.json",
             ""),
     }
-    match one_browser::probe_browser(app.cdp_port) {
-        Ok(info) => {
-            let tabs = one_browser::list_tabs(app.cdp_port).unwrap_or_default();
-            let pages: Vec<_> = tabs.iter().filter(|t| t.is_page()).collect();
+    match recv_timed(&cdp_thread, 3)
+        .unwrap_or_else(|| Err("CDP probe timed out".into())) {
+        Ok((browser, tabs)) => {
+            let pages: Vec<_> = tabs.iter().filter(|(is_page, _)| *is_page).collect();
             let site_tabs: Vec<String> = unified_website::sites().iter()
-                .filter(|s| pages.iter().any(|t| one_browser::tab_matches_site(&t.url, s.id)))
+                .filter(|s| pages.iter().any(|(_, url)| one_browser::tab_matches_site(url, s.id)))
                 .map(|s| site_display_label(s.id).to_string()).collect();
             d.pass("website", "website.cdp",
                 format!("one browser reachable on CDP port {} ({}); {} page tab(s){}",
-                    app.cdp_port, scrub_versions(&info.browser), pages.len(),
+                    app.cdp_port, scrub_versions(&browser), pages.len(),
                     if site_tabs.is_empty() { String::new() }
                     else { format!("; site tabs open: {}", site_tabs.join(", ")) }),
                 format!("{} {} {} {}",
-                    app.cdp_port, scrub_versions(&info.browser), pages.len(),
+                    app.cdp_port, scrub_versions(&browser), pages.len(),
                     if site_tabs.is_empty() { String::new() }
                     else { format!("{}", site_tabs.join(", ")) }));
         }
@@ -3831,9 +5016,9 @@ fn run_doctor(app: &AppConfig) -> Doctor {
         d.add("website", &format!("website.site.{}", site.id), status, en, fa, hint_en, hint_fa);
     }
 
+    note("media");
     // --- media ---
-    let media_total = unified_media::media_tool_names().len();
-    let media_dispatchable = unified_media::media_dispatchable_count();
+    let (media_total, media_dispatchable) = media_counts_cached();
     if media_total > 0 && media_dispatchable == media_total {
         d.pass("media", "media.tools",
             format!("{media_total} media tools, all {media_dispatchable} dispatchable natively in-process"),
@@ -3845,8 +5030,13 @@ fn run_doctor(app: &AppConfig) -> Doctor {
             "this is a build problem; record it in the bug monitor and report it",
             "");
     }
-    let media_doc = unified_media::media_doctor();
-    if let Some(lines) = media_doc["doctor"].as_array() {
+    let media_doc = recv_timed(&media_doc_thread, 10).unwrap_or_else(|| json!({"lines": [], "timed_out": true}));
+    if media_doc["timed_out"].as_bool() == Some(true) {
+        d.add("media", "media.engine", CheckStatus::Warn,
+            "media engine probe timed out after 10 s; doctor did not wait for it".into(),
+            "".into(),
+            "retry doctor; full lines via MCP media_doctor", "");
+    } else if let Some(lines) = media_doc["doctor"].as_array() {
         let bad: Vec<String> = lines.iter().filter_map(|l| l.as_str())
             .filter(|l| !l.starts_with("[OK]"))
             .map(|l| scrub_versions(l)).collect();
@@ -3865,6 +5055,7 @@ fn run_doctor(app: &AppConfig) -> Doctor {
         }
     }
 
+    note("news");
     // --- news ---
     let feeds = cfg.news_feeds.len();
     let sample = unified_news::parse_feed(
@@ -3890,8 +5081,10 @@ fn run_doctor(app: &AppConfig) -> Doctor {
             "");
     }
 
+    note("scanner");
     // --- scanner ---
-    match unified_scanner::resolve("localhost") {
+    match recv_timed(&scanner_thread, 3)
+        .unwrap_or_else(|| Err("DNS resolve timed out".to_string())) {
         Ok(addrs) => d.pass("scanner", "scanner.readiness",
             format!("scanner DNS works (localhost -> {}); probes: dns/tcp/http-banner/confidence",
                 addrs.join(", ")),
@@ -3903,6 +5096,7 @@ fn run_doctor(app: &AppConfig) -> Doctor {
             "check system DNS/network settings", ""),
     }
 
+    note("orchestration");
     // --- orchestration ---
     // Built-in sample must use the verifier's criterion syntax
     // (`contains:<needle>`); a bare word is an unknown criterion and
@@ -3921,6 +5115,7 @@ fn run_doctor(app: &AppConfig) -> Doctor {
             "");
     }
 
+    note("storage");
     // --- disk / data dir / bug monitor ---
     match dir_writable(&app.data_dir) {
         Ok(_) => d.pass("storage", "storage.data_dir",
@@ -3994,24 +5189,32 @@ fn run_doctor(app: &AppConfig) -> Doctor {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    match unified_core::validate::summarize_bug_file(bug_path) {
-        Ok(summary) if summary.malformed > 0 => d.add("storage", "storage.bug_monitor",
+    let bug_summary = recv_timed(&bug_path_thread, 5).unwrap_or_else(|| {
+        Err((std::io::ErrorKind::TimedOut,
+             "bug monitor summary timed out".to_string()))
+    });
+    match bug_summary {
+        Ok((parsed, malformed)) if malformed > 0 => d.add("storage", "storage.bug_monitor",
             CheckStatus::Warn,
             format!("bug monitor {}: {} record(s), {} malformed line(s)",
-                app.bug_monitor_path, summary.parsed, summary.malformed),
+                app.bug_monitor_path, parsed, malformed),
             format!("{} {} {}",
-                app.bug_monitor_path, summary.parsed, summary.malformed),
+                app.bug_monitor_path, parsed, malformed),
             "send the whole file back for diagnosis; malformed lines are counted, not fatal",
             ""),
-        Ok(summary) => d.pass("storage", "storage.bug_monitor",
-            format!("bug monitor {}: {} record(s) recorded", app.bug_monitor_path, summary.parsed),
-            format!("{} {}", app.bug_monitor_path, summary.parsed)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => d.pass("storage", "storage.bug_monitor",
+        Ok((parsed, _)) => {
+            let (_, bug_errors) = monitor_counts(bug_path);
+            d.pass("storage", "storage.bug_monitor",
+                format!("bug monitor {}: {} monitor event(s), {} bug/error event(s) recorded",
+                    app.bug_monitor_path, parsed, bug_errors),
+                format!("{} {} {}", app.bug_monitor_path, parsed, bug_errors));
+        }
+        Err((kind, _)) if kind == std::io::ErrorKind::NotFound => d.pass("storage", "storage.bug_monitor",
             format!("bug monitor {}: no failures recorded yet (file created on first failure)",
                 app.bug_monitor_path),
             format!("{}",
                 app.bug_monitor_path)),
-        Err(e) => d.add("storage", "storage.bug_monitor", CheckStatus::Fail,
+        Err((_, e)) => d.add("storage", "storage.bug_monitor", CheckStatus::Fail,
             format!("bug monitor {} unreadable: {e}", app.bug_monitor_path),
             format!("{} {e}", app.bug_monitor_path),
             "fix permissions or set \"bug_monitor_path\" in unified.json",
@@ -4041,6 +5244,19 @@ fn doctor_json(app: &AppConfig, d: &Doctor) -> Value {
 }
 
 fn doctor_cmd(args: &[String]) -> i32 {
+    // Validate flags BEFORE running any check (wave 21:
+    // `doctor --bogus-flag` ran the full doctor and ignored it;
+    // `--lang=xx` ran ~10 s first, then failed).
+    if let Some(bad) = unexpected_arg(args, &["--json", "--lang=", "--config="]) {
+        eprintln!("usage: unified doctor [--json] [--lang=en] [--config=FILE] (unexpected {bad:?})");
+        return 2;
+    }
+    if let Some(lang) = flag_value(args, "--lang=") {
+        if Lang::parse(lang).is_none() {
+            eprintln!("doctor: --lang must be en (legacy fa is accepted and renders English), got {lang:?}");
+            return 2;
+        }
+    }
     let want_json = has_flag(args, "--json");
     let lang_hint = flag_value(args, "--lang=").and_then(Lang::parse).unwrap_or(Lang::En);
     let app = match load_app_config(args) {
@@ -4060,7 +5276,8 @@ fn doctor_cmd(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let d = run_doctor(&app);
+    eprintln!("doctor: running checks (progress on stderr; results on stdout)...");
+    let d = run_doctor_progress(&app, true);
     // --- render ---
     let (pass, warn, fail) = d.counts();
     let exit = d.exit_code();
@@ -4933,6 +6150,10 @@ struct AdminState {
     companion_port: std::sync::OnceLock<u16>,
     /// Why the companion endpoint is not running, when known.
     companion_error: Mutex<Option<String>>,
+    /// Cached doctor report (wave 21): /admin/doctor took 40 s
+    /// uncached and the console polls it. 30 s TTL, `?refresh=1`
+    /// forces a fresh run; the response labels cached/age honestly.
+    doctor_cache: Mutex<Option<(std::time::Instant, Value)>>,
 }
 
 impl AdminState {
@@ -4949,7 +6170,8 @@ impl AdminState {
                monitor: std::sync::OnceLock::new(), auth, data_dir,
                companion: std::sync::OnceLock::new(),
                companion_port: std::sync::OnceLock::new(),
-               companion_error: Mutex::new(None) }
+               companion_error: Mutex::new(None),
+               doctor_cache: Mutex::new(None) }
     }
     fn monitor(&self) -> BugMonitor {
         self.monitor.get_or_init(|| BugMonitor::with_path(self.bug_monitor_path.clone()))
@@ -5283,6 +6505,10 @@ const ADMIN_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
     ("GET", "/chat/", "webchat_page", "web chat (English, same-origin gateway; loopback only, no admin token for the shell)", ""),
     ("GET", "/admin/telegram/dashboard", "admin_telegram_dashboard", "Telegram dashboard HTML (chats/analytics/ingestion/schedule/reporting; webhook live only with UNIFIED_TELEGRAM_DASHBOARD_LIVE=1)", ""),
     ("GET", "/admin/telegram", "admin_telegram", "Telegram section: token state (never the value), chats, report cases, scam flags", ""),
+    ("GET", "/admin/telegram/health", "admin_telegram_health", "Telegram ingestion health: offset/dedup, pending-review aging, warnings", ""),
+    ("GET", "/admin/telegram/trend", "admin_telegram_trend", "Telegram analytics trend + rollup (?chat_id=N)", ""),
+    ("GET", "/admin/tools", "admin_tools", "agent ext/code tool catalogue (web/data/ops/code, read-only)", ""),
+    ("POST", "/admin/tools/run", "admin_tools_run", "run one agent ext/code tool {tool, args} (strict, read-only)", "{tool, args}"),
     ("POST", "/admin/studio/plan", "admin_studio_plan", "natural video request to studio plan + preflight (renders nothing)", ""),
     ("POST", "/admin/studio/plan/enqueue", "admin_studio_plan_enqueue", "natural video request planned and enqueued into the studio render queue", ""),
     ("GET", "/admin/status", "admin_status", "section status", ""),
@@ -5299,6 +6525,7 @@ const ADMIN_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
     ("GET", "/admin/companion", "admin_companion", "companion extension endpoint state + last sanitized tab report", ""),
     ("POST", "/admin/companion/open?site=<id>", "admin_companion_open", "queue open-site command for the paired companion extension", ""),
     ("POST", "/admin/companion/list", "admin_companion_list", "queue list-tabs command for the paired companion extension", ""),
+    ("GET", "/admin/companion/list", "admin_companion_list", "last companion tab report (read-only; POST queues a fresh list)", ""),
     ("GET", "/admin/monitor/issues", "admin_monitor_issues", "grouped monitor issues with triage status", ""),
     ("POST", "/admin/monitor/issues/status", "admin_monitor_issues_status", "triage one issue {fingerprint, status, note?} (sidecar only)", "{fingerprint, status, note?}"),
     ("GET", "/admin/ledger", "admin_ledger", "request ledger aggregates (?group=day|model|provider&since_ms=)", ""),
@@ -5314,15 +6541,17 @@ const ADMIN_ROUTES: &[(&str, &str, &str, &str, &str)] = &[
     ("GET", "/v1/mobile/bootstrap", "news_mobile_bootstrap", "news mobile API: bootstrap/health/home/articles/search/push status (public, loopback gate)", ""),
     ("POST", "/v1/mobile/push/subscribe", "news_mobile_push_subscribe", "news push subscribe (web-push VAPID or FCM channel)", ""),
     ("GET", "/admin/news", "admin_news", "news store presence; items via /api/v1/news/* (same admin token)", ""),
-    ("POST", "/admin/news/fetch", "admin_news_fetch", "fetch + parse one news feed {url}", ""),
+    ("POST", "/admin/news/fetch", "admin_news_fetch", "fetch + ingest one news feed into the local store {url, source?}", ""),
+    ("POST", "/admin/news/ingest", "admin_news_ingest", "ingest feed XML {xml, source?} or a feed {url} into the local store", ""),
     ("POST", "/admin/scan", "admin_scan", "scan one host {host, ports?} (scanner section)", ""),
-    ("GET", "/admin/scan/history", "admin_scan_history", "scan history (empty until a history store exists; last report is /api/v1/scanner/last-report)", ""),
+    ("GET", "/admin/scan/history", "admin_scan_history", "persisted backend scan history (POST /admin/scan saves here; last report is /api/v1/scanner/last-report)", ""),
     ("GET", "/admin/pipeline/runs", "admin_pipeline_runs", "agent pipeline runs", ""),
     ("GET", "/admin/pipeline/runs/{id}", "admin_pipeline_run", "one agent pipeline run by id", ""),
     ("POST", "/admin/pipeline/plan", "admin_pipeline_plan", "brain-routed agent pipeline plan {prompt}", ""),
     ("GET", "/admin/engines", "admin_engines", "Blender/FFmpeg detection + native vs engine-driven capability labels", ""),
     ("GET", "/admin/agent/summary", "admin_agent_summary", "agent training pack summary", ""),
     ("GET", "/admin/agent/behavior", "admin_agent_behavior", "agent behavior status: settings, budget, goals, timeline, probe state", ""),
+    ("POST", "/admin/agent/behavior", "admin_agent_behavior", "agent behavior status, or settings update when {patch} is given", "{patch?}"),
     ("GET", "/admin/agent/behavior/inventory", "admin_agent_behavior_inventory", "agent behavior surface inventory with honest proof states", ""),
     ("POST", "/admin/agent/behavior/settings", "admin_agent_behavior_settings", "update agent behavior settings {patch} (strict)", ""),
     ("POST", "/admin/agent/behavior/stop", "admin_agent_behavior_stop", "stop one or all live goals {id?}", ""),
@@ -5409,7 +6638,7 @@ fn admin_route_etag(method: &str, path: &str, query: &str,
         // studio/orchestration/telegram), operation allowlisted above.
         let (_, section, kind) = wave11_api::monitor_taxonomy(path);
         Some(admin.monitor().begin(section, None, kind, operation))
-    } else if path == "/admin/telegram" || path == "/admin/telegram/dashboard" {
+    } else if path.starts_with("/admin/telegram") {
         // Telegram admin reads record in the telegram section.
         Some(admin.monitor().begin(
             Section::Telegram, None,
@@ -5452,13 +6681,8 @@ fn admin_route_etag(method: &str, path: &str, query: &str,
         }
     };
     if let Some(op) = op {
-        if reply.0 >= 400 {
-            op.error(Cause::new(format!("CONSOLE_HTTP_{}", reply.0)));
-        } else {
-            let code = reply.0;
-            op.finish_with(Outcome::Ok,
-                           move |e| e.detail_int("http_status", code as i64));
-        }
+        // 401/404/405 and friends are expected traffic, not bugs.
+        finish_http_op(op, reply.0, "CONSOLE_HTTP");
     }
     reply
 }
@@ -5512,6 +6736,24 @@ fn agent_surface_reply(result: Result<Value, String>) -> HttpReply {
             "code": "AGENT_SURFACE_ERROR", "en": e, "fa": "",
         }})),
     }
+}
+
+/// Methods registered for an admin path (route registry is the
+/// single source); empty for unknown paths.
+fn admin_allowed_methods(path: &str) -> Vec<&'static str> {
+    let mut methods: Vec<&'static str> = Vec::new();
+    for (method, route, _, _, _) in ADMIN_ROUTES {
+        let route_path = route.split('?').next().unwrap_or(route);
+        let matches = if let Some(prefix) = route_path.strip_suffix("{id}") {
+            path.starts_with(prefix) && path.len() > prefix.len()
+        } else {
+            path == route_path
+        };
+        if matches && !methods.contains(method) {
+            methods.push(method);
+        }
+    }
+    methods
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5634,19 +6876,48 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
     // frontend call got 405 — because this gate only allowlisted
     // the token/companion/issues/studio POSTs above.)
     let post_section_route = method == "POST" && matches!(path,
-        "/admin/media/run" | "/admin/news/fetch" | "/admin/scan"
+        "/admin/media/run" | "/admin/news/fetch" | "/admin/news/ingest"
+        | "/admin/tools/run" | "/admin/scan"
         | "/admin/pipeline/plan"
-        | "/admin/agent/behavior/settings" | "/admin/agent/behavior/stop"
+        | "/admin/agent/behavior" | "/admin/agent/behavior/settings"
+        | "/admin/agent/behavior/stop"
         | "/admin/agent/behavior/continue" | "/admin/agent/goal/plan"
         | "/admin/agent/goal/action" | "/admin/agent/browser/plan"
         | "/admin/agent/browser/actions" | "/admin/agent/computer/plan"
         | "/admin/agent/computer/actions");
     if method != "GET" && !post_section_route {
-        return json_reply(405, json!({"error": {
-            "code": "METHOD_NOT_ALLOWED",
-            "en": "console/admin API is read-only except POST /admin/token/rotate, POST /admin/companion/open|list, POST /admin/monitor/issues/status, POST /admin/studio/plan|plan/enqueue, POST /admin/media/run, POST /admin/news/fetch, POST /admin/scan, POST /admin/pipeline/plan and POST /admin/agent/* behavior routes; use GET (web chat assets at /chat/ are read-only too)",
-            "fa": "",
-        }}));
+        // Known path, wrong method: 405 with the exact Allow set
+        // from the route registry (wave 21: GET on POST-only routes
+        // used to 404, POST on GET routes got a generic message).
+        let allowed = admin_allowed_methods(path);
+        let allow = if allowed.is_empty() {
+            "GET".to_string()
+        } else {
+            allowed.join(", ")
+        };
+        let (code, ctype, mut headers, payload) = json_reply(405, json!({
+            "error": {
+                "code": "METHOD_NOT_ALLOWED",
+                "en": format!("{path} allows {allow}"),
+                "fa": "",
+            }}));
+        headers.push(("Allow".into(), allow));
+        return (code, ctype, headers, payload);
+    }
+    if method == "GET" {
+        // GET on a POST-only known route is 405, not 404.
+        let allowed = admin_allowed_methods(path);
+        if !allowed.is_empty() && !allowed.contains(&"GET") {
+            let allow = allowed.join(", ");
+            let (code, ctype, mut headers, payload) = json_reply(405, json!({
+                "error": {
+                    "code": "METHOD_NOT_ALLOWED",
+                    "en": format!("{path} allows {allow}"),
+                    "fa": "",
+                }}));
+            headers.push(("Allow".into(), allow));
+            return (code, ctype, headers, payload);
+        }
     }
     if is_console {
         let lang = query_param(query, "lang").and_then(Lang::parse)
@@ -5700,12 +6971,47 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
                 })),
             }
         }
+        "/admin/companion/list" => {
+            // Read-only view of the last tab report; POST on this
+            // path queues a fresh list command (wave 21: GET used
+            // to 404 while the 405 text advertised the route).
+            let error = admin.companion_error.lock()
+                .unwrap_or_else(|e| e.into_inner()).clone();
+            match admin.companion.get() {
+                Some(state) => {
+                    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let last_report = guard.last_report().map(|r| json!({
+                        "site_id": r.site_id,
+                        "tabs": r.tabs.iter().map(|t| json!({
+                            "url": t.url, "title": t.title, "active": t.active,
+                        })).collect::<Vec<_>>(),
+                    }));
+                    json_reply(200, json!({
+                        "running": true,
+                        "port": admin.companion_port.get().copied(),
+                        "paired": guard.auth.is_paired(),
+                        "last_report": last_report,
+                        "en": "last tab report from the paired extension; POST /admin/companion/list queues a fresh list",
+                        "fa": "",
+                    }))
+                }
+                None => json_reply(200, json!({
+                    "running": false, "port": null, "error": error,
+                    "last_report": null,
+                    "en": "companion endpoint is not running in this process",
+                    "fa": "",
+                })),
+            }
+        }
         "/admin/status" => {
             let mut v = status(cfg, &admin.monitor());
             v["console"] = json!({"path": "/console", "bind": "127.0.0.1",
                                   "lang": admin.default_lang().code()});
             v["config_source"] = json!(admin.app.as_ref().and_then(|a| a.source.clone()));
-            v["bugs_recorded"] = json!(admin.monitor().count());
+            let (events, errors) = monitor_counts(
+                std::path::Path::new(&admin.monitor_path()));
+            v["bugs_recorded"] = json!(errors);
+            v["monitor_events_recorded"] = json!(events);
             v["live"] = json!({
                 "uptime_ms": unified_core::now_ms()
                     .saturating_sub(admin.live.started_ms) as u64,
@@ -5750,6 +7056,18 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
             json_reply(200, v)
         }
         "/admin/monitor" => {
+            if let Some(raw) = query_param(query, "section") {
+                if !raw.is_empty()
+                    && !raw.chars().all(|c| c.is_ascii_alphanumeric()
+                        || c == '-' || c == '_')
+                {
+                    return json_reply(400, json!({"error": {
+                        "code": "INVALID_SECTION",
+                        "en": "section must be a plain section name",
+                        "fa": "",
+                    }}));
+                }
+            }
             let section = query_param(query, "section")
                 .filter(|s| !s.is_empty()
                     && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
@@ -5767,7 +7085,43 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
             json_reply(200, redact(&v))
         }
         "/admin/doctor" => match &admin.app {
-            Some(app) => json_reply(200, doctor_json(app, &run_doctor(app))),
+            Some(app) => {
+                let refresh = match query_param(query, "refresh") {
+                    None | Some("0") | Some("false") => false,
+                    Some("1") | Some("true") => true,
+                    Some(other) => return json_reply(400, json!({"error": {
+                        "code": "INVALID_REFRESH",
+                        "en": format!("refresh must be 0 or 1, got {other:?}"),
+                        "fa": "",
+                    }})),
+                };
+                let cached = if refresh { None } else {
+                    admin.doctor_cache.lock()
+                        .unwrap_or_else(|e| e.into_inner()).clone()
+                        .filter(|(at, _)| at.elapsed()
+                            < std::time::Duration::from_secs(30))
+                };
+                match cached {
+                    Some((at, mut value)) => {
+                        value["cached"] = json!(true);
+                        value["cache_age_ms"] =
+                            json!(at.elapsed().as_millis() as u64);
+                        json_reply(200, value)
+                    }
+                    None => {
+                        let started = std::time::Instant::now();
+                        let mut value = doctor_json(app, &run_doctor(app));
+                        value["cached"] = json!(false);
+                        value["cache_age_ms"] = json!(0);
+                        value["duration_ms"] =
+                            json!(started.elapsed().as_millis() as u64);
+                        *admin.doctor_cache.lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some((std::time::Instant::now(), value.clone()));
+                        json_reply(200, value)
+                    }
+                }
+            }
             None => config_unavailable(admin),
         },
         "/admin/config" => match &admin.app {
@@ -5794,8 +7148,17 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
             let group_raw = query_param(query, "group").unwrap_or("model");
             match unified_gateway::ledger::GroupBy::parse(group_raw) {
                 Some(group) => {
-                    let since_ms = query_param(query, "since_ms")
-                        .and_then(|v| v.parse::<u64>().ok());
+                    let since_ms = match query_param(query, "since_ms") {
+                        None => None,
+                        Some(v) => match v.parse::<u64>() {
+                            Ok(n) => Some(n),
+                            Err(_) => return json_reply(400, json!({"error": {
+                                "code": "INVALID_SINCE_MS",
+                                "en": "since_ms must be a non-negative integer",
+                                "fa": "",
+                            }})),
+                        },
+                    };
                     json_reply(200, ledger_aggregate_json(
                         unified_gateway::ledger::default_usage_path(),
                         group, since_ms))
@@ -5808,21 +7171,98 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
             }
         }
         "/admin/telegram" => json_reply(200, wave10::telegram_admin_json(&admin.data_dir)),
+        "/admin/telegram/health" => match wave10::telegram_health_json(&admin.data_dir) {
+            Ok(v) => json_reply(200, v),
+            Err(e) => json_reply(503, json!({"error": {
+                "code": "TELEGRAM_STORE_UNAVAILABLE", "en": e, "fa": ""}})),
+        },
+        "/admin/telegram/trend" => {
+            let chat_id = match query_param(query, "chat_id") {
+                None => None,
+                Some(raw) => match raw.parse::<i64>() {
+                    Ok(n) => Some(n),
+                    Err(_) => return json_reply(400, json!({"error": {
+                        "code": "INVALID_QUERY",
+                        "en": "chat_id must be an integer", "fa": ""}})),
+                },
+            };
+            match wave10::telegram_trend_json(&admin.data_dir, chat_id) {
+                Ok(v) => json_reply(200, v),
+                Err(e) => json_reply(503, json!({"error": {
+                    "code": "TELEGRAM_STORE_UNAVAILABLE", "en": e, "fa": ""}})),
+            }
+        }
+        "/admin/tools" => {
+            let mut tools = ext_tools::ext_tool_defs();
+            tools.extend(code_tool_defs());
+            json_reply(200, json!({
+                "tools": tools,
+                "count": tools.len(),
+                "run": "POST /admin/tools/run {tool, args}",
+                "note": "read-only slice: no network fetch, file write, patch apply or test execution",
+            }))
+        }
+        "/admin/tools/run" => {
+            if let Err(e) = strict_agent_body(body, &["tool", "args"]) {
+                return json_reply(400, json!({"error": {
+                    "code": "INVALID_BODY", "en": e, "fa": ""}}));
+            }
+            let tool = body.get("tool").and_then(Value::as_str).unwrap_or("");
+            let targs = body.get("args").cloned().unwrap_or(json!({}));
+            if !targs.is_object() {
+                return json_reply(400, json!({"error": {
+                    "code": "INVALID_BODY",
+                    "en": "args must be a JSON object", "fa": ""}}));
+            }
+            let result = if ext_tools::is_ext_tool(tool) {
+                ext_tools::ext_tool_dispatch(tool, &targs)
+            } else if is_code_tool(tool) {
+                code_tool_dispatch(tool, &targs)
+            } else {
+                return json_reply(400, json!({"error": {
+                    "code": "UNKNOWN_TOOL",
+                    "en": "tool must be one of GET /admin/tools", "fa": ""}}));
+            };
+            match result {
+                Ok(v) => json_reply(200, json!({"tool": tool, "result": v})),
+                Err(e) => json_reply(422, json!({"error": {
+                    "code": "TOOL_FAILED", "en": e, "fa": ""}})),
+            }
+        }
         "/admin/telegram/dashboard" => (200, "text/html; charset=utf-8".to_string(),
             vec![("Cache-Control".into(), "no-store".into()),
                  ("X-Content-Type-Options".into(), "nosniff".into())],
             wave10::telegram_dashboard_html(&admin.data_dir)),
         "/metrics" => metrics_reply(admin, gw),
         "/admin/monitor/tail" => {
-            let limit = query_param(query, "limit")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(50).clamp(1, 200);
+            // Strict limit (wave 21): limit=-1|abc silently defaulted
+            // and limit=999999999 was clamped without a word.
+            let limit = match wave11_cli::parse_limit_offset(query, 50, 200) {
+                Ok((limit, _)) => limit,
+                Err(e) => return json_reply(400, json!({"error": {
+                    "code": "INVALID_LIMIT", "en": e, "fa": "",
+                }})),
+            };
             let section = query_param(query, "section")
                 .filter(|v| !v.is_empty()
                     && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+            if query_param(query, "section").is_some_and(|v| !v.is_empty())
+                && section.is_none()
+            {
+                return json_reply(400, json!({"error": {
+                    "code": "INVALID_SECTION",
+                    "en": "section must be a plain section name",
+                    "fa": "",
+                }}));
+            }
             json_reply(200, monitor_tail_json(admin, limit, section))
         }
-        "/admin/skills" => json_reply(200, wave11_cli::skills_admin_json(query)),
+        "/admin/skills" => match wave11_cli::skills_admin_json(query) {
+            Ok(v) => json_reply(200, v),
+            Err(e) => json_reply(400, json!({"error": {
+                "code": "INVALID_LIMIT", "en": e, "fa": "",
+            }})),
+        },
         _ if path.starts_with("/admin/skills/") => {
             let id = &path["/admin/skills/".len()..];
             match wave11_cli::skill_detail_json(id) {
@@ -5839,9 +7279,16 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
             json_reply(200, agent_training::pack_summary()),
         // Wave 19 agent behavior surfaces for web chat (same store and
         // gates as CLI/MCP; admin token already checked above).
-        "/admin/agent/behavior" => agent_surface_reply(
-            wave11_cli::behavior_status_json(
-                std::path::Path::new(&admin.data_dir))),
+        "/admin/agent/behavior" => {
+            if method == "POST" && body.get("patch").is_some() {
+                let patch = body["patch"].clone();
+                agent_surface_reply(wave11_cli::behavior_settings_update(
+                    std::path::Path::new(&admin.data_dir), &patch))
+            } else {
+                agent_surface_reply(wave11_cli::behavior_status_json(
+                    std::path::Path::new(&admin.data_dir)))
+            }
+        }
         "/admin/agent/behavior/inventory" => agent_surface_reply(
             wave11_cli::behavior_inventory_json(
                 std::path::Path::new(&admin.data_dir))),
@@ -5992,12 +7439,29 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
         }
         "/admin/agent/computer/probe" =>
             agent_surface_reply(Ok(wave11_cli::computer_use_json())),
-        "/admin/media/tools" => json_reply(200, unified_media::media_tools_catalogue()),
+        "/admin/media/tools" => {
+            match wave11_cli::parse_limit_offset(query, 500, 500) {
+                Ok((limit, offset)) => {
+                    let has_limit = query_param(query, "limit").is_some();
+                    json_reply(200, media_tools_page(
+                        if has_limit { Some(limit) } else { None }, offset))
+                }
+                Err(e) => json_reply(400, json!({"error": {
+                    "code": "INVALID_LIMIT", "en": e, "fa": "",
+                }})),
+            }
+        }
         "/admin/media/jobs" => json_reply(200, json!({"jobs": []})),
         "/admin/media/run" => {
+            if let Err(e) = strict_agent_body(body, &["tool", "args"]) {
+                return json_reply(400, json!({"error": {
+                    "code": "INVALID_BODY", "en": e, "fa": ""}}));
+            }
             let tool = body.get("tool").and_then(|v| v.as_str()).unwrap_or("");
             let targs = body.get("args").cloned().unwrap_or(json!({}));
-            if tool.is_empty() {
+            if !targs.is_object() {
+                json_reply(400, json!({"error": {"code": "INVALID_BODY", "en": "args must be a JSON object", "fa": ""}}))
+            } else if tool.is_empty() || tool.chars().count() > 200 {
                 json_reply(400, json!({"error": {"code": "TOOL_REQUIRED", "en": "tool is required", "fa": ""}}))
             } else {
                 match unified_media::dispatch_media_tool(tool, &targs) {
@@ -6009,7 +7473,10 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
         "/admin/news" => {
             let store = std::path::Path::new(&admin.data_dir).join("news.jsonl");
             let available = store.is_file();
+            let (stored_total, _, _) =
+                news_store_snapshot(&store, "", 0);
             json_reply(200, json!({"items": [], "available": available,
+                "stored_total": stored_total,
                 "en": if available {
                     "news store present; read it via GET /api/v1/news/headlines, /api/v1/news/home, /api/v1/news/articles, /api/v1/news/dashboard (same admin token)"
                 } else {
@@ -6017,31 +7484,171 @@ fn admin_route_inner(method: &str, path: &str, query: &str,
                 },
                 "fa": ""}))
         }
-        "/admin/news/fetch" => {
-            let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            match unified_news::fetch_feed(url) {
-                Ok(items) => json_reply(200, json!({"ok": true, "items": items})),
-                Err(e) => json_reply(422, json!({"ok": false, "error": e.to_string()})),
+        "/admin/news/fetch" | "/admin/news/ingest" => {
+            // Wave 21: fetch/ingest populate the local store the
+            // reader/API surfaces read; a fetch that stored nothing
+            // was indistinguishable from "no news".
+            if let Err(e) = strict_agent_body(
+                body, &["url", "xml", "source"])
+            {
+                return json_reply(400, json!({"error": {
+                    "code": "INVALID_BODY", "en": e, "fa": ""}}));
+            }
+            let source = match agent_body_str(body, "source") {
+                Ok(v) => v,
+                Err(e) => return json_reply(400, json!({"error": {
+                    "code": "INVALID_BODY", "en": e, "fa": ""}})),
+            };
+            let store = std::path::Path::new(&admin.data_dir)
+                .join("news.jsonl");
+            if let Some(xml) = body.get("xml").and_then(Value::as_str) {
+                if xml.is_empty() || xml.len() > 8 * 1024 * 1024 {
+                    return json_reply(400, json!({"error": {
+                        "code": "INVALID_BODY",
+                        "en": "xml must be 1 byte..=8 MiB", "fa": ""}}));
+                }
+                let source_name = source.clone()
+                    .unwrap_or_else(|| "admin-ingest".into());
+                let meta = unified_news::store::FeedMeta {
+                    source_name: source_name.clone(),
+                    feed_url: source.unwrap_or_else(|| "admin-ingest".into()),
+                    ..Default::default()
+                };
+                return match unified_news::pipeline::ingest_xml_to_store_path(
+                    &store, xml, &meta)
+                {
+                    Ok(d) => json_reply(200, news_fetch_payload(
+                        &store, &source_name, d.item_count, &d.report,
+                        json!({"format": d.format,
+                               "item_count": d.item_count}))),
+                    Err(e) => json_reply(422, json!({"ok": false,
+                        "error": {"code": "NEWS_INGEST_FAILED",
+                                  "en": e, "fa": ""}})),
+                };
+            }
+            let url = body.get("url").and_then(Value::as_str).unwrap_or("");
+            if url.trim().is_empty() || url.chars().count() > 2048 {
+                return json_reply(400, json!({"error": {
+                    "code": "URL_REQUIRED",
+                    "en": "url is required (at most 2048 characters), or send xml",
+                    "fa": ""}}));
+            }
+            // Bundled feeds store under their bundled title (the
+            // name the sources registry counts), not the raw URL.
+            let source_name = source
+                .or_else(|| bundled_source_name(url))
+                .unwrap_or_else(|| url.to_string());
+            let meta = unified_news::store::FeedMeta {
+                source_name: source_name.clone(),
+                feed_url: url.to_string(),
+                ..Default::default()
+            };
+            match unified_news::pipeline::ingest_url_to_store_path(
+                &store, url, &meta,
+                &unified_news::fetch::FetchOptions::default())
+            {
+                Ok(result) => json_reply(200, news_fetch_payload(
+                    &store, &source_name, result.report.seen,
+                    &result.report,
+                    json!({"feed_url": result.feed_url,
+                           "status": result.status,
+                           "not_modified": result.not_modified,
+                           "warning": result.warning}))),
+                Err(e) => json_reply(422, json!({"ok": false,
+                    "error": {"code": "NEWS_INGEST_FAILED",
+                              "en": e, "fa": ""}})),
             }
         }
         "/admin/scan" => {
+            if let Err(e) = strict_agent_body(body, &["host", "ports"]) {
+                return json_reply(400, json!({"error": {
+                    "code": "INVALID_BODY", "en": e, "fa": ""}}));
+            }
             let host = body.get("host").and_then(|v| v.as_str()).unwrap_or("");
-            let ports: Vec<u16> = body.get("ports").and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|p| p.as_u64().map(|n| n as u16)).collect())
-                .unwrap_or_default();
+            if host.trim().is_empty() || host.chars().count() > 253 {
+                return json_reply(400, json!({"error": {
+                    "code": "HOST_REQUIRED",
+                    "en": "host is required (at most 253 characters)",
+                    "fa": "",
+                }}));
+            }
+            // No `as u16` truncation (70000 -> 4464) and a count cap
+            // matching the CLI (wave 21 scan amplification).
+            let ports: Vec<u16> = match body.get("ports") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    if arr.len() > 1024 {
+                        return json_reply(400, json!({"error": {
+                            "code": "INVALID_PORTS",
+                            "en": "ports must contain at most 1024 ports",
+                            "fa": "",
+                        }}));
+                    }
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for p in arr {
+                        match p.as_u64().filter(|n| (1..=65535).contains(n)) {
+                            Some(n) => parsed.push(n as u16),
+                            None => return json_reply(400, json!({"error": {
+                                "code": "INVALID_PORTS",
+                                "en": "each port must be an integer 1..=65535",
+                                "fa": "",
+                            }})),
+                        }
+                    }
+                    parsed
+                }
+                Some(_) => return json_reply(400, json!({"error": {
+                    "code": "INVALID_PORTS",
+                    "en": "ports must be an array of integers 1..=65535",
+                    "fa": "",
+                }})),
+            };
             match unified_scanner::scan(host, &ports) {
-                Ok(report) => json_reply(200, serde_json::to_value(&report).unwrap_or(json!({}))),
+                Ok(report) => {
+                    let mut v = serde_json::to_value(&report)
+                        .unwrap_or(json!({}));
+                    // Backend persistence: history + last report,
+                    // not browser localStorage only. A save
+                    // failure is reported, never faked as saved.
+                    match persist_scan_history(
+                        std::path::Path::new(&admin.data_dir), &v)
+                    {
+                        Ok(count) => {
+                            v["saved"] = json!(true);
+                            v["history_count"] = json!(count);
+                        }
+                        Err(e) => {
+                            v["saved"] = json!(false);
+                            v["save_error"] = json!(e);
+                        }
+                    }
+                    json_reply(200, v)
+                }
                 Err(e) => json_reply(422, json!({"error": e})),
             }
         }
-        "/admin/scan/history" => json_reply(200, json!({"scans": []})),
+        "/admin/scan/history" => json_reply(200, scan_history_payload(
+            std::path::Path::new(&admin.data_dir))),
         "/admin/pipeline/runs" => json_reply(200, wave11_cli::pipeline_runs(std::path::Path::new(&admin.data_dir))),
         "/admin/pipeline/plan" => {
+            if let Err(e) = strict_agent_body(body, &["prompt"]) {
+                return json_reply(400, json!({"error": {
+                    "code": "INVALID_BODY", "en": e, "fa": ""}}));
+            }
             let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             if prompt.trim().is_empty() {
                 json_reply(400, json!({"error": {"code": "PROMPT_REQUIRED", "en": "prompt is required", "fa": ""}}))
+            } else if prompt.chars().count() > 8000 {
+                json_reply(400, json!({"error": {"code": "PROMPT_TOO_LONG", "en": "prompt exceeds 8000 characters", "fa": ""}}))
             } else {
-                json_reply(200, wave11_cli::pipeline_plan(std::path::Path::new(&admin.data_dir), prompt))
+                match wave11_cli::pipeline_plan(
+                    std::path::Path::new(&admin.data_dir), prompt)
+                {
+                    Ok(v) => json_reply(200, v),
+                    Err(e) => json_reply(503, json!({"error": {
+                        "code": "BRAIN_UNAVAILABLE", "en": e, "fa": "",
+                    }})),
+                }
             }
         }
         _ if path.starts_with("/admin/pipeline/runs/") => {
@@ -6282,6 +7889,11 @@ const row = (parent, k, v, cls) => {
   txt(r, "span", k, "k"); txt(r, "span", String(v), "v" + (cls ? " " + cls : ""));
 };
 const TOKEN_KEY = "unified-admin-token";
+// True after the server rejects the stored token (401): panels
+// show the rejection instead of blank cards and Rotate stays
+// disabled until a valid token is signed in (Forget stays
+// enabled so the wrong token can be cleared).
+let tokenRejected = false;
 const getToken = () => sessionStorage.getItem(TOKEN_KEY) || "";
 const authHeaders = () => {
   const headers = { "Accept": "application/json" };
@@ -6290,7 +7902,14 @@ const authHeaders = () => {
   return headers;
 };
 async function get(path) {
-  const r = await fetch(path, { headers: authHeaders() });
+  // Bounded fetch (wave 21): one slow panel (doctor) must not
+  // leave the console on "Loading…" forever.
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 20000);
+  let r;
+  try {
+    r = await fetch(path, { headers: authHeaders(), signal: ctl.signal });
+  } finally { clearTimeout(timer); }
   if (!r.ok) {
     const e = new Error(path + " -> " + r.status);
     e.status = r.status;
@@ -6302,10 +7921,14 @@ async function rotateToken() {
   const r = await fetch("/admin/token/rotate",
     { method: "POST", headers: authHeaders() });
   if (!r.ok) {
+    tokenRejected = true;
     el("auth-status").textContent = T.tokenWrong;
+    setPanelEmpty(T.tokenWrong);
+    syncAuthButtons();
     return;
   }
   const v = await r.json();
+  tokenRejected = false;
   if (v.admin_token) sessionStorage.setItem(TOKEN_KEY, v.admin_token);
   el("auth-status").textContent = T.tokenRotated;
   load();
@@ -6318,7 +7941,10 @@ function sectionSummary(name, s) {
   if (name === "news") return s.feeds_configured + " " + T.sumFeeds;
   if (name === "scanner") return (s.probes || []).join(", ");
   if (name === "telegram") return (s.token_configured ? T.tgConfigured : T.tgMissing);
-  return s.role || "";
+  if (name === "orchestration") return "DAG, verifier and memory ready";
+  if (name === "agent_behavior")
+    return (s.surfaces || 0) + " surfaces, " + (s.mcp_tools || 0) + " tools";
+  return s.role || "ready";
 }
 async function load() {
   document.title = T.title;
@@ -6335,6 +7961,7 @@ async function load() {
       ["h-live","live"],["h-circuit","circuit"],["h-timeline","timeline"],
       ["h-issues","issues"],["h-ledger","ledger"],["h-telegram","telegram"],
       ["h-doctor","doctor"],["h-config","config"]]) el(id).textContent = T[key];
+  tokenRejected = false;
   syncAuthButtons();
   if (!getToken()) {
     el("auth-status").textContent = T.tokenMissing;
@@ -6348,7 +7975,7 @@ async function load() {
     ["/admin/status", v => {
       const box = el("sections"); box.textContent = "";
       for (const [name, s] of Object.entries(v.sections || {}))
-        row(box, name + " (" + (s.role || "") + ")", sectionSummary(name, s));
+        row(box, name.replace(/_/g, " "), sectionSummary(name, s));
       row(box, T.bugs, v.bugs_recorded);
     }],
     ["/admin/health", v => {
@@ -6503,8 +8130,15 @@ async function load() {
       if (e.status === 401) saw401 = true; else failures++;
       console.error(e);
     }
-  }));
+  })).finally(() => {
+    // Loading always clears, even if a render throws.
+    document.querySelector("main").setAttribute("aria-busy", "false");
+    if (el("auth-status").textContent === T.loading)
+      el("auth-status").textContent = "";
+  });
   document.querySelector("main").setAttribute("aria-busy", "false");
+  tokenRejected = saw401;
+  if (saw401) setPanelEmpty(T.tokenWrong);
   syncAuthButtons();
   el("auth-status").textContent = saw401 ? T.tokenWrong
     : failures ? failures + " panel(s) " + T.failed + " — use Refresh to retry."
@@ -6514,10 +8148,14 @@ async function load() {
 // Sign in needs text; disabled with the reason, never dead buttons.
 function syncAuthButtons() {
   const has = !!getToken();
-  for (const id of ["token-rotate", "token-forget"]) {
-    el(id).disabled = !has;
-    el(id).title = has ? "" : "Sign in with the admin token first";
-  }
+  const rotate = el("token-rotate");
+  rotate.disabled = !has || tokenRejected;
+  rotate.title = !has ? "Sign in with the admin token first"
+    : tokenRejected ? "The stored token was rejected; sign in with the current token before rotating"
+    : "";
+  const forget = el("token-forget");
+  forget.disabled = !has;
+  forget.title = has ? "" : "Sign in with the admin token first";
   const save = el("token-save");
   save.disabled = !el("token-input").value.trim();
   save.title = save.disabled ? "Paste the admin token first" : "";
@@ -6613,6 +8251,85 @@ mod console_tests {
 
     fn tok(admin: &AdminState) -> String {
         admin.auth.current().expect("test admin token generated")
+    }
+
+    #[test]
+    fn wave21_console_clean_names_wrong_token_and_backend_stores() {
+        let html = console_html(Lang::En);
+        // No internal old-project names in the console shell or
+        // the status payload it renders.
+        for leak in ["nexaroute", "maxrouter", "mr-scanner",
+                     "afghanistan-news", "(ali-studio)"] {
+            assert!(!html.contains(leak), "console leaks {leak}");
+        }
+        assert!(!html.contains("name + \" (\""),
+                "section rows must not append the internal role");
+        // Wrong token: rejection fills the blank cards and
+        // disables Rotate until a valid sign-in.
+        assert!(html.contains("tokenRejected = saw401"));
+        assert!(html.contains("setPanelEmpty(T.tokenWrong)"));
+        assert!(html.contains(
+            "rotate.disabled = !has || tokenRejected"));
+        let (admin, _bug) = test_admin("wave21-clean");
+        let cfg = Config::default();
+        let bugs = admin.monitor();
+        let st = status(&cfg, &bugs).to_string();
+        for leak in ["nexaroute", "maxrouter", "mr-scanner",
+                     "afghanistan-news"] {
+            assert!(!st.contains(leak), "status leaks {leak}: {st}");
+        }
+        assert!(st.contains("agent behavior controls"), "{st}");
+        // Scanner history persists in the backend store.
+        let dir = std::path::Path::new(&admin.data_dir);
+        assert_eq!(scan_history_payload(dir)["count"], json!(0));
+        let report = json!({"host": "127.0.0.1",
+            "resolved": ["127.0.0.1"], "confidence": 0.92,
+            "ports": [{"port": 18789, "open": true}]});
+        assert_eq!(persist_scan_history(dir, &report).unwrap(), 1);
+        assert_eq!(persist_scan_history(dir, &report).unwrap(), 2);
+        let hist = scan_history_payload(dir);
+        assert_eq!(hist["count"], json!(2));
+        assert_eq!(hist["scans"][0]["host"], json!("127.0.0.1"));
+        assert!(hist["scans"][0]["created_at"].as_u64().unwrap() > 0);
+        assert!(dir.join("scanner/last-report.json").is_file());
+        // News fetch payload: progress + stored counts + items
+        // read back from the store the reader uses.
+        let store = dir.join("news.jsonl");
+        let xml = "<rss version=\"2.0\"><channel><title>T</title>            <item><title>Kabul bakery opens</title>            <link>https://example.com/a1</link>            <description>Fresh bread in Kabul</description></item>            </channel></rss>";
+        let meta = unified_news::store::FeedMeta {
+            source_name: "Example Source".into(),
+            feed_url: "https://example.com/feed.xml".into(),
+            ..Default::default()
+        };
+        let d = unified_news::pipeline::ingest_xml_to_store_path(
+            &store, xml, &meta).unwrap();
+        let v = news_fetch_payload(
+            &store, "Example Source", d.item_count, &d.report,
+            json!({}));
+        assert_eq!(v["progress"]["state"], json!("completed"));
+        assert_eq!(v["progress"]["percent"], json!(100));
+        assert_eq!(v["fetched_count"], json!(1));
+        assert_eq!(v["inserted_count"], json!(1));
+        assert_eq!(v["stored_total"], json!(1));
+        assert_eq!(v["source_stored_count"], json!(1));
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        // Bundled URL resolves to its bundled title.
+        let pack = unified_news::bundled::bundled_pack();
+        let first = &pack.feeds[0];
+        assert_eq!(bundled_source_name(&first.xml_url).as_deref(),
+                   Some(first.title.as_str()));
+        assert_eq!(bundled_source_name("https://example.com/x"), None);
+        // MCP instructions count is the true tools/list count.
+        for profile in [ToolProfile::Core, ToolProfile::Website,
+                        ToolProfile::Media, ToolProfile::All] {
+            let listed = mcp_tools_list(profile)["tools"]
+                .as_array().unwrap().len();
+            let init = mcp_initialize_result(&json!({}), profile);
+            let text = init["instructions"].as_str().unwrap();
+            assert!(text.contains(&format!("lists {listed} tools")),
+                    "{profile:?}: {text}");
+            assert_eq!(listed, mcp_listed_tool_count(profile));
+        }
     }
 
     #[test]
@@ -6808,8 +8525,12 @@ mod console_tests {
         let (code, _, _, body) = admin_route("GET", "/admin/nope", "", Some(&tok(&admin)), &gw, &cfg, &admin, &json!({}));
         assert_eq!(code, 404);
         assert!(body.contains("NO_ADMIN_ROUTE"));
+        // Expected 405/404 are observed traffic, not bugs (wave 21).
         let text = std::fs::read_to_string(&bug_path).unwrap();
-        assert!(text.contains("CONSOLE_HTTP_405"), "{text}");
+        assert!(!text.contains("CONSOLE_HTTP_405"), "{text}");
+        assert!(text.contains("\"outcome\":\"observed\""), "{text}");
+        let (_, errors) = monitor_counts(&bug_path);
+        assert_eq!(errors, 0, "{text}");
         let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
     }
 
@@ -6898,7 +8619,7 @@ mod console_tests {
         assert!(body.contains("gateway_routing_snapshot"), "{body}");
         assert!(body.contains("main_rs_shadow"), "{body}"); // shadow cross-check
         // Tail includes its own start event (recorded before routing),
-        // honours limit clamping and the section filter.
+        // honours the limit and the section filter.
         let (code, _, _, body) = admin_route(
             "GET", "/admin/monitor/tail", "limit=5&section=gateway",
             Some(&tok(&admin)), &gw, &cfg, &admin, &json!({}));
@@ -6910,11 +8631,15 @@ mod console_tests {
         assert!(events.iter().all(|e| e["section"] == "gateway"));
         assert!(events.iter().any(|e| e["operation"] == "admin_monitor_tail"),
             "{body}");
-        let (code, _, _, body) = admin_route(
-            "GET", "/admin/monitor/tail", "limit=99999", Some(&tok(&admin)), &gw, &cfg, &admin, &json!({}));
-        assert_eq!(code, 200);
-        let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["limit"], json!(200));
+        // Strict limit validation (wave 21): over-cap / invalid
+        // values are 400, never a silent clamp or default.
+        for query in ["limit=99999", "limit=-1", "limit=abc", "limit=0"] {
+            let (code, _, _, body) = admin_route(
+                "GET", "/admin/monitor/tail", query, Some(&tok(&admin)),
+                &gw, &cfg, &admin, &json!({}));
+            assert_eq!(code, 400, "{query}: {body}");
+            assert!(body.contains("INVALID_LIMIT"), "{query}: {body}");
+        }
         // Index lists the new endpoints.
         let (_, _, _, body) = admin_route("GET", "/admin", "", Some(&tok(&admin)), &gw, &cfg, &admin, &json!({}));
         for path in ["/admin/live", "/admin/circuit-breaker", "/admin/monitor/tail"] {
@@ -6933,13 +8658,20 @@ mod console_tests {
         let code = run_monitored(&bugs, Section::Core, None,
             EventKind::Monitor, "test_warn", "TEST_FAILED", &[0, 1], || 1);
         assert_eq!(code, 1);
+        // Exit 2 is a usage error: observed, never a bug (wave 21
+        // monitor-inflation fix in run_monitored).
         let code = run_monitored(&bugs, Section::Scanner, None,
-            EventKind::Scanner, "test_bad", "TEST_FAILED", &[0], || 2);
+            EventKind::Scanner, "test_usage", "TEST_FAILED", &[0], || 2);
         assert_eq!(code, 2);
+        // A real failure code still records the error pair.
+        let code = run_monitored(&bugs, Section::Scanner, None,
+            EventKind::Scanner, "test_bad", "TEST_FAILED", &[0], || 3);
+        assert_eq!(code, 3);
         let text = std::fs::read_to_string(&bug_path).unwrap();
         assert!(text.contains("\"operation\":\"test_ok\""), "{text}");
         assert!(text.contains("\"outcome\":\"observed\""), "{text}");
-        assert!(text.contains("TEST_FAILED_2"), "{text}");
+        assert!(!text.contains("TEST_FAILED_2"), "{text}");
+        assert!(text.contains("TEST_FAILED_3"), "{text}");
         let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
     }
 
@@ -7023,7 +8755,9 @@ mod console_tests {
         let gw = Gateway::new(cfg.clone());
         let payload = json!({"model": "echo-1", "stream": true,
             "messages": [{"role": "user", "content": "salam"}]}).to_string();
+        let token = tok(&admin);
         let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\
+                           X-Unified-Token: {token}\r\n\
                            Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
                           payload.len());
         let mut stream = std::io::Cursor::new(req.into_bytes());
@@ -7039,6 +8773,7 @@ mod console_tests {
         let payload = json!({"model": "echo-1",
             "messages": [{"role": "user", "content": "salam"}]}).to_string();
         let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\
+                           Authorization: Bearer {token}\r\n\
                            Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
                           payload.len());
         let mut stream = std::io::Cursor::new(req.into_bytes());
@@ -7274,7 +9009,9 @@ mod console_tests {
         // listed in every profile; count derives from the same helper
         // the server reports, pinned exact so drift is visible.
         assert_eq!(all.len(), mcp_listed_tool_count(ToolProfile::All), "{all:?}");
-        assert_eq!(all.len(), 54, "{all:?}");
+        // +3 wave-21 code tools and +10 ext tools (web/data/ops),
+        // listed in every profile.
+        assert_eq!(all.len(), 67, "{all:?}");
         for name in wave11_cli::BEHAVIOR_TOOL_NAMES {
             assert!(all.contains(&name.to_string()), "missing {name}");
         }
@@ -7291,7 +9028,7 @@ mod console_tests {
         let website = names(ToolProfile::Website);
         assert_eq!(website.len(), mcp_listed_tool_count(ToolProfile::Website),
                    "{website:?}");
-        assert_eq!(website.len(), 49, "{website:?}");
+        assert_eq!(website.len(), 62, "{website:?}");
         assert!(website.contains(&"website_snapshot".to_string()));
         assert!(!website.contains(&"unified_tool_search".to_string()));
         let core = names(ToolProfile::Core);
@@ -7361,6 +9098,78 @@ mod console_tests {
         assert!(call("browser_use_probe", json!({"bogus": 1})).is_err());
         assert!(call("computer_use_probe", json!({"bogus": 1})).is_err());
         assert!(call("ffmpeg_native_status", json!({"bogus": 1})).is_err());
+        let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
+    }
+
+    #[test]
+    fn wave21_code_tools_listed_dispatchable_and_strict() {
+        // Regression: agent-ext-code was built standalone (not a
+        // workspace member, no consumer), so none of its tools were
+        // reachable. The read-only slice must list once in every
+        // profile, dispatch for real, and reject bad arguments.
+        // Write/execute operations stay unexposed.
+        for profile in [ToolProfile::Core, ToolProfile::Website,
+                        ToolProfile::Media, ToolProfile::All] {
+            let names: Vec<String> = mcp_tools_list(profile)["tools"]
+                .as_array().unwrap().iter()
+                .map(|t| t["name"].as_str().unwrap().to_string()).collect();
+            for name in CODE_TOOL_NAMES {
+                assert_eq!(names.iter().filter(|n| n == name).count(), 1,
+                    "{name} in {profile:?}");
+                assert_ne!(mcp_tool_taxonomy(name).0, Section::Mcp, "{name}");
+            }
+            for banned in ["code_apply_patch", "code_run_tests",
+                           "apply_patch", "run_tests"] {
+                assert!(!names.iter().any(|n| n == banned),
+                    "{banned} must stay behind approval: {names:?}");
+            }
+        }
+        let (admin, bug_path) = test_admin("wave21-code");
+        let cfg = Config::default();
+        let gw = Gateway::new(cfg.clone());
+        let bugs = admin.monitor();
+        let data_dir = bug_path.parent().unwrap().display().to_string();
+        let call = |name: &str, args: Value| mcp_dispatch(
+            name, &args, &cfg, &gw, &bugs, &data_dir, 9222);
+        // Fixture project inside the temp data dir.
+        let root = bug_path.parent().unwrap().join("fixture");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"),
+            "pub fn greet(name: &str) -> String {\n    format!(\"hi {name}\")\n}\n")
+            .unwrap();
+        std::fs::write(root.join(".env"), "GREET_TOKEN=hidden\n").unwrap();
+        let root_s = root.display().to_string();
+        let v = call("code_repo_map", json!({"root": root_s,
+            "focus": ["greet"]})).unwrap();
+        assert_eq!(v["file_count"], json!(1), "{v}");
+        assert!(v["map"].as_str().unwrap().contains("greet"), "{v}");
+        assert!(!v["map"].as_str().unwrap().contains("hidden"), "{v}");
+        let v = call("code_search", json!({"root": root_s,
+            "query": "greet", "whole_word": true})).unwrap();
+        assert_eq!(v["hit_count"], json!(1), "{v}");
+        assert_eq!(v["hits"][0]["path"], json!("src/lib.rs"), "{v}");
+        // Hidden files are never searched.
+        let v = call("code_search", json!({"root": root_s,
+            "query": "GREET_TOKEN"})).unwrap();
+        assert_eq!(v["hit_count"], json!(0), "{v}");
+        let v = call("code_review_diff", json!({"diff":
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+let x = value.unwrap();\n"}))
+            .unwrap();
+        assert_eq!(v["files_changed"], json!(1), "{v}");
+        assert!(v["findings"].as_array().unwrap().iter()
+            .any(|f| f["rule"] == json!("panic-prone")), "{v}");
+        // Strict arguments, matching the declared schemas.
+        assert!(call("code_repo_map", json!({})).is_err());
+        assert!(call("code_repo_map", json!({"root": "/no/such/dir"})).is_err());
+        assert!(call("code_repo_map",
+            json!({"root": root_s, "budget_chars": 10})).is_err());
+        assert!(call("code_search",
+            json!({"root": root_s, "query": ""})).is_err());
+        assert!(call("code_search",
+            json!({"root": root_s, "query": "x", "bogus": 1})).is_err());
+        assert!(call("code_review_diff", json!({"diff": ""})).is_err());
+        assert!(call("code_review_diff",
+            json!({"diff": "x", "root": root_s})).is_err());
         let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
     }
 
@@ -7532,18 +9341,18 @@ mod console_tests {
         let payload = json!({"model": "echo-1",
             "messages": [{"role": "user", "content": "hi"}]}).to_string();
         let out = run(format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n             Origin: https://evil.example\r\nContent-Length: {}\r\n\r\n{payload}",
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://evil.example\r\nContent-Length: {}\r\n\r\n{payload}",
             payload.len()));
         assert!(out.contains("403") && out.contains("ORIGIN_NOT_LOOPBACK"), "{out}");
         // Duplicate Content-Length is framing smuggling: 400.
-        let out = run("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n                       Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}".to_string());
+        let out = run("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}".to_string());
         assert!(out.contains("400") && out.contains("BAD_CONTENT_LENGTH"), "{out}");
         // Declared huge body: 413 without reading it all.
         let out = run(format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n             Content-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1));
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1));
         assert!(out.contains("413") && out.contains("BODY_TOO_LARGE"), "{out}");
         // Chunked encoding rejected.
-        let out = run("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n                       Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string());
+        let out = run("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string());
         assert!(out.contains("400"), "{out}");
         // Admin unknown path with token-looking segment: operation in
         // the monitor is allowlisted, the segment never recorded.
@@ -7758,12 +9567,19 @@ mod console_tests {
         // Registry: no duplicate (method, path) or operation, every
         // route monitor-allowlisted, index generated from it.
         let mut seen = std::collections::HashSet::new();
-        let mut ops = std::collections::HashSet::new();
+        // Operation is a per-path monitor bucket: GET+POST on one
+        // path (companion/list) share it by design; the same
+        // operation on two different paths is the duplicate bug.
+        let mut ops: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
         for (method, path, operation, _, _) in ADMIN_ROUTES {
             assert!(seen.insert((*method, *path)),
                 "duplicate route {method} {path}");
-            assert!(ops.insert(*operation),
-                "duplicate operation {operation}");
+            let path_only = path.split('?').next().unwrap();
+            if let Some(prev) = ops.insert(*operation, path_only) {
+                assert_eq!(prev, path_only,
+                    "duplicate operation {operation} on {prev} and {path_only}");
+            }
             let concrete = path.split('?').next().unwrap()
                 .replace("{id}", "some-id");
             assert_eq!(admin_operation(&concrete), *operation,
@@ -7793,8 +9609,10 @@ mod console_tests {
         // The four POST routes the web frontend calls are reachable
         // (safe empty-body cases: 400/422 from the handler, not 405).
         for (path, want) in [("/admin/media/run", 400),
-                             ("/admin/news/fetch", 422),
-                             ("/admin/scan", 422),
+                             // Wave 21: empty fetch body is a precise
+                             // 400 URL_REQUIRED, not a generic 422.
+                             ("/admin/news/fetch", 400),
+                             ("/admin/scan", 400), // wave21 HOST_REQUIRED
                              ("/admin/pipeline/plan", 400)] {
             let (code, _, _, body) = route("POST", path, json!({}));
             assert_eq!(code, want, "POST {path}: {body}");
@@ -7948,6 +9766,247 @@ mod console_tests {
             json!({ "objective": "x", "actions": [{"type": "screenshot"}],
                     "debug_port": 0 }));
         assert_eq!(code, 422);
+        let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
+    }
+    #[test]
+    fn wave21_help_never_executes_any_command() {
+        let argv = |parts: &[&str]| -> Vec<String> {
+            std::iter::once("unified".to_string())
+                .chain(parts.iter().map(|p| p.to_string())).collect()
+        };
+        // Every top-level command: --help, -h, help, help <command>.
+        for (name, _, _) in wave10::CLI_COMMANDS {
+            for form in [vec![*name, "--help"], vec![*name, "-h"],
+                         vec![*name, "help"], vec!["help", name]] {
+                assert!(matches!(help_request(&argv(&form)),
+                    Some(HelpRequest::Command(ref c, _)) if c == name),
+                    "{form:?}");
+            }
+            assert!(command_usage(name).is_some(), "usage for {name}");
+        }
+        // Dangerous subcommands from the audit.
+        for form in [
+            vec!["serve", "--help"], vec!["console", "-h"],
+            vec!["mcp", "--help"], vec!["doctor", "--bogus", "--help"],
+            vec!["tls-self-signed", "--help"],
+            vec!["goal", "stop", "--help"], vec!["goal", "stop", "help"],
+            vec!["chat", "help"], vec!["chat", "-h"],
+            vec!["config", "init", "--help"],
+            vec!["config", "init", "help"],
+            vec!["skills", "count", "--help"],
+            vec!["brain", "predict", "--help"],
+            vec!["telegram", "automation", "dry-run", "help"],
+            vec!["scan", "--help"], vec!["news-fetch", "--help"],
+            vec!["status", "--help"], vec!["help", "doctor"],
+        ] {
+            assert!(help_request(&argv(&form)).is_some(), "{form:?}");
+        }
+        // Literal text after -- and prompts after flags stay prompts.
+        assert!(help_request(&argv(&["chat", "--", "--help"])).is_none());
+        assert!(help_request(&argv(&["chat", "--model=echo-1", "help"]))
+            .is_none());
+        assert!(help_request(&argv(&["chat", "help", "me", "write"]))
+            .is_some(), "sole-position help is help, by design");
+        assert!(matches!(help_request(&argv(&["help", "nope"])),
+            Some(HelpRequest::UnknownTopic(_))));
+        assert!(matches!(help_request(&argv(&["--help"])),
+            Some(HelpRequest::Top)));
+    }
+
+    #[test]
+    fn wave21_gateway_auth_status_and_malformed_json() {
+        let (admin, bug_path) = test_admin("w21-auth");
+        let cfg = Config::default();
+        let gw = Gateway::new(cfg.clone());
+        let token = tok(&admin);
+        let run = |req: String| -> String {
+            let mut stream = std::io::Cursor::new(req.into_bytes());
+            handle_conn(&mut stream, &gw, &cfg, &admin);
+            String::from_utf8_lossy(&stream.into_inner()).to_string()
+        };
+        let payload = json!({"model": "echo-1",
+            "messages": [{"role": "user", "content": "hi"}]}).to_string();
+        // Unauthenticated chat/models fail closed.
+        let out = run(format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()));
+        assert!(out.contains("401") && out.contains("GATEWAY_TOKEN_REQUIRED"),
+            "{out}");
+        let out = run("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into());
+        assert!(out.contains("401"), "{out}");
+        let out = run(format!(
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: {token}\r\n\r\n"));
+        assert!(out.contains("200") && out.contains("echo-1"), "{out}");
+        // Minimal /status open, full /status gated, wrong token 401.
+        let out = run("GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into());
+        assert!(out.contains("200") && out.contains("minimal liveness"), "{out}");
+        assert!(!out.contains("bugs_recorded"), "{out}");
+        let out = run("GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Unified-Token: wrong\r\n\r\n".into());
+        assert!(out.contains("401"), "{out}");
+        let out = run(format!(
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Unified-Token: {token}\r\n\r\n"));
+        assert!(out.contains("200") && out.contains("bugs_recorded"), "{out}");
+        // Malformed JSON names the real problem.
+        let bad = "{not json";
+        let out = run(format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Unified-Token: {token}\r\nContent-Length: {}\r\n\r\n{bad}",
+            bad.len()));
+        assert!(out.contains("400") && out.contains("INVALID_JSON"), "{out}");
+        assert!(!out.contains("model is required"), "{out}");
+        // LF-only request terminates and answers.
+        let out = run("GET /health HTTP/1.1\nHost: 127.0.0.1\n\n".into());
+        assert!(out.contains("200") && out.contains("\"ok\":true"), "{out}");
+        // HEAD /health: headers, no body. POST /health: 405 + Allow.
+        let out = run("HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into());
+        assert!(out.contains("200"), "{out}");
+        assert!(!out.rsplit("\r\n\r\n").next().unwrap_or("")
+            .contains("\"ok\""), "HEAD must not carry a body: {out}");
+        let out = run("POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}".into());
+        assert!(out.contains("405") && out.contains("Allow: GET, HEAD"), "{out}");
+        // None of the expected 401/400/405 traffic is a bug.
+        let (_, errors) = monitor_counts(&bug_path);
+        assert_eq!(errors, 0);
+        let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
+    }
+
+    #[test]
+    fn wave21_admin_companion_agent_routes_and_limits() {
+        let (admin, bug_path) = test_admin("w21-routes");
+        let cfg = Config::default();
+        let gw = Gateway::new(cfg.clone());
+        let token = tok(&admin);
+        let route = |method: &str, path: &str, query: &str, body: Value| {
+            admin_route(method, path, query, Some(&token), &gw, &cfg,
+                        &admin, &body)
+        };
+        // GET companion/list reads state (was 404); POST queues.
+        let (code, _, _, body) = route("GET", "/admin/companion/list", "", json!({}));
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("last_report"), "{body}");
+        // GET on POST-only route: 405 with Allow, not 404.
+        let (code, _, headers, _) = route("GET", "/admin/companion/open", "", json!({}));
+        assert_eq!(code, 405);
+        assert!(headers.iter().any(|(n, v)| n == "Allow" && v == "POST"));
+        let (code, _, headers, _) = route("POST", "/admin/status", "", json!({}));
+        assert_eq!(code, 405);
+        assert!(headers.iter().any(|(n, v)| n == "Allow" && v == "GET"));
+        // POST /admin/agent/behavior answers status (was 405 while
+        // the startup log advertised it).
+        let (code, _, _, body) = route("POST", "/admin/agent/behavior", "", json!({}));
+        assert_eq!(code, 200, "{body}");
+        // Strict limits everywhere.
+        for (path, query) in [
+            ("/admin/skills", "limit=100000"),
+            ("/admin/skills", "limit=-5"),
+            ("/admin/skills", "limit=abc"),
+            ("/admin/media/tools", "limit=0"),
+            ("/admin/media/tools", "offset=-1"),
+            ("/admin/doctor", "refresh=maybe"),
+        ] {
+            let (code, _, _, body) = route("GET", path, query, json!({}));
+            assert_eq!(code, 400, "{path}?{query}: {body}");
+        }
+        let (code, _, _, body) = route("GET", "/admin/skills", "limit=2&offset=1", json!({}));
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["returned"], json!(2));
+        assert!(v["registry_totals"]["total"].as_u64().unwrap() > 1000);
+        let (code, _, _, body) = route("GET", "/admin/media/tools", "limit=2", json!({}));
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["returned"], json!(2));
+        assert_eq!(v["has_more"], json!(true));
+        // Scan port truncation is a validation error now.
+        let (code, _, _, body) = route("POST", "/admin/scan", "",
+            json!({"host": "127.0.0.1", "ports": [70000]}));
+        assert_eq!(code, 400, "{body}");
+        let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
+    }
+
+    #[test]
+    fn wave21_ext_admin_telegram_news_guest_wiring() {
+        // Ext tools listed once per profile, dispatchable, strict.
+        for profile in [ToolProfile::Core, ToolProfile::All] {
+            let names: Vec<String> = mcp_tools_list(profile)["tools"]
+                .as_array().unwrap().iter()
+                .map(|t| t["name"].as_str().unwrap().to_string()).collect();
+            for name in ext_tools::EXT_TOOL_NAMES {
+                assert_eq!(names.iter().filter(|n| n == name).count(), 1,
+                    "{name} in {profile:?}");
+                assert_ne!(mcp_tool_taxonomy(name).0, Section::Mcp, "{name}");
+            }
+        }
+        let (admin, bug_path) = test_admin("w21-ext");
+        let cfg = Config::default();
+        let gw = Gateway::new(cfg.clone());
+        let bugs = admin.monitor();
+        let data_dir = bug_path.parent().unwrap().display().to_string();
+        let v = mcp_dispatch("data_extract",
+            &json!({"content": "a,b\n1,2\n", "source_name": "x.csv"}),
+            &cfg, &gw, &bugs, &data_dir, 9222).unwrap();
+        assert_eq!(v["tables"][0]["row_count"], json!(1), "{v}");
+        assert!(mcp_dispatch("web_extract",
+            &json!({"html": "<p>x</p>", "bogus": 1}),
+            &cfg, &gw, &bugs, &data_dir, 9222).is_err());
+        // Admin tools + telegram health/trend routes.
+        let token = tok(&admin);
+        let route = |method: &str, path: &str, query: &str, body: Value| {
+            admin_route(method, path, query, Some(&token), &gw, &cfg,
+                        &admin, &body)
+        };
+        let (code, _, _, body) = route("GET", "/admin/tools", "", json!({}));
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("web_extract") && body.contains("code_search"),
+            "{body}");
+        let (code, _, _, body) = route("POST", "/admin/tools/run", "",
+            json!({"tool": "ops_eval_score", "args": {
+                "axes": [{"name": "x", "weight": 1, "score": 1}]}}));
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("terminal_reward"), "{body}");
+        let (code, _, _, _) = route("POST", "/admin/tools/run", "",
+            json!({"tool": "code_apply_patch", "args": {}}));
+        assert_eq!(code, 400);
+        for path in ["/admin/telegram/health", "/admin/telegram/trend"] {
+            let (code, _, _, body) = route("GET", path, "", json!({}));
+            assert_eq!(code, 200, "{path}: {body}");
+        }
+        let (code, _, _, _) = route(
+            "GET", "/admin/telegram/trend", "chat_id=abc", json!({}));
+        assert_eq!(code, 400);
+        // News ingest via admin populates the store.
+        let xml = "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>F</title><item><title>Kabul market</title><link>https://example.invalid/a1</link><description>trade</description></item></channel></rss>";
+        let (code, _, _, body) = route("POST", "/admin/news/ingest", "",
+            json!({"xml": xml, "source": "fixture"}));
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("\"inserted\":1"), "{body}");
+        assert!(bug_path.parent().unwrap().join("news.jsonl").exists());
+        // Guest model routes resolve/refuse exactly.
+        assert!(unified_website::ops::resolve_guest_model_route(
+            "website:duckai").is_ok());
+        assert!(unified_website::ops::resolve_guest_model_route(
+            "website:arena").is_err());
+        assert_eq!(wave10::chat_cli(cfg.clone(), &vec![
+            "unified".into(), "chat".into(),
+            "--model=website:arena".into(), "hi".into()]), 1);
+        let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
+    }
+
+    #[test]
+    fn wave21_bugs_recorded_counts_errors_only() {
+        let (admin, bug_path) = test_admin("w21-bugs");
+        let bugs = admin.monitor();
+        let op = bugs.begin(Section::Core, None, EventKind::Monitor, "ok_op");
+        op.finish(Outcome::Ok);
+        let op = bugs.begin(Section::Gateway, None, EventKind::Gateway, "auth_op");
+        finish_http_op(op, 401, "CONSOLE_HTTP");
+        let op = bugs.begin(Section::Gateway, None, EventKind::Gateway, "bad_op");
+        finish_http_op(op, 503, "CONSOLE_HTTP");
+        let (total, errors) = monitor_counts(&bug_path);
+        assert_eq!(total, 6);
+        assert_eq!(errors, 1);
+        let v = status(&Config::default(), &bugs);
+        assert_eq!(v["bugs_recorded"], json!(1));
+        assert_eq!(v["monitor_events_recorded"], json!(6));
         let _ = std::fs::remove_dir_all(bug_path.parent().unwrap());
     }
 }

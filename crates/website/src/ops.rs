@@ -65,6 +65,22 @@ fn usage(detail: impl Into<String>) -> String {
     format!("USAGE_ERROR: {}", detail.into())
 }
 
+/// Bounded, control-free echo of untrusted input for error text:
+/// a typed command/model must not inject log lines or unbounded
+/// text into errors and monitor records.
+fn safe_echo(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(80)
+        .collect();
+    if value.chars().count() > 80 {
+        format!("{cleaned}...")
+    } else {
+        cleaned
+    }
+}
+
 fn checked_site(value: Option<&str>) -> Result<String, String> {
     match value {
         Some(site) if KNOWN_SITE_IDS.contains(&site) => Ok(site.to_string()),
@@ -176,7 +192,14 @@ fn parse_accounts_args(args: &[&str]) -> Result<CliCommand, String> {
             let mut i = 0;
             while i < flags.len() {
                 match flags[i] {
-                    "--label" if label.is_none() && i + 1 < flags.len() => {
+                    // A label value that looks like a flag means
+                    // the value was forgotten; never swallow the
+                    // next flag as the label.
+                    "--label"
+                        if label.is_none()
+                            && i + 1 < flags.len()
+                            && !flags[i + 1].starts_with("--") =>
+                    {
                         label = Some(flags[i + 1].to_string());
                         i += 1;
                     }
@@ -233,6 +256,13 @@ fn parse_accounts_args(args: &[&str]) -> Result<CliCommand, String> {
             let site = checked_site(rest.first().copied())?;
             let slot = checked_slot(rest.get(1).copied())?;
             let flags = &rest[2.min(rest.len())..];
+            // Duplicated destructive flags are a malformed
+            // command, not emphasis.
+            for flag in ["--confirm", "--keep-profile", "--delete-profile"] {
+                if flags.iter().filter(|f| **f == flag).count() > 1 {
+                    return Err(usage(format!("accounts remove takes {flag} once")));
+                }
+            }
             let confirm = flags.contains(&"--confirm");
             let keep = flags.contains(&"--keep-profile");
             let delete = flags.contains(&"--delete-profile");
@@ -259,7 +289,10 @@ fn parse_accounts_args(args: &[&str]) -> Result<CliCommand, String> {
                 json,
             })
         }
-        other => Err(usage(format!("unknown accounts subcommand: {other}"))),
+        other => Err(usage(format!(
+            "unknown accounts subcommand: {}",
+            safe_echo(other)
+        ))),
     }
 }
 
@@ -311,7 +344,10 @@ pub fn parse_cli(args: &[&str]) -> Result<CliCommand, String> {
                 )),
             }
         }
-        other => Err(usage(format!("unknown or malformed command: {other}"))),
+        other => Err(usage(format!(
+            "unknown or malformed command: {}",
+            safe_echo(other)
+        ))),
     }
 }
 
@@ -432,6 +468,8 @@ pub fn doctor_report(
              "note": "fail-closed sites are named, never guessed; mapping is not live acceptance"},
         ],
         "sites": sites,
+        "guest_models": guest_model_routes(),
+        "command_discovery": website_command_discovery(),
         "bug_monitor": bug_summary.map(|s| s.to_json()),
     })
 }
@@ -442,6 +480,8 @@ pub fn site_status(site_id: &str) -> Option<serde_json::Value> {
     let gate = dispatch_gate(d.id, false);
     Some(serde_json::json!({
         "site": d.id,
+        "model_id": format!("website:{}", d.id),
+        "guest_route": resolve_guest_model_route(d.id).ok(),
         "dispatchable": gate.is_ok(),
         "fail_closed_code": gate.as_ref().err().map(|r| r.code),
         "live_verified": false,
@@ -453,6 +493,196 @@ pub fn site_status(site_id: &str) -> Option<serde_json::Value> {
         },
         "next_step": next_step(d.id),
     }))
+}
+
+// --- Guest model routing / command discoverability (wave 21) -----------
+//
+// Live audit finding: `chat --model=website:duckai` returned
+// model_not_found and no help surface named a path to guest chat,
+// even though the gateway model ids and dispatch gate already
+// existed in this crate. This section is the single routing /
+// discoverability API the unified binary wires into `models`,
+// `chat --model=website:<site>` and top-level help: resolving a
+// model id here either yields the guest route or a structured
+// refusal naming the exact fail-closed reason — never a bare
+// model_not_found for a known site.
+
+/// Browser requirement shared by every guest route. One browser,
+/// one tab per site, session preserved; never a second browser.
+pub const GUEST_BROWSER_REQUIREMENT: &str =
+    "the one already-open (or dedicated-profile) browser reachable over \
+     loopback CDP at 127.0.0.1:9222; if it is not running, launch that \
+     one browser once with --remote-debugging-port=9222 \
+     --remote-debugging-address=127.0.0.1 and a persistent profile — \
+     never start a second browser or profile";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GuestModelRoute {
+    /// Advertised model id, e.g. `website:duckai`.
+    pub model_id: String,
+    pub site: &'static str,
+    pub display_name: String,
+    pub url: &'static str,
+    pub access: &'static str,
+    pub dispatchable: bool,
+    /// False until a live guest turn is proven in the real host.
+    pub live_verified: bool,
+    /// Exact chat command for this model (unified wiring: route
+    /// `--model` through [`resolve_guest_model_route`]).
+    pub chat_command: String,
+    /// Equivalent existing site command.
+    pub site_command: String,
+    pub browser_requirement: &'static str,
+    pub next_step: &'static str,
+}
+
+fn guest_route(site_id: &'static str) -> GuestModelRoute {
+    let d = descriptor(site_id).expect("guest route site is reviewed");
+    GuestModelRoute {
+        model_id: format!("website:{site_id}"),
+        site: site_id,
+        display_name: crate::model_display::display_name(site_id, None, None),
+        url: d.documented_url,
+        access: "guest",
+        dispatchable: dispatch_gate(site_id, false).is_ok(),
+        live_verified: false,
+        chat_command: format!("unified chat --model=website:{site_id} \"<prompt>\""),
+        site_command: format!("unified chat --site={site_id} \"<prompt>\""),
+        browser_requirement: GUEST_BROWSER_REQUIREMENT,
+        next_step: next_step(site_id),
+    }
+}
+
+/// Every dispatchable mapped guest model route (duckai, gemma).
+/// Login-gated/unmapped sites are never advertised as routable;
+/// resolving one returns its fail-closed refusal instead.
+pub fn guest_model_routes() -> Vec<GuestModelRoute> {
+    descriptors()
+        .iter()
+        .filter(|d| d.access == AccessKind::Guest && dispatch_gate(d.id, false).is_ok())
+        .map(|d| guest_route(d.id))
+        .collect()
+}
+
+/// Structured refusal for a model id that is not a dispatchable
+/// guest route. `known_site` distinguishes "known but fail-closed"
+/// (login-gated/unmapped, exact code + human action) from a truly
+/// unknown id, so callers never collapse both into model_not_found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelRouteRefusal {
+    pub code: String,
+    pub model: String,
+    pub known_site: Option<&'static str>,
+    pub reason: String,
+    pub human_action: Option<&'static str>,
+    pub not_dispatched: bool,
+    /// Guest model ids that do route, for the error message.
+    pub try_models: Vec<String>,
+}
+
+impl std::fmt::Display for ModelRouteRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {} — {}", self.code, self.model, self.reason)?;
+        if let Some(action) = self.human_action {
+            write!(f, " (human action: {action})")?;
+        }
+        write!(f, "; guest models that route: {}", self.try_models.join(", "))
+    }
+}
+impl std::error::Error for ModelRouteRefusal {}
+
+/// Normalize a user-typed model/site reference to a site id:
+/// `website:duckai`, bare `duckai`, case/space-insensitive, plus
+/// the obvious host aliases (`duck.ai`, `t3`). Unknown -> None.
+pub fn normalize_site_reference(model: &str) -> Option<&'static str> {
+    let lowered = model.trim().to_ascii_lowercase();
+    let candidate = lowered.strip_prefix("website:").unwrap_or(&lowered).trim();
+    let aliased = match candidate {
+        "duck.ai" | "duckduckgo" | "duck" => "duckai",
+        "gemmaai" | "gemma.ai" | "gemmaai.online" => "gemma",
+        "t3" => "t3-chat",
+        "askai.free" => "askai",
+        other => other,
+    };
+    KNOWN_SITE_IDS.iter().copied().find(|id| *id == aliased)
+}
+
+/// Resolve a model id to its guest route, or refuse with the exact
+/// reason. This is the routing decision `chat --model=...` and the
+/// gateway model list must share.
+pub fn resolve_guest_model_route(model: &str) -> Result<GuestModelRoute, ModelRouteRefusal> {
+    let try_models: Vec<String> =
+        guest_model_routes().iter().map(|r| r.model_id.clone()).collect();
+    let Some(site) = normalize_site_reference(model) else {
+        return Err(ModelRouteRefusal {
+            code: "UNKNOWN_WEBSITE_MODEL".to_string(),
+            model: safe_echo(model.trim()),
+            known_site: None,
+            reason: format!(
+                "not a website model id; known sites: {}",
+                KNOWN_SITE_IDS.join(", ")
+            ),
+            human_action: None,
+            not_dispatched: true,
+            try_models,
+        });
+    };
+    match dispatch_gate(site, false) {
+        Ok(_) => Ok(guest_route(site)),
+        Err(refusal) => Err(ModelRouteRefusal {
+            code: refusal.code.to_string(),
+            model: format!("website:{site}"),
+            known_site: Some(site),
+            reason: refusal.reason,
+            human_action: refusal.human_action,
+            not_dispatched: true,
+            try_models,
+        }),
+    }
+}
+
+/// Command discoverability catalogue: every command that reaches a
+/// guest model, labelled `existing` (works in the shipped binary /
+/// this crate today) or `unified-wiring-needed` (the exact wiring
+/// the unified lane still owes, so help never advertises a dead
+/// command as working).
+pub fn website_command_discovery() -> serde_json::Value {
+    let routes = guest_model_routes();
+    serde_json::json!({
+        "guest_models": routes,
+        "guest_model_ids": routes.iter().map(|r| r.model_id.clone()).collect::<Vec<_>>(),
+        "browser_requirement": GUEST_BROWSER_REQUIREMENT,
+        "live_verified": false,
+        "commands": [
+            {"command": "unified sites", "purpose": "list website sites with mapped/fail-closed state", "wiring": "existing"},
+            {"command": "unified chat --site=duckai \"<prompt>\"", "purpose": "one guest chat turn (duckai or gemma)", "wiring": "existing"},
+            {"command": "unified repl  (/models, /model website:duckai)", "purpose": "interactive chat; website models listed with dispatchability", "wiring": "existing"},
+            {"command": "website_chat / website_sites (MCP)", "purpose": "agent tool surface for guest chat and site state", "wiring": "existing"},
+            {"command": "website-chat models", "purpose": "this crate's guest route + command catalogue as JSON", "wiring": "existing"},
+            {"command": "website-chat website:duckai \"<prompt>\"", "purpose": "this crate's one-turn guest CLI (model id or site id)", "wiring": "existing"},
+            {"command": "unified models", "purpose": "must include website:duckai and website:gemma guest rows from guest_model_routes()", "wiring": "unified-wiring-needed"},
+            {"command": "unified chat --model=website:duckai \"<prompt>\"", "purpose": "must route via resolve_guest_model_route() instead of gateway model_not_found; known fail-closed sites refuse with their code/reason", "wiring": "unified-wiring-needed"},
+            {"command": "unified --help", "purpose": "must name the guest model ids and the one-browser requirement", "wiring": "unified-wiring-needed"},
+        ],
+        "note": "guest routes are dispatchable by reviewed map only; live_verified stays false until a live guest turn is proven in the real host browser",
+    })
+}
+
+/// Human help lines for guest models, for `--help` surfaces.
+pub fn website_discovery_help() -> String {
+    let mut out = String::from("Website guest models (no account, reviewed map):\n");
+    for route in guest_model_routes() {
+        out.push_str(&format!(
+            "  {}  {} — {}\n      {}\n",
+            route.model_id, route.display_name, route.url, route.chat_command
+        ));
+    }
+    out.push_str(&format!("Browser: {GUEST_BROWSER_REQUIREMENT}.\n"));
+    out.push_str(
+        "Login-gated/unmapped sites fail closed with their exact reason; \
+         run `unified sites` for the full list.\n",
+    );
+    out
 }
 
 // --- Bug monitor sanitize / summary -------------------------------------
@@ -516,6 +746,9 @@ pub struct BugSummary {
     pub by_site: BTreeMap<String, usize>,
     pub by_operation: BTreeMap<String, usize>,
     pub by_error_code: BTreeMap<String, usize>,
+    /// Input had more lines than the bound: counts cover only
+    /// the first `BUG_MONITOR_MAX_EVENTS` lines, never silently.
+    pub truncated: bool,
 }
 
 impl BugSummary {
@@ -526,6 +759,7 @@ impl BugSummary {
                 "events": self.events, "failures": self.failures,
                 "successes": self.successes,
                 "corrupt_lines": self.corrupt_lines,
+                "truncated": self.truncated,
             },
             "by_site": self.by_site,
             "by_operation": self.by_operation,
@@ -541,7 +775,8 @@ pub fn summarize_bug_jsonl(text: &str) -> BugSummary {
         version: BUG_MONITOR_SCHEMA_VERSION,
         ..Default::default()
     };
-    for line in text.lines().take(BUG_MONITOR_MAX_EVENTS) {
+    let mut lines = text.lines();
+    for line in lines.by_ref().take(BUG_MONITOR_MAX_EVENTS) {
         if line.trim().is_empty() {
             continue;
         }
@@ -564,6 +799,8 @@ pub fn summarize_bug_jsonl(text: &str) -> BugSummary {
             *summary.by_error_code.entry(code.clone()).or_default() += 1;
         }
     }
+    // Anything beyond the bound is reported, not silently dropped.
+    summary.truncated = lines.next().is_some();
     summary
 }
 
@@ -630,6 +867,56 @@ mod wave17_tests {
         assert!(doctor_report(Some("BROWSER_CONFIG_INVALID_JSON"), None, None)["ok"] == false);
         assert_eq!(site_status("arena").unwrap()["capabilities"]["tool_call"], false);
         assert!(site_status("nope").is_none());
+    }
+
+    #[test]
+    fn wave21_guest_model_routing_and_discoverability() {
+        let routes = guest_model_routes();
+        let ids: Vec<&str> = routes.iter().map(|r| r.model_id.as_str()).collect();
+        assert_eq!(ids, ["website:duckai", "website:gemma"]);
+        assert!(routes.iter().all(|r| r.dispatchable && !r.live_verified));
+        assert!(routes[0].chat_command.contains("--model=website:duckai"));
+        assert!(routes[0].browser_requirement.contains("never start a second browser"));
+
+        // Model id, bare site, case and host alias all route.
+        for reference in ["website:duckai", "duckai", " Website:DuckAI ", "duck.ai"] {
+            assert_eq!(resolve_guest_model_route(reference).unwrap().site, "duckai", "{reference}");
+        }
+        assert_eq!(resolve_guest_model_route("website:gemma").unwrap().site, "gemma");
+
+        // Known but fail-closed: exact code, not model_not_found.
+        let deepseek = resolve_guest_model_route("website:deepseek").unwrap_err();
+        assert_eq!(deepseek.code, "LOGIN_GATED_MANUAL_SIGNIN_REQUIRED");
+        assert_eq!(deepseek.known_site, Some("deepseek"));
+        assert!(deepseek.not_dispatched);
+        assert!(deepseek.to_string().contains("website:duckai"));
+        let arena = resolve_guest_model_route("website:arena").unwrap_err();
+        assert_eq!(arena.code, "BROWSER_MAPPING_REQUIRED");
+
+        // Truly unknown stays distinct and names the known sites.
+        let unknown = resolve_guest_model_route("website:nope").unwrap_err();
+        assert_eq!(unknown.code, "UNKNOWN_WEBSITE_MODEL");
+        assert_eq!(unknown.known_site, None);
+        assert!(unknown.reason.contains("duckai"));
+
+        // Discovery catalogue labels wiring honestly.
+        let discovery = website_command_discovery();
+        assert_eq!(discovery["guest_model_ids"][0], "website:duckai");
+        let commands = discovery["commands"].as_array().unwrap();
+        assert!(commands.iter().any(|c| c["wiring"] == "existing"
+            && c["command"].as_str().unwrap().contains("--site=duckai")));
+        assert!(commands.iter().any(|c| c["wiring"] == "unified-wiring-needed"
+            && c["command"].as_str().unwrap().contains("--model=website:duckai")));
+        let help = website_discovery_help();
+        assert!(help.contains("website:duckai") && help.contains("website:gemma"));
+        assert!(help.contains("127.0.0.1:9222"));
+
+        // Doctor/status surfaces carry the routes too.
+        let report = doctor_report(None, None, None);
+        assert_eq!(report["guest_models"].as_array().unwrap().len(), 2);
+        assert_eq!(site_status("gemma").unwrap()["model_id"], "website:gemma");
+        assert!(site_status("gemma").unwrap()["guest_route"].is_object());
+        assert!(site_status("arena").unwrap()["guest_route"].is_null());
     }
 
     #[test]

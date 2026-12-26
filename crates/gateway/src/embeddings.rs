@@ -832,6 +832,10 @@ pub struct UpstreamCall {
 pub struct UpstreamReply {
     pub status: u16,
     pub body: Value,
+    /// Upstream `Retry-After` (seconds) when the transport
+    /// captured one; preserved to the client on 429/overloaded
+    /// instead of being dropped at this boundary.
+    pub retry_after_secs: Option<u64>,
 }
 
 /// Route one embeddings request body through the registry.
@@ -897,6 +901,12 @@ pub fn dispatch(
     }
 
     let mut last_err: Option<GatewayError> = None;
+    // When every attempt is 429-class, the client gets 429 with
+    // the earliest Retry-After any provider asked for (retrying
+    // then can succeed via that provider), never a later
+    // provider's longer wait or a flattened 502.
+    let mut earliest_429: Option<GatewayError> = None;
+    let mut saw_non_429_failure = false;
     for entry in usable {
         let call = UpstreamCall {
             provider_id: entry.provider_id.clone(),
@@ -909,14 +919,17 @@ pub fn dispatch(
             Ok(reply) if reply.status == 200 => {
                 match parse_upstream_response(&reply.body, &req, entry) {
                     Ok(outcome) => return Ok(outcome),
-                    Err(e) => last_err = Some(e),
+                    Err(e) => {
+                        saw_non_429_failure = true;
+                        last_err = Some(e);
+                    }
                 }
             }
             Ok(reply) => {
                 let err = GatewayError::from_upstream_body(
                     reply.status,
                     &reply.body.to_string(),
-                    None,
+                    reply.retry_after_secs,
                 );
                 // Wave 20: only a genuinely caller-caused 400/422
                 // returns immediately; semantic auth/quota/server
@@ -928,9 +941,52 @@ pub fn dispatch(
                 {
                     return Err(err);
                 }
+                if matches!(
+                    err.kind,
+                    crate::errors::ErrorKind::RateLimited
+                        | crate::errors::ErrorKind::QuotaExceeded
+                ) {
+                    let keep = match &earliest_429 {
+                        None => true,
+                        Some(prev) => {
+                            err.retry_after_secs.unwrap_or(u64::MAX)
+                                < prev.retry_after_secs.unwrap_or(u64::MAX)
+                        }
+                    };
+                    if keep {
+                        earliest_429 = Some(err.clone());
+                    }
+                } else {
+                    saw_non_429_failure = true;
+                }
                 last_err = Some(err);
             }
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                if matches!(
+                    e.kind,
+                    crate::errors::ErrorKind::RateLimited
+                        | crate::errors::ErrorKind::QuotaExceeded
+                ) {
+                    let keep = match &earliest_429 {
+                        None => true,
+                        Some(prev) => {
+                            e.retry_after_secs.unwrap_or(u64::MAX)
+                                < prev.retry_after_secs.unwrap_or(u64::MAX)
+                        }
+                    };
+                    if keep {
+                        earliest_429 = Some(e.clone());
+                    }
+                } else {
+                    saw_non_429_failure = true;
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    if !saw_non_429_failure {
+        if let Some(e) = earliest_429 {
+            return Err(e);
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -1138,7 +1194,7 @@ mod tests {
         let mut calls = 0;
         let mut transport = |_: &UpstreamCall| {
             calls += 1;
-            Ok(UpstreamReply { status: 200, body: json!({}) })
+            Ok(UpstreamReply { status: 200, body: json!({}), retry_after_secs: None })
         };
         let e = dispatch(&reg, &json!({"model":"gpt-chat","input":"x"}), &mut transport)
             .unwrap_err();
@@ -1174,6 +1230,7 @@ mod tests {
             assert_eq!(call.provider_id, "remote");
             Ok(UpstreamReply {
                 status: 200,
+                retry_after_secs: None,
                 body: json!({
                     "object":"list","model":"text-embed-3",
                     "data":[
@@ -1213,6 +1270,7 @@ mod tests {
                 seen_body = call.body.clone();
                 Ok(UpstreamReply {
                     status: 200,
+                    retry_after_secs: None,
                     body: json!({"model":"nomic-embed-text",
                                  "embeddings":[[0.6,0.8,0.0]]}),
                 })
@@ -1239,6 +1297,7 @@ mod tests {
         let mut transport = |_: &UpstreamCall| {
             Ok(UpstreamReply {
                 status: 200,
+                retry_after_secs: None,
                 body: json!({"data":[{"index":0,"embedding":[3.0,4.0,99.0]}],
                              "usage":{"prompt_tokens":1,"total_tokens":1}}),
             })
@@ -1262,7 +1321,7 @@ mod tests {
             json!({"nope":true}),                                 // no data
         ] {
             let mut transport = |_: &UpstreamCall| {
-                Ok(UpstreamReply { status: 200, body: body.clone() })
+                Ok(UpstreamReply { status: 200, body: body.clone(), retry_after_secs: None })
             };
             let e = dispatch(
                 &reg,
@@ -1290,11 +1349,13 @@ mod tests {
                 if call.provider_id == "remote" {
                     Ok(UpstreamReply {
                         status: 503,
+                        retry_after_secs: None,
                         body: json!({"error":{"message":"down","type":"api_error"}}),
                     })
                 } else {
                     Ok(UpstreamReply {
                         status: 200,
+                        retry_after_secs: None,
                         body: json!({"embeddings":[[1.0,0.0,0.0]],
                                      "prompt_eval_count":4}),
                     })
@@ -1312,6 +1373,7 @@ mod tests {
             calls += 1;
             Ok(UpstreamReply {
                 status: 400,
+                retry_after_secs: None,
                 body: json!({"error":{"message":"bad input","type":"invalid_request_error"}}),
             })
         };
@@ -1417,6 +1479,7 @@ mod tests {
             let json_text = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
             Ok(UpstreamReply {
                 status,
+                retry_after_secs: None,
                 body: serde_json::from_str(json_text).unwrap_or_else(|_| json!({})),
             })
         };

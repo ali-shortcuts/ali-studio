@@ -8,8 +8,8 @@
 
 ![Version](https://img.shields.io/badge/version-v0.1-blue)
 ![Language](https://img.shields.io/badge/product-English--only-green)
-![Tests](https://img.shields.io/badge/tests-4%2C229%20passing%20%2F%200%20failures-brightgreen)
-![Status](https://img.shields.io/badge/status-in%20preparation-orange)
+![Tests](https://img.shields.io/badge/tests-5%2C037%20passing%20%2F%200%20failures-brightgreen)
+![Status](https://img.shields.io/badge/status-v0.1%20published-brightgreen)
 
 **[User guide](docs/USER-GUIDE-EN.md)** ·
 **[Contributing](CONTRIBUTING.md)** ·
@@ -18,9 +18,9 @@
 
 </div>
 
-> **Provisional name, not yet published.** `unified` is a working name.
-> This repository is being prepared locally; **v0.1** has not been
-> released yet. OMNIX is a separate tool and is not part of this project.
+> **Provisional name.** `unified` is a working name. **v0.1** is the
+> current published release. OMNIX is a separate tool and is not part
+> of this project.
 
 ---
 
@@ -61,11 +61,11 @@ flowchart LR
 
 ---
 
-## 📊 v0.1 at a glance (wave 19 snapshot)
+## 📊 v0.1 at a glance (final snapshot)
 
 | Measure | Value | How to read it |
 |---|---:|---|
-| Workspace tests | **4,437 passing, 0 failures, 14 ignored** | Wave-19 integration run, whole workspace (15 packages incl. kernel-bridge), nothing excluded, sequential package-by-package capped at `-j1` offline |
+| Workspace tests | **5,037 passing, 0 failures, 14 ignored** | Final integration run, whole workspace (19 packages incl. kernel-bridge and agent-ext crates), nothing excluded, offline |
 | Skills | **12,233 total · 12,233 native · 0 descriptor-only** | Registry count, live-verified with `unified skills count`; 11,771 templated variants + 462 hand-written (incl. 202 converted) — never quote the headline without this split |
 | Agent brain | **405,098 native parameters**; held-out **v10 section accuracy 0.9766** (n = 640, wide trainer; shipped-sim 0.9875) | Own parametric router/planner, no external model. Frozen synthetic held-out sets disjoint from training — not real user language; distant-vocabulary v9 routing stays weak (0.5833) |
 | Scanner checks | **99** | Each wired into production collectors with fixtures |
@@ -136,14 +136,14 @@ A second browser triggers security verification on real machines, so:
 
 ## ✅ Proven vs ⚠️ unproven
 
-Honest state at the wave 19 snapshot. Per-section traceability: **[docs/traceability-index.md](docs/traceability-index.md)** — verdict **not complete**; the original tools must not be deleted yet. "Proven" means actually run;
+Honest state at the final v0.1 snapshot. Per-section traceability: **[docs/traceability-index.md](docs/traceability-index.md)** — verdict **not complete**; the original tools must not be deleted yet. "Proven" means actually run;
 anything covered only by tests or fixtures is labelled that way.
 
 ### ✅ Proven
 
 | Area | Evidence |
 |---|---|
-| Test suite | **4,437 workspace tests passing, 0 failures, 14 ignored** locally (wave-19 integration, whole workspace, 15 packages, sequential `-j1`) |
+| Test suite | **5,037 workspace tests passing, 0 failures, 14 ignored** locally (final integration, whole workspace, 19 packages) |
 | Skills | **12,233 of 12,233** skills native, descriptor-only 0, executed by the crate suite with canonical inputs; live engine steps remain owning-section work |
 | Agent brain | **405,098 parameters**, held-out v10 section accuracy **0.9766** (n = 640; shipped-sim 0.9875), frozen synthetic sets; leakage between training and held-out data is test-enforced; v9 distant-vocabulary routing is weak and tool F1 on older sets dropped — reported, not hidden |
 | Scanner | **99 checks**, each with labelled fixtures and live localhost bad-vs-hardened cases |
@@ -184,13 +184,10 @@ anything covered only by tests or fixtures is labelled that way.
 | 🐧 **Linux** | `unified-v0.1-linux-x86_64.tar.gz`; `./install.sh` (no root, default `~/.local`) |
 | 🪟 **Windows** | `unified-v0.1-windows-x86_64-setup.exe` (per-user, no admin) — built, **not yet proven on real Windows**, unsigned |
 
-Wave-19 local packages (`dist-wave19/`, not yet published):
-Linux tarball **22,782,857 bytes** (SHA256
-`a823fdef21ce4abd67167393a8f740034302adddfb008cb629bf74f2ad381a82`),
-Windows setup **18,814,285 bytes** (SHA256
-`656dcb034265abc38d038010d936000474fdcf6472c6530afba7949f0327073a`),
-SBOM **77,724 bytes** / 124 components. `verify-release` PASS
-(0 failures, 0 warnings); install/uninstall audit PASS.
+Final v0.1 packages are published as release assets with a CycloneDX
+SBOM and `SHA256SUMS.txt`; `verify-release` and the install/uninstall
+audit pass on the Linux package. The Windows setup is unsigned and
+not yet proven on real Windows.
 
 **Uninstall removes everything the tool created** — binary, config, data,
 logs, memory, certificates, shortcuts, and its own registry entries.
@@ -215,6 +212,10 @@ crates/
   engines/         engine inventory and honest labelling
   agent-brain/     native parametric router/planner
   agent-training/  training/eval data pack
+  agent-ext-code/  native code tools (repo map, search, patch, review)
+  agent-ext-web/   native web research (robots, sitemap, extraction, citations)
+  agent-ext-data/  native data/document tools (CSV/JSON/XML/HTML, query, reports)
+  agent-ext-ops/   native security/eval tools (secret scan, SBOM inventory, sandbox policy)
   ali-studio/      vendored media core, linked in-process
   unified/         the unified binary (CLI, serve, MCP, console)
 webchat/           embedded English web UI
@@ -246,6 +247,6 @@ All four files ship in the Linux tarball and the Windows installer.
 
 <div align="center">
 
-**unified v0.1** — in preparation, not yet published.
+**unified v0.1** — published release; real-Windows and signed-in-site proof still pending (see unproven list).
 
 </div>

@@ -23,6 +23,7 @@ pub mod monitor;
 pub mod normalize;
 pub mod opml;
 pub mod options;
+pub mod persist;
 pub mod pipeline;
 pub mod platform;
 pub mod pwa;
@@ -64,7 +65,9 @@ pub struct NewsItem {
 fn strip_tags(s: &str) -> String {
     // Script/style bodies are code, not summary text.
     let mut cleaned = String::with_capacity(s.len());
-    let lower = s.to_lowercase();
+    // ASCII-only lowercasing keeps byte indices aligned with `s`
+    // (Unicode lowercasing can change byte length, e.g. U+0130).
+    let lower = s.to_ascii_lowercase();
     let mut rest = s;
     let mut rest_lower = lower.as_str();
     loop {
@@ -434,6 +437,13 @@ pub struct FeedParseReport {
     pub seen_blocks: usize,
     pub skipped_blocks: usize,
     pub truncated_items: usize,
+    /// `Some` when the body is not a usable feed document at all
+    /// (unknown format, invalid JSON, or every item block
+    /// unusable/truncated) — as opposed to a valid feed that simply
+    /// has no items right now. Callers that report success/failure
+    /// (CLI exit code, feed health) must treat this as an error,
+    /// never as a silent empty success (wave 21).
+    pub error: Option<String>,
 }
 
 fn cap_chars(text: String, max: usize) -> String {
@@ -454,7 +464,7 @@ pub(crate) fn strip_comments_and_doctype(xml: &str) -> String {
     loop {
         let cdata = rest.find("<![CDATA[");
         let comment = rest.find("<!--");
-        let doctype = rest.to_lowercase().find("<!doctype");
+        let doctype = rest.to_ascii_lowercase().find("<!doctype");
         let next = [cdata, comment, doctype].into_iter().flatten().min();
         let Some(start) = next else {
             out.push_str(rest);
@@ -529,10 +539,15 @@ pub fn detect_feed_format(body: &str) -> &'static str {
 
 fn parse_json_feed(body: &str, source: &str, base: &str) -> FeedParseReport {
     let mut report = FeedParseReport { format: "json-feed".into(), ..Default::default() };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return report;
+    let value = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => value,
+        Err(e) => {
+            report.error = Some(format!("malformed_feed: invalid JSON feed ({e})"));
+            return report;
+        }
     };
     let Some(items) = value.get("items").and_then(|v| v.as_array()) else {
+        report.error = Some("malformed_feed: JSON feed has no items array".into());
         return report;
     };
     let feed_title = value
@@ -656,6 +671,12 @@ fn parse_json_feed(body: &str, source: &str, base: &str) -> FeedParseReport {
             full_text,
             extraction_method,
         });
+    }
+    if report.items.is_empty() && report.skipped_blocks > 0 {
+        report.error = Some(format!(
+            "malformed_feed: all {} JSON feed items were unusable (missing title or link)",
+            report.skipped_blocks
+        ));
     }
     report
 }
@@ -884,6 +905,11 @@ pub fn parse_feed_report_with_base(xml: &str, source: &str, base: &str) -> FeedP
         format: detect_feed_format(xml).to_string(),
         ..Default::default()
     };
+    // Skipped blocks from a shape that yielded no items still prove
+    // the document had (broken) items; keep the count for the
+    // malformed verdict below instead of resetting it away.
+    let mut skipped_no_items = 0usize;
+    let mut seen_no_items = 0usize;
     for (tag, close) in [("item", "</item>"), ("entry", "</entry>")] {
         let mut rest = xml;
         while let Some(start) = find_tag_open(rest, tag) {
@@ -990,10 +1016,30 @@ pub fn parse_feed_report_with_base(xml: &str, source: &str, base: &str) -> FeedP
         if !report.items.is_empty() {
             break;
         }
-        // No items from this tag shape: reset counters for the next.
+        // No items from this tag shape: reset counters for the next,
+        // remembering what this shape saw.
+        skipped_no_items = skipped_no_items.max(report.skipped_blocks);
+        seen_no_items = seen_no_items.max(report.seen_blocks);
         report.seen_blocks = 0;
         report.skipped_blocks = 0;
         report.truncated_items = 0;
+    }
+    if report.items.is_empty() {
+        report.skipped_blocks = report.skipped_blocks.max(skipped_no_items);
+        report.seen_blocks = report.seen_blocks.max(seen_no_items);
+        if report.format == "unknown" {
+            report.error = Some(
+                "malformed_feed: body is not an RSS/Atom/RDF/JSON feed document".into(),
+            );
+        } else if report.skipped_blocks > 0 {
+            // Item/entry blocks existed but none carried a usable
+            // title+link (e.g. a truncated document): that is a
+            // broken feed, not an empty one.
+            report.error = Some(format!(
+                "malformed_feed: all {} {} item blocks were unusable or truncated",
+                report.skipped_blocks, report.format
+            ));
+        }
     }
     report
 }
@@ -1005,6 +1051,18 @@ pub fn parse_feed_report_with_base(xml: &str, source: &str, base: &str) -> FeedP
 /// is the feed URL. Diagnostics: [`parse_feed_report`].
 pub fn parse_feed(xml: &str, source: &str) -> Vec<NewsItem> {
     parse_feed_report(xml, source).items
+}
+
+/// [`parse_feed`] that fails on a malformed document
+/// ([`FeedParseReport::error`]) instead of returning a silent empty
+/// list. A valid-but-empty feed is `Ok(vec![])`. This is the entry
+/// point a CLI must use so `news parse bad.xml` exits non-zero.
+pub fn parse_feed_checked(xml: &str, source: &str) -> Result<Vec<NewsItem>, String> {
+    let report = parse_feed_report(xml, source);
+    match report.error {
+        Some(error) => Err(error),
+        None => Ok(report.items),
+    }
 }
 
 /// Simple in-memory store (original API). Dedup is by canonical URL and
@@ -1090,7 +1148,7 @@ pub fn fetch_feed(url: &str) -> Result<Vec<NewsItem>, String> {
     if resp.not_modified {
         return Ok(Vec::new());
     }
-    Ok(parse_feed(&resp.body, url))
+    parse_feed_checked(&resp.body, url)
 }
 
 /// [`fetch_feed`] recording failures into an explicit bug monitor.
@@ -1102,7 +1160,7 @@ pub fn fetch_feed_with_monitor(
     if resp.not_modified {
         return Ok(Vec::new());
     }
-    Ok(parse_feed(&resp.body, url))
+    parse_feed_checked(&resp.body, url)
 }
 
 #[cfg(test)]
@@ -1229,6 +1287,29 @@ mod tests {
         assert_eq!(detect_feed_format("<html><body>hi</body></html>"), "unknown");
         assert_eq!(parse_feed("not a feed at all", "x").len(), 0);
         assert_eq!(parse_feed("", "x").len(), 0);
+    }
+
+    #[test]
+    fn wave21_malformed_feed_is_error_not_silent_empty() {
+        // Probe fixture: truncated RSS must be an error (CLI rc != 0
+        // via parse_feed_checked), distinct from a valid empty feed.
+        let bad = "<rss><channel><item><title>broken";
+        let report = parse_feed_report(bad, "bad.xml");
+        assert!(report.items.is_empty());
+        assert!(report.error.as_deref().unwrap().contains("malformed_feed"), "{report:?}");
+        assert!(parse_feed_checked(bad, "bad.xml").is_err());
+        for body in ["not a feed at all", "", "<html><body>bot wall</body></html>",
+                     "{\"items\": [", "{\"version\":\"https://jsonfeed.org/version/1\"}",
+                     "<rss><channel><item><title>Only a title</title></item></channel></rss>"] {
+            assert!(parse_feed_checked(body, "x").is_err(), "{body:?} must be malformed");
+        }
+        // Valid but empty feeds stay Ok — empty is not malformed.
+        for body in ["<rss><channel><title>Wire</title></channel></rss>",
+                     "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Wire</title></feed>",
+                     "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"Wire\",\"items\":[]}"] {
+            assert_eq!(parse_feed_checked(body, "x").unwrap().len(), 0, "{body:?}");
+        }
+        assert_eq!(parse_feed_checked(RSS, "t").unwrap().len(), 2);
     }
 
     #[test]

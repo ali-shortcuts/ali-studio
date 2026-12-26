@@ -195,6 +195,30 @@ fn pack_eval_v6_json() -> serde_json::Value {
 }
 
 // ---------- CLI ----------
+// Resource guards: folds sizes a Vec of Vecs (and the plan report),
+// epochs sizes training work. Unbounded values (--folds 1000000000)
+// used to attempt a huge allocation and abort instead of a usage
+// error; --epochs 0 silently "trained" an untrained candidate.
+// 256 folds is far past the 690-row pack / 20-runner workflow, and
+// 1000 epochs far past the default 14.
+const MAX_FOLDS: usize = 256;
+const MAX_EPOCHS: usize = 1000;
+// Merge input scan bounds: symlinked directories are never followed
+// (a symlink cycle used to recurse until stack overflow), and the
+// walk itself is depth- and entry-capped.
+const MAX_SCAN_DEPTH: usize = 32;
+const MAX_SCAN_ENTRIES: usize = 100_000;
+
+fn validate_limits(folds: usize, epochs: usize) -> Result<(), String> {
+    if folds == 0 || folds > MAX_FOLDS {
+        return Err(format!("--folds must be between 1 and {MAX_FOLDS}"));
+    }
+    if epochs == 0 || epochs > MAX_EPOCHS {
+        return Err(format!("--epochs must be between 1 and {MAX_EPOCHS}"));
+    }
+    Ok(())
+}
+
 struct Args {
     cmd: String,
     fold: Option<usize>,
@@ -235,9 +259,7 @@ fn parse_args() -> Result<Args, String> {
         }
         i += 2;
     }
-    if a.folds == 0 {
-        return Err("--folds must be >= 1".into());
-    }
+    validate_limits(a.folds, a.epochs)?;
     Ok(a)
 }
 
@@ -380,21 +402,47 @@ fn cmd_shard(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn find_pairs(dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            find_pairs(&path, out);
-        } else if path.file_name().map(|n| n == "shard-report.json").unwrap_or(false) {
-            if let Some(parent) = path.parent() {
-                let weights = parent.join("candidate.weights");
-                if weights.exists() {
-                    out.push((path, weights));
+/// Collect (shard-report.json, candidate.weights) pairs under `dir`.
+/// Iterative and bounded: symlinked directories are not followed, so
+/// a symlink cycle cannot loop the walk (the old recursion followed
+/// `path.is_dir()` through links until the stack overflowed), and
+/// depth/entry caps turn a pathological tree into an error instead
+/// of an unbounded scan. The root itself may be a symlink: that is
+/// the operator's explicit --inputs choice.
+fn find_pairs(dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut scanned = 0usize;
+    while let Some((current, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            scanned += 1;
+            if scanned > MAX_SCAN_ENTRIES {
+                return Err(format!(
+                    "merge inputs exceed {MAX_SCAN_ENTRIES} entries under {}",
+                    dir.display()));
+            }
+            let path = entry.path();
+            // file_type does not follow symlinks: only real
+            // directories are descended into.
+            let is_real_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_real_dir {
+                if depth >= MAX_SCAN_DEPTH {
+                    return Err(format!(
+                        "merge inputs nested deeper than {MAX_SCAN_DEPTH} under {}",
+                        dir.display()));
+                }
+                stack.push((path, depth + 1));
+            } else if path.file_name().map(|n| n == "shard-report.json").unwrap_or(false) {
+                if let Some(parent) = path.parent() {
+                    let weights = parent.join("candidate.weights");
+                    if weights.exists() {
+                        out.push((path, weights));
+                    }
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn cmd_merge(a: &Args) -> Result<(), String> {
@@ -402,7 +450,7 @@ fn cmd_merge(a: &Args) -> Result<(), String> {
     let out_dir = a.out_dir.clone().ok_or("--out-dir is required for merge")?;
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let mut pairs = Vec::new();
-    find_pairs(&inputs, &mut pairs);
+    find_pairs(&inputs, &mut pairs)?;
     pairs.sort();
     let mut by_fold: BTreeMap<usize, (serde_json::Value, PathBuf)> = BTreeMap::new();
     for (report_path, weights_path) in pairs {
@@ -526,5 +574,67 @@ fn main() {
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_reject_zero_and_huge_values() {
+        // --folds 1000000000 used to reach vec![Vec::new(); folds]
+        // and abort on allocation; --epochs 0 shipped an untrained
+        // candidate as if trained.
+        assert!(validate_limits(6, 14).is_ok());
+        assert!(validate_limits(1, 1).is_ok());
+        assert!(validate_limits(MAX_FOLDS, MAX_EPOCHS).is_ok());
+        assert!(validate_limits(0, 14).is_err());
+        assert!(validate_limits(1_000_000_000, 14).is_err());
+        assert!(validate_limits(usize::MAX, 14).is_err());
+        assert!(validate_limits(6, 0).is_err());
+        assert!(validate_limits(6, usize::MAX).is_err());
+    }
+
+    fn temp_tree(tag: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "training-shard-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_pairs_does_not_follow_symlink_cycle() {
+        let root = temp_tree("cycle");
+        let shard = root.join("fold0");
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::write(shard.join("shard-report.json"), "{}").unwrap();
+        std::fs::write(shard.join("candidate.weights"), "w").unwrap();
+        // Cycle: fold0/loop -> root, and root/self -> root. The old
+        // recursive walk followed these forever.
+        std::os::unix::fs::symlink(&root, shard.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("self")).unwrap();
+        let mut pairs = Vec::new();
+        find_pairs(&root, &mut pairs).unwrap();
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_pairs_rejects_excessive_depth() {
+        let root = temp_tree("deep");
+        let mut deep = root.clone();
+        for _ in 0..(MAX_SCAN_DEPTH + 2) {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let mut pairs = Vec::new();
+        assert!(find_pairs(&root, &mut pairs).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

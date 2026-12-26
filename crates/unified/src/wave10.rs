@@ -95,15 +95,33 @@ fn parse_opts(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Res
                 if inline.is_some() {
                     return Err(format!("--{name} does not take a value"));
                 }
-                opts.bools.insert(name.to_string());
+                // Duplicate bool flags are rejected like duplicate
+                // value flags, never silently merged.
+                if !opts.bools.insert(name.to_string()) {
+                    return Err(format!("--{name} given more than once"));
+                }
             } else if value_flags.contains(&name) {
+                // Bug hunt 2026-12-26: a repeated value flag silently
+                // overwrote the first, and `--model --json` swallowed
+                // the known --json flag as the model name.
+                if opts.values.contains_key(name) {
+                    return Err(format!("--{name} given more than once"));
+                }
                 let value = match inline {
                     Some(v) => v,
                     None => {
                         i += 1;
-                        args.get(i)
-                            .cloned()
-                            .ok_or_else(|| format!("--{name} needs a value"))?
+                        let next = args.get(i)
+                            .ok_or_else(|| format!("--{name} needs a value"))?;
+                        let next_name = next.strip_prefix("--")
+                            .map(|f| f.split_once('=').map_or(f, |(n, _)| n));
+                        if next_name.is_some_and(|n| {
+                            value_flags.contains(&n) || bool_flags.contains(&n)
+                        }) {
+                            return Err(format!(
+                                "--{name} needs a value (use --{name}=VALUE                                  for a value that looks like a flag)"));
+                        }
+                        next.clone()
                     }
                 };
                 opts.values.insert(name.to_string(), value);
@@ -118,10 +136,47 @@ fn parse_opts(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Res
     Ok(opts)
 }
 
-fn read_stdin_text() -> String {
-    let mut buf = String::new();
-    let _ = std::io::stdin().read_to_string(&mut buf);
-    buf.trim_end_matches(['\n', '\r']).to_string()
+/// Hard cap for CLI text read from stdin (bug hunt 2026-12-26: the
+/// read was unbounded, so a hostile pipe could force any allocation).
+const MAX_STDIN_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Hard caps for CLI text read from input files, matching the stdin
+/// cap for studio call arguments (same JSON, same limit either way)
+/// and the 8 MiB feed-XML cap the admin news surface enforces.
+/// Oversize is detected while reading (cap + 1), never after loading
+/// an unbounded file into memory; refusal is fail-closed.
+const MAX_STUDIO_ARGS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_NEWS_INPUT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn read_input_file(path: &str, limit: u64, what: &str) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{what} {path} exceeds {limit} bytes; refusing to load it"));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| format!("{what} {path} is not valid UTF-8"))
+}
+
+fn read_stdin_text() -> Result<String, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .take(MAX_STDIN_TEXT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read stdin: {e}"))?;
+    if bytes.len() as u64 > MAX_STDIN_TEXT_BYTES {
+        return Err(format!(
+            "stdin input exceeds {MAX_STDIN_TEXT_BYTES} bytes"));
+    }
+    let buf = String::from_utf8(bytes)
+        .map_err(|_| "stdin input is not valid UTF-8".to_string())?;
+    Ok(buf.trim_end_matches(['\n', '\r']).to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -144,9 +199,16 @@ fn webchat_headers() -> Vec<(String, String)> {
         ("Referrer-Policy".into(), "no-referrer".into()),
         (
             "Content-Security-Policy".into(),
+            // connect/media must match index.html's meta CSP and the
+            // Settings "Gateway base URL" field, which accepts any
+            // http/https origin (gateway on another machine, or the
+            // local TLS port): a header CSP can only tighten the
+            // meta one, so loopback-http-only here silently broke
+            // every non-loopback base URL and cross-origin video.
             "default-src 'self'; img-src 'self' data:; style-src 'self'; \
-             script-src 'self'; connect-src 'self' http://127.0.0.1:* \
-             http://localhost:*; frame-ancestors 'none'; base-uri 'none'"
+             script-src 'self'; connect-src 'self' http: https:; \
+             media-src 'self' blob: http: https:; \
+             frame-ancestors 'none'; base-uri 'none'"
                 .into(),
         ),
     ]
@@ -255,21 +317,37 @@ fn store_path(data_dir: &str) -> std::path::PathBuf {
     std::path::Path::new(data_dir).join("telegram.json")
 }
 
+/// Bounded state-file read: `Ok(None)` only when the file is truly
+/// absent. Oversize is detected while reading (never load an
+/// unbounded file into memory first), and unreadable / non-UTF-8
+/// files are errors, not silent absence.
+fn read_state_file(path: &std::path::Path, limit: u64, what: &str)
+    -> Result<Option<String>, String> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {what} {}: {e}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {what} {}: {e}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{what} {} is too large; refusing to load it", path.display()));
+    }
+    String::from_utf8(bytes).map(Some)
+        .map_err(|_| format!("{what} {} is not valid UTF-8", path.display()))
+}
+
 fn load_store(data_dir: &str) -> Result<TelegramStore, String> {
     let path = store_path(data_dir);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            if text.len() > 16 * 1024 * 1024 {
-                return Err("telegram store file is too large; refusing to load it".into());
-            }
-            serde_json::from_str(&text)
-                .map_err(|e| format!("telegram store {} is not valid: {e}", path.display()))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TelegramStore {
+    match read_state_file(&path, 16 * 1024 * 1024, "telegram store")? {
+        Some(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("telegram store {} is not valid: {e}", path.display())),
+        None => Ok(TelegramStore {
             schema_version: 1,
             ..Default::default()
         }),
-        Err(e) => Err(format!("cannot read telegram store {}: {e}", path.display())),
     }
 }
 
@@ -430,14 +508,13 @@ pub(crate) fn telegram_admin_json(data_dir: &str) -> Value {
 /// Readiness stays absent here (it performs live Bot API checks; the
 /// telegram CLI readiness command owns that). No token/message text.
 fn telegram_dashboard_inputs<'a>(
-    data_dir: &str,
     store: &'a TelegramStore,
+    store_ok: bool,
     analytics: Option<&'a Analytics>,
     ingestion: Option<&'a unified_telegram::ingestion::IngestHealth>,
     schedule: Option<&'a unified_telegram::Schedule>,
     webhook: Option<&'a unified_telegram::WebhookInfo>,
 ) -> unified_telegram::DashboardInputs<'a> {
-    let _ = data_dir;
     unified_telegram::DashboardInputs {
         chats: &store.chats,
         analytics,
@@ -446,29 +523,47 @@ fn telegram_dashboard_inputs<'a>(
         readiness: None,
         webhook,
         schedule,
-        report_cases: Some(&store.cases),
+        // A corrupt store must not fabricate "0 cases": reporting
+        // is honestly absent and the caller surfaces storeError.
+        report_cases: store_ok.then_some(&store.cases),
         mock: false,
         now_unix: now_unix(),
     }
 }
 
+/// `Ok(None)` = no schedule file yet (honestly absent). A present
+/// but corrupt / oversize / tampered file is an error the dashboard
+/// must surface, never silently drop the owner's rules.
 fn load_telegram_schedule(data_dir: &str)
-    -> Option<unified_telegram::Schedule> {
+    -> Result<Option<unified_telegram::Schedule>, String> {
     let path = std::path::Path::new(data_dir).join("telegram-schedule.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    if text.len() > 4 * 1024 * 1024 {
-        return None;
-    }
-    let state: unified_telegram::ScheduleState =
-        serde_json::from_str(&text).ok()?;
-    unified_telegram::Schedule::import_state(state).ok()
+    let Some(text) = read_state_file(&path, 4 * 1024 * 1024, "telegram schedule")?
+    else {
+        return Ok(None);
+    };
+    let state: unified_telegram::ScheduleState = serde_json::from_str(&text)
+        .map_err(|e| format!("telegram schedule {} is not valid: {e}", path.display()))?;
+    unified_telegram::Schedule::import_state(state).map(Some)
+        .map_err(|e| format!(
+            "telegram schedule {} was refused: {}",
+            path.display(),
+            unified_telegram::model::redact_token_like(&e)))
 }
 
 pub(crate) fn telegram_dashboard_json(data_dir: &str) -> Value {
-    let store = load_store(data_dir).unwrap_or_default();
-    let ingestor = telegram_ingestor(data_dir).ok();
+    let (store, store_error) = match load_store(data_dir) {
+        Ok(s) => (s, None),
+        Err(e) => (TelegramStore::default(), Some(e)),
+    };
+    let (ingestor, ingestion_error) = match telegram_ingestor(data_dir) {
+        Ok(i) => (Some(i), None),
+        Err(e) => (None, Some(e)),
+    };
     let health = ingestor.as_ref().map(|ing| ing.health(now_unix()));
-    let schedule = load_telegram_schedule(data_dir);
+    let (schedule, schedule_error) = match load_telegram_schedule(data_dir) {
+        Ok(s) => (s, None),
+        Err(e) => (None, Some(e)),
+    };
     let live = std::env::var("UNIFIED_TELEGRAM_DASHBOARD_LIVE")
         .map(|v| v == "1").unwrap_or(false);
     let (configured, _) = token_state();
@@ -478,10 +573,13 @@ pub(crate) fn telegram_dashboard_json(data_dir: &str) -> Value {
         None
     };
     let inputs = telegram_dashboard_inputs(
-        data_dir, &store,
+        &store, store_error.is_none(),
         ingestor.as_ref().map(|ing| ing.analytics()),
         health.as_ref(), schedule.as_ref(), webhook.as_ref());
     let mut snap = unified_telegram::dashboard_snapshot(&inputs);
+    if let Some(e) = store_error { snap["storeError"] = json!(e); }
+    if let Some(e) = ingestion_error { snap["ingestionError"] = json!(e); }
+    if let Some(e) = schedule_error { snap["scheduleError"] = json!(e); }
     snap["webhookLiveChecked"] = json!(live && configured);
     snap["webhookNote"] = json!(if webhook.is_some() {
         "sanitized live webhook info (URL/secret never shown)"
@@ -494,15 +592,41 @@ pub(crate) fn telegram_dashboard_json(data_dir: &str) -> Value {
 }
 
 pub(crate) fn telegram_dashboard_html(data_dir: &str) -> String {
-    let store = load_store(data_dir).unwrap_or_default();
-    let ingestor = telegram_ingestor(data_dir).ok();
+    let (store, store_error) = match load_store(data_dir) {
+        Ok(s) => (s, None),
+        Err(e) => (TelegramStore::default(), Some(e)),
+    };
+    let (ingestor, ingestion_error) = match telegram_ingestor(data_dir) {
+        Ok(i) => (Some(i), None),
+        Err(e) => (None, Some(e)),
+    };
     let health = ingestor.as_ref().map(|ing| ing.health(now_unix()));
-    let schedule = load_telegram_schedule(data_dir);
+    let (schedule, schedule_error) = match load_telegram_schedule(data_dir) {
+        Ok(s) => (s, None),
+        Err(e) => (None, Some(e)),
+    };
     let inputs = telegram_dashboard_inputs(
-        data_dir, &store,
+        &store, store_error.is_none(),
         ingestor.as_ref().map(|ing| ing.analytics()),
         health.as_ref(), schedule.as_ref(), None);
-    unified_telegram::render_dashboard_html(&inputs)
+    let mut html = unified_telegram::render_dashboard_html(&inputs);
+    let errors: Vec<&String> = [&store_error, &ingestion_error, &schedule_error]
+        .into_iter().flatten().collect();
+    if !errors.is_empty() {
+        let mut warn = String::from(
+            "<section class=\"card warn\"><h2>State needs attention</h2><ul>");
+        for e in errors {
+            warn.push_str(&format!(
+                "<li>{}</li>", unified_telegram::dashboard::escape_html(e)));
+        }
+        warn.push_str("</ul><p>Sections above that depend on the broken \
+                       state are absent, not empty.</p></section>");
+        match html.rfind("</body>") {
+            Some(i) => html.insert_str(i, &warn),
+            None => html.push_str(&warn),
+        }
+    }
+    html
 }
 
 // ---------------------------------------------------------------------------
@@ -644,7 +768,7 @@ fn telegram_ingestor(data_dir: &str) -> Result<Ingestor<unified_telegram::ingest
 /// Wave 16 trend/rollup over observed ingested events (offline).
 /// `chat_id` set -> that chat's 7-day trend; otherwise every observed
 /// chat's trend plus the all-chat rollup with attention reasons.
-fn telegram_trend_json(data_dir: &str, chat_id: Option<i64>) -> Result<Value, String> {
+pub(crate) fn telegram_trend_json(data_dir: &str, chat_id: Option<i64>) -> Result<Value, String> {
     let ing = telegram_ingestor(data_dir)?;
     let now = now_unix();
     let analytics = ing.analytics();
@@ -667,7 +791,7 @@ fn telegram_trend_json(data_dir: &str, chat_id: Option<i64>) -> Result<Value, St
 }
 
 /// Wave 16 ingestion health + pending-review aging (offline).
-fn telegram_health_json(data_dir: &str) -> Result<Value, String> {
+pub(crate) fn telegram_health_json(data_dir: &str) -> Result<Value, String> {
     let ing = telegram_ingestor(data_dir)?;
     let now = now_unix();
     Ok(json!({
@@ -1024,7 +1148,43 @@ fn print_telegram_value(v: &Value, as_json: bool) {
 /// `<data_dir>/telegram-ingest`, automation rules over registered
 /// chats, token/webhook secrets from the environment only, monitor
 /// events into the one global bugs file via the ingestor.
+/// First argument of `telegram webhook ingest` that is not a
+/// supported flag, if any. Wave 21 verify: a positional file
+/// (`webhook ingest <file>`) was ignored here and the command
+/// hung reading the delivery body from stdin instead of
+/// returning a usage error.
+fn webhook_ingest_bad_arg(rest: &[String]) -> Option<String> {
+    if rest.first().map(|s| s.as_str()) != Some("webhook")
+        || rest.get(1).map(|s| s.as_str()) != Some("ingest")
+    {
+        return None;
+    }
+    let mut i = 2;
+    while i < rest.len() {
+        let arg = &rest[i];
+        if arg == "--json" || arg.starts_with("--file=") {
+            i += 1;
+        } else if arg == "--file" {
+            i += 2; // value is the next argument
+        } else {
+            return Some(arg.clone());
+        }
+    }
+    None
+}
+
 fn telegram_ingest_cli(rest: &[String], data_dir: &str) -> i32 {
+    // Usage errors before any stdin read: a positional/unknown
+    // argument must never fall through to the stdin body read.
+    if let Some(bad) = webhook_ingest_bad_arg(rest) {
+        eprintln!(
+            "telegram: unexpected argument {bad:?}; usage: \
+             unified telegram webhook ingest [--file=PATH] [--json] \
+             (the delivery body comes from --file or stdin; a \
+             positional file path is not accepted)");
+        eprintln!("{}", unified_telegram::INGEST_HELP);
+        return 2;
+    }
     let as_json = rest.iter().any(|a| a == "--json");
     let (registered_chats, store_error) = match load_store(data_dir) {
         Ok(store) => (store.chats.iter().map(|c| c.chat_id).collect::<Vec<_>>(), None),
@@ -1207,7 +1367,7 @@ pub(crate) fn telegram_cli(args: &[String], data_dir: &str, bugs: &BugMonitor) -
                 let mut text = opts.get("text").map(|s| s.to_string())
                     .unwrap_or_else(|| opts.pos.iter().skip(1).cloned().collect::<Vec<_>>().join(" "));
                 if text.trim().is_empty() && action != "validate" {
-                    text = read_stdin_text();
+                    text = read_stdin_text().map_err(|e| (2, e))?;
                 }
                 if text.trim().is_empty() && action != "validate" {
                     return Err((2, "automation dry-run needs message text (--text, arguments, or stdin)".into()));
@@ -1373,9 +1533,42 @@ pub(crate) fn chat_cli(cfg: Config, args: &[String]) -> i32 {
         println!("{CHAT_HELP}");
         return 0;
     }
+    // Bug hunt 2026-12-26: flags that do nothing on the chosen route
+    // were silently ignored (gateway knobs with --site, --debug-port
+    // without a site, --model shadowed by --site), and an empty
+    // --model fell through to a gateway error instead of usage.
+    if opts.get("model").is_some_and(|m| m.trim().is_empty()) {
+        eprintln!("chat: --model must not be empty\n{CHAT_HELP}");
+        return 2;
+    }
+    if opts.get("site").is_some_and(|m| m.trim().is_empty()) {
+        eprintln!("chat: --site must not be empty\n{CHAT_HELP}");
+        return 2;
+    }
+    if opts.get("site").is_some() {
+        for dead in ["model", "temperature", "max-tokens"] {
+            if opts.get(dead).is_some() {
+                eprintln!("chat: --{dead} does not apply with --site                            (the website model takes the prompt only)\n{CHAT_HELP}");
+                return 2;
+            }
+        }
+    } else if opts.get("debug-port").is_some()
+        && !opts.get("model").is_some_and(|m| {
+            m.to_ascii_lowercase().starts_with("website:")
+        })
+    {
+        eprintln!("chat: --debug-port only applies with --site or                    --model=website:<site>\n{CHAT_HELP}");
+        return 2;
+    }
     let mut prompt = opts.pos.join(" ");
     if prompt.trim().is_empty() || prompt.trim() == "-" {
-        prompt = read_stdin_text();
+        match read_stdin_text() {
+            Ok(t) => prompt = t,
+            Err(e) => {
+                eprintln!("chat: {e}\n{CHAT_HELP}");
+                return 2;
+            }
+        }
     }
     if prompt.trim().is_empty() {
         eprintln!("chat: no prompt given (arguments or stdin)\n{CHAT_HELP}");
@@ -1383,7 +1576,27 @@ pub(crate) fn chat_cli(cfg: Config, args: &[String]) -> i32 {
     }
     let model = opts.get("model").map(|s| s.to_string())
         .unwrap_or_else(|| default_model(&cfg));
-    if let Some(site) = opts.get("site") {
+    // Wave 21 guest routing: --model=website:<site> resolves through
+    // the website crate's guest-route decision (same one `models`
+    // advertises); known fail-closed sites refuse with their exact
+    // code/reason instead of a gateway model_not_found.
+    let site_from_model: Option<String> = if opts.get("site").is_none()
+        && model.to_ascii_lowercase().starts_with("website:")
+    {
+        match unified_website::ops::resolve_guest_model_route(&model) {
+            Ok(route) => Some(route.site.to_string()),
+            Err(refusal) => {
+                eprintln!("chat: {refusal}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(site) = opts.get("site").map(|s| s.to_string())
+        .or(site_from_model)
+    {
+        let site = site.as_str();
         if opts.has("stream") {
             eprintln!("chat: --stream is not available for --site (the site reply arrives whole)");
             return 2;
@@ -1600,6 +1813,27 @@ pub(crate) fn models_cli(cfg: Config, args: &[String], providers_only: bool) -> 
             print_json(&json!({ "providers": providers }));
         } else {
             let mut v = gw.models();
+            // Wave 21: dispatchable website guest models are real
+            // model rows (website:duckai / website:gemma), labelled
+            // guest + live_verified=false, never gateway models.
+            let guest = unified_website::ops::guest_model_routes();
+            if let Some(rows) = v["data"].as_array_mut() {
+                for route in &guest {
+                    rows.push(json!({
+                        "id": route.model_id,
+                        "object": "model",
+                        "owned_by": format!("website-{}", route.site),
+                        "kind": "website_guest",
+                        "site": route.site,
+                        "access": route.access,
+                        "dispatchable": route.dispatchable,
+                        "live_verified": route.live_verified,
+                        "chat_command": route.chat_command,
+                    }));
+                }
+            }
+            v["website_guest_models"] =
+                serde_json::to_value(&guest).unwrap_or(json!([]));
             v["providers"] = json!(providers);
             v["default_model"] = json!(default_model(&cfg));
             print_json(&v);
@@ -1624,6 +1858,10 @@ pub(crate) fn models_cli(cfg: Config, args: &[String], providers_only: bool) -> 
         if rows.is_empty() {
             println!("no models configured");
         }
+    }
+    for route in unified_website::ops::guest_model_routes() {
+        println!("{}  (website guest, {}, live_verified={})",
+                 route.model_id, route.display_name, route.live_verified);
     }
     println!("default model: {}", default_model(&cfg));
     0
@@ -1770,14 +2008,83 @@ pub(crate) fn telegram_mcp_dispatch(
     bugs: &BugMonitor,
 ) -> Result<Value, String> {
     // Reject secret-shaped arguments outright: no tool accepts a token.
-    if let Some(obj) = a.as_object() {
-        for key in obj.keys() {
-            let k = key.to_ascii_lowercase();
-            if k.contains("token") || k.contains("secret") || k.contains("password") {
-                return Err(format!(
-                    "argument {key:?} is not accepted: the bot token comes only \
-                     from the {TOKEN_ENV} environment variable"));
+    // Strict per-tool argument validation (wave 21): unknown keys,
+    // wrong types and oversized text are errors matching the
+    // declared schemas, never silent defaults.
+    let allowed: &[&str] = match name {
+        "telegram_status" | "telegram_chats" | "telegram_health"
+        | "telegram_scam_review_list" => &[],
+        "telegram_analytics" | "telegram_analytics_trend" => &["chat_id"],
+        "telegram_automation_dry_run" => &["text", "chat_id", "user_id",
+            "keyword", "spam_threshold", "link_limit",
+            "sender_is_new_member", "sender_messages_last_minute"],
+        "telegram_reporting_list" => &["status"],
+        "telegram_reporting_create" => &["target", "title", "target_type",
+            "category", "description", "reporter_note", "quote",
+            "chat_id", "message_id", "sender_id", "permalink"],
+        "telegram_reporting_set_status" => &["case_id", "status",
+            "official_route", "note"],
+        "telegram_reporting_export" => &["case_id", "format"],
+        other => return Err(format!("unknown tool: {}",
+            crate::mcp_hygiene::bounded_echo(other))),
+    };
+    let obj = match a {
+        Value::Null => return telegram_mcp_dispatch(
+            name, &json!({}), data_dir, bugs),
+        Value::Object(o) => o,
+        _ => return Err(format!(
+            "invalid arguments for {name}: arguments must be an object")),
+    };
+    for key in obj.keys() {
+        let k = key.to_ascii_lowercase();
+        if k.contains("token") || k.contains("secret") || k.contains("password") {
+            return Err(format!(
+                "argument '{}' is not accepted: the bot token comes only \
+                 from the {TOKEN_ENV} environment variable",
+                crate::mcp_hygiene::bounded_echo(key)));
+        }
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "invalid arguments for {name}: unknown argument '{}'",
+                crate::mcp_hygiene::bounded_echo(key)));
+        }
+    }
+    for (key, max) in [("text", 8000usize), ("keyword", 200),
+                       ("target", 500), ("title", 500),
+                       ("description", 8000), ("reporter_note", 4000),
+                       ("quote", 8000), ("permalink", 2048),
+                       ("official_route", 500), ("note", 4000),
+                       ("case_id", 200)] {
+        if let Some(v) = obj.get(key) {
+            match v.as_str() {
+                Some(t) if t.chars().count() <= max => {}
+                _ => return Err(format!(
+                    "invalid arguments for {name}: '{key}' must be a string of at most {max} characters")),
             }
+        }
+    }
+    for key in ["chat_id", "user_id", "message_id", "sender_id"] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() && v.as_i64().is_none() {
+                return Err(format!(
+                    "invalid arguments for {name}: '{key}' must be an integer"));
+            }
+        }
+    }
+    for (key, lo, hi) in [("spam_threshold", 0u64, 100u64),
+                          ("link_limit", 1, 1000),
+                          ("sender_messages_last_minute", 0, 100_000)] {
+        if let Some(v) = obj.get(key) {
+            if v.as_u64().filter(|n| (lo..=hi).contains(n)).is_none() {
+                return Err(format!(
+                    "invalid arguments for {name}: '{key}' must be an integer {lo}..={hi}"));
+            }
+        }
+    }
+    if let Some(v) = obj.get("sender_is_new_member") {
+        if !v.is_boolean() {
+            return Err(format!(
+                "invalid arguments for {name}: 'sender_is_new_member' must be a boolean"));
         }
     }
     match name {
@@ -1827,7 +2134,8 @@ pub(crate) fn telegram_mcp_dispatch(
                 "guidance": OFFICIAL_ROUTE_GUIDANCE,
             }))
         }
-        other => Err(format!("unknown tool: {other}")),
+        other => Err(format!("unknown tool: {}",
+            crate::mcp_hygiene::bounded_echo(other))),
     }
 }
 
@@ -1878,7 +2186,7 @@ pub(crate) const CLI_COMMANDS: &[(&str, &str, &[&str])] = &[
     ("studio", "Ali Studio media tools: list/search/describe/doctor/call",
      &["tools", "search", "describe", "doctor", "call", "help"]),
     ("news", "news feeds: parse/fetch/feeds/bundled/classify/opml/search",
-     &["parse", "fetch", "feeds", "bundled", "classify", "opml-import", "opml-export", "search", "help"]),
+     &["parse", "fetch", "ingest", "feeds", "bundled", "classify", "opml-import", "opml-export", "search", "help"]),
     ("scanner", "scanner: scan/audit/catalog/checks/resolve/suite/registry/options",
      &["scan", "audit", "catalog", "checks", "resolve", "suite",
        "registry", "options", "apk", "help"]),
@@ -2131,6 +2439,12 @@ fn scanner_catalog_json(category: Option<&str>, query: Option<&str>) -> Value {
 pub(crate) const REPL_TOOL_NAMES: &[&str] = &[
     "unified_models", "unified_sites", "studio_search",
     "studio_describe", "news_classify", "scanner_catalog",
+    // Wave 21 ext tools (web/data/ops) + code read-only slice.
+    "web_extract", "web_markdown", "web_robots_check",
+    "web_crawl_plan", "web_sitemap_parse", "data_extract",
+    "data_report", "ops_secret_scan", "ops_inventory",
+    "ops_eval_score", "code_repo_map", "code_search",
+    "code_review_diff",
 ];
 
 fn repl_tool_defs() -> Vec<unified_gateway::tools::ToolDef> {
@@ -2163,6 +2477,26 @@ fn repl_tool_defs() -> Vec<unified_gateway::tools::ToolDef> {
                 "enum": ["headers", "tls", "dns", "ports", "cookies", "watch"]}}),
             &[]),
     ]
+    .into_iter()
+    .chain(crate::ext_tools::ext_tool_defs().into_iter().map(|d| {
+        unified_gateway::tools::ToolDef {
+            name: d["name"].as_str().unwrap_or("").into(),
+            description: d["description"].as_str().map(|s| s.into()),
+            parameters: d["inputSchema"].clone(),
+            strict: None,
+            cache_control: None,
+        }
+    }))
+    .chain(crate::code_tool_defs().into_iter().map(|d| {
+        unified_gateway::tools::ToolDef {
+            name: d["name"].as_str().unwrap_or("").into(),
+            description: d["description"].as_str().map(|s| s.into()),
+            parameters: d["inputSchema"].clone(),
+            strict: None,
+            cache_control: None,
+        }
+    }))
+    .collect()
 }
 
 fn run_local_tool(name: &str, args: &Value, cfg: &Config) -> Result<Value, String> {
@@ -2194,6 +2528,10 @@ fn run_local_tool(name: &str, args: &Value, cfg: &Config) -> Result<Value, Strin
         }
         "scanner_catalog" => Ok(scanner_catalog_json(
             args["category"].as_str(), args["query"].as_str())),
+        other if crate::ext_tools::is_ext_tool(other) =>
+            crate::ext_tools::ext_tool_dispatch(other, args),
+        other if crate::is_code_tool(other) =>
+            crate::code_tool_dispatch(other, args),
         other => Err(format!(
             "tool {other:?} is not in the terminal read-only allowlist ({}); refused, not run",
             REPL_TOOL_NAMES.join(", "))),
@@ -2811,8 +3149,17 @@ pub(crate) fn repl_cli(cfg: Config, args: &[String]) -> i32 {
     let max_tokens = match parse_pos("max-tokens") { Ok(v) => v, Err(c) => return c };
     let max_history = match parse_pos("max-history") {
         Ok(v) => v.unwrap_or(50) as usize, Err(c) => return c };
-    let debug_port = match parse_pos("debug-port") {
-        Ok(v) => v.unwrap_or(9222) as u16, Err(c) => return c };
+    // Same 1..=65535 rule as `chat --debug-port`: `as u16` silently
+    // truncated e.g. 70000 to 4464 and connected to the wrong port.
+    let debug_port = match opts.get("debug-port") {
+        Some(v) => match v.parse::<u16>() {
+            Ok(n) if n != 0 => n,
+            _ => return usage_err("repl",
+                &format!("--debug-port must be 1..=65535, got {v:?}"),
+                REPL_HELP),
+        },
+        None => 9222,
+    };
     let mut state = ReplState {
         model: default_model(&cfg),
         system: opts.get("system").map(|s| s.to_string()),
@@ -2975,15 +3322,19 @@ pub(crate) fn studio_cli(args: &[String]) -> i32 {
                     STUDIO_HELP);
             }
             let arg_text = if let Some(path) = opts.get("args-file") {
-                match std::fs::read_to_string(path) {
+                match read_input_file(path, MAX_STUDIO_ARGS_FILE_BYTES,
+                                      "studio args file") {
                     Ok(t) => t,
                     Err(e) => {
-                        eprintln!("studio: cannot read {path}: {e}");
+                        eprintln!("studio: {e}");
                         return 1;
                     }
                 }
             } else if opts.has("args-stdin") {
-                read_stdin_text()
+                match read_stdin_text() {
+                    Ok(t) => t,
+                    Err(e) => return usage_err("studio", &e, STUDIO_HELP),
+                }
             } else {
                 opts.pos.get(1).cloned().unwrap_or_else(|| "{}".into())
             };
@@ -3019,9 +3370,10 @@ pub(crate) fn studio_cli(args: &[String]) -> i32 {
 // --- news --------------------------------------------------------------------
 
 pub(crate) const NEWS_HELP: &str = "\
-unified news parse <file|-> [--source=NAME] [--limit=N] [--json]
-unified news search <query...> --file=<feed.xml> [--limit=N] [--json]
-unified news fetch <url> [--limit=N] [--json]
+unified news parse <file|-> [--source=NAME] [--limit=N] [--ingest] [--json]
+unified news search <query...> [--file=<feed.xml>] [--limit=N] [--json]
+unified news fetch <url> [--limit=N] [--no-ingest] [--json]
+unified news ingest <url|file> [--source=NAME] [--json]
 unified news feeds [--opml=FILE] [--json]
 unified news bundled [--json] [--out=FILE.opml]
 unified news classify <title...> [--summary=TEXT] [--json]
@@ -3050,7 +3402,37 @@ fn news_human(v: &Value) -> String {
     s
 }
 
-pub(crate) fn news_cli(cfg: Config, args: &[String]) -> i32 {
+fn news_ingest_xml(data_dir: &str, xml: &str, source: &str, as_json: bool)
+    -> i32
+{
+    let store_path = std::path::Path::new(data_dir).join("news.jsonl");
+    let meta = unified_news::store::FeedMeta {
+        source_name: source.to_string(),
+        feed_url: source.to_string(),
+        ..Default::default()
+    };
+    match unified_news::pipeline::ingest_xml_to_store_path(
+        &store_path, xml, &meta)
+    {
+        Ok(detailed) => {
+            let v = json!({
+                "ok": true, "ingested": true, "source": source,
+                "format": detailed.format,
+                "items": detailed.item_count,
+                "report": serde_json::to_value(&detailed.report)
+                    .unwrap_or(json!({})),
+                "store": store_path.display().to_string(),
+            });
+            emit(&v, as_json, |v| format!(
+                "ingested {} item(s) from {}: {} inserted",
+                v["items"], v["source"].as_str().unwrap_or("?"),
+                v["report"]["inserted"]))
+        }
+        Err(e) => { eprintln!("news: ingest failed: {e}"); 1 }
+    }
+}
+
+pub(crate) fn news_cli(cfg: Config, args: &[String], data_dir: &str) -> i32 {
     let tail = tail_args(args);
     let sub = tail.first().map(|s| s.as_str()).unwrap_or("feeds");
     if matches!(sub, "help" | "--help" | "-h") {
@@ -3060,7 +3442,7 @@ pub(crate) fn news_cli(cfg: Config, args: &[String]) -> i32 {
     let rest: Vec<String> = tail.iter().skip(1).cloned().collect();
     let opts = match parse_opts(&rest,
         &["source", "limit", "file", "summary", "opml", "out"],
-        &["json", "help"]) {
+        &["json", "help", "ingest", "no-ingest"]) {
         Ok(o) => o,
         Err(e) => return usage_err("news", &e, NEWS_HELP),
     };
@@ -3079,10 +3461,9 @@ pub(crate) fn news_cli(cfg: Config, args: &[String]) -> i32 {
     };
     let read_input = |path: &str| -> Result<String, String> {
         if path == "-" {
-            Ok(read_stdin_text())
+            read_stdin_text()
         } else {
-            std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read {path}: {e}"))
+            read_input_file(path, MAX_NEWS_INPUT_FILE_BYTES, "news input file")
         }
     };
     match sub {
@@ -3092,8 +3473,11 @@ pub(crate) fn news_cli(cfg: Config, args: &[String]) -> i32 {
             };
             match read_input(path) {
                 Ok(xml) => {
-                    let items = unified_news::parse_feed(&xml,
-                        opts.get("source").unwrap_or(path));
+                    let source = opts.get("source").unwrap_or(path);
+                    if opts.has("ingest") {
+                        return news_ingest_xml(data_dir, &xml, source, as_json);
+                    }
+                    let items = unified_news::parse_feed(&xml, source);
                     emit(&news_items_json(&items, limit), as_json, news_human)
                 }
                 Err(e) => { eprintln!("news: {e}"); 1 }
@@ -3104,9 +3488,37 @@ pub(crate) fn news_cli(cfg: Config, args: &[String]) -> i32 {
                 return usage_err("news", "search needs a query", NEWS_HELP);
             }
             let Some(path) = opts.get("file") else {
-                return usage_err("news",
-                    "search needs --file=<feed.xml> (offline store search is not wired yet)",
-                    NEWS_HELP);
+                // No --file: search the ingested local store (the
+                // same news.jsonl the reader/API surfaces read).
+                let query = opts.pos.join(" ");
+                if query.chars().count() > 200 {
+                    return usage_err("news",
+                        "search query must be at most 200 characters",
+                        NEWS_HELP);
+                }
+                let store_path = std::path::Path::new(data_dir)
+                    .join("news.jsonl");
+                let db = match unified_news::store::NewsDb::open(&store_path) {
+                    Ok(db) => db,
+                    Err(e) => { eprintln!("news: store unavailable: {e}"); return 1; }
+                };
+                let tokens: Vec<String> = query.split_whitespace()
+                    .map(|t| t.to_ascii_lowercase()).collect();
+                let mut hits: Vec<Value> = db.articles.iter()
+                    .filter(|a| a.is_public())
+                    .filter(|a| tokens.iter().all(|t| {
+                        a.title.to_ascii_lowercase().contains(t)
+                            || a.summary.to_ascii_lowercase().contains(t)
+                            || a.source_name.to_ascii_lowercase().contains(t)
+                    }))
+                    .map(|a| unified_news::api::article_json(&db, a))
+                    .collect();
+                let total = hits.len();
+                hits.truncate(limit.unwrap_or(50).min(200));
+                let v = json!({"query": query, "count": total,
+                               "shown": hits.len(), "items": hits,
+                               "store": "news.jsonl"});
+                return emit(&v, as_json, news_human);
             };
             match read_input(path) {
                 Ok(xml) => {
@@ -3122,13 +3534,60 @@ pub(crate) fn news_cli(cfg: Config, args: &[String]) -> i32 {
                 Err(e) => { eprintln!("news: {e}"); 1 }
             }
         }
-        "fetch" => {
-            let Some(url) = opts.pos.first() else {
-                return usage_err("news", "fetch needs a feed URL", NEWS_HELP);
+        "fetch" | "ingest" => {
+            let Some(target) = opts.pos.first() else {
+                return usage_err("news", "fetch/ingest needs a feed URL (or a local file for ingest)", NEWS_HELP);
             };
-            match unified_news::fetch_feed(url) {
-                Ok(items) => emit(&news_items_json(&items, limit), as_json, news_human),
-                Err(e) => { eprintln!("news: fetch failed: {e}"); 1 }
+            // Local file ingest: parse + store, no network.
+            if sub == "ingest"
+                && !target.starts_with("http://")
+                && !target.starts_with("https://")
+            {
+                return match read_input(target) {
+                    Ok(xml) => news_ingest_xml(
+                        data_dir, &xml,
+                        opts.get("source").unwrap_or(target), as_json),
+                    Err(e) => { eprintln!("news: {e}"); 1 }
+                };
+            }
+            if opts.has("no-ingest") && sub == "fetch" {
+                return match unified_news::fetch_feed(target) {
+                    Ok(items) => emit(&news_items_json(&items, limit),
+                                       as_json, news_human),
+                    Err(e) => { eprintln!("news: fetch failed: {e}"); 1 }
+                };
+            }
+            // Default: fetch AND ingest into the local store, so
+            // reader/API surfaces see it (wave 21: fetch used to
+            // succeed without populating anything).
+            let store_path = std::path::Path::new(data_dir).join("news.jsonl");
+            let meta = unified_news::store::FeedMeta {
+                source_name: opts.get("source").unwrap_or(target).to_string(),
+                feed_url: target.clone(),
+                ..Default::default()
+            };
+            match unified_news::pipeline::ingest_url_to_store_path(
+                &store_path, target, &meta,
+                &unified_news::fetch::FetchOptions::default())
+            {
+                Ok(result) => {
+                    let v = json!({
+                        "ok": true, "ingested": true,
+                        "feed_url": result.feed_url,
+                        "status": result.status,
+                        "not_modified": result.not_modified,
+                        "warning": result.warning,
+                        "report": serde_json::to_value(&result.report)
+                            .unwrap_or(json!({})),
+                        "store": store_path.display().to_string(),
+                    });
+                    emit(&v, as_json, |v| format!(
+                        "ingested {}: {} inserted, {} duplicate(s), {} rejected",
+                        v["feed_url"].as_str().unwrap_or("?"),
+                        v["report"]["inserted"], v["report"]["duplicates_url"],
+                        v["report"]["rejected"]))
+                }
+                Err(e) => { eprintln!("news: ingest failed: {e}"); 1 }
             }
         }
         "feeds" => {
@@ -3647,10 +4106,16 @@ pub(crate) fn embed_cli(cfg: Config, args: &[String]) -> i32 {
     }
     let mut text = opts.pos.join(" ");
     if text.trim().is_empty() || text.trim() == "-" {
-        text = read_stdin_text();
+        match read_stdin_text() {
+            Ok(t) => text = t,
+            Err(e) => return usage_err("embed", &e, EMBED_HELP),
+        }
     }
     if text.trim().is_empty() {
         return usage_err("embed", "no text given (arguments or stdin)", EMBED_HELP);
+    }
+    if opts.get("model").is_some_and(|m| m.trim().is_empty()) {
+        return usage_err("embed", "--model must not be empty", EMBED_HELP);
     }
     let model = opts.get("model").map(|s| s.to_string())
         .unwrap_or_else(|| default_model(&cfg));
@@ -3701,12 +4166,34 @@ pub(crate) fn memory_cli(args: &[String], data_dir: &str) -> i32 {
         return 0;
     }
     let as_json = opts.has("json");
+    // Bug hunt 2026-12-26: flags/positionals that do nothing on the
+    // chosen subcommand were silently ignored (remember --limit,
+    // recall --category, list <query> listing everything anyway).
+    let dead: &[&str] = match sub {
+        "remember" => &["limit"],
+        "recall" | "list" => &["category", "source"],
+        _ => &[],
+    };
+    for name in dead {
+        if opts.get(name).is_some() {
+            return usage_err("memory",
+                &format!("--{name} does not apply to memory {sub}"),
+                MEMORY_HELP);
+        }
+    }
+    if sub == "list" && !opts.pos.is_empty() {
+        return usage_err("memory",
+            "list takes no query (use recall <query>)", MEMORY_HELP);
+    }
     let memory = unified_orchestration::Memory::with_data_dir(data_dir);
     match sub {
         "remember" => {
             let mut text = opts.pos.join(" ");
             if text.trim().is_empty() || text.trim() == "-" {
-                text = read_stdin_text();
+                match read_stdin_text() {
+                    Ok(t) => text = t,
+                    Err(e) => return usage_err("memory", &e, MEMORY_HELP),
+                }
             }
             if text.trim().is_empty() {
                 return usage_err("memory", "remember needs text", MEMORY_HELP);
@@ -3714,12 +4201,14 @@ pub(crate) fn memory_cli(args: &[String], data_dir: &str) -> i32 {
             let category = opts.get("category").unwrap_or("note");
             let source = opts.get("source").unwrap_or("cli");
             memory.remember(category, &text, source);
+            // chars means characters, not UTF-8 bytes.
+            let chars = text.chars().count();
             let v = json!({
                 "remembered": true, "category": category,
-                "source": source, "chars": text.len(),
+                "source": source, "chars": chars,
             });
             emit(&v, as_json, |_| format!(
-                "remembered ({} chars, category {category})", text.len()))
+                "remembered ({chars} chars, category {category})"))
         }
         "recall" | "list" => {
             let query = if sub == "list" { String::new() }
@@ -3791,7 +4280,10 @@ pub(crate) fn verify_cli(args: &[String]) -> i32 {
     }
     let mut text = opts.pos.join(" ");
     if text.trim().is_empty() || text.trim() == "-" {
-        text = read_stdin_text();
+        match read_stdin_text() {
+            Ok(t) => text = t,
+            Err(e) => return usage_err("verify", &e, VERIFY_HELP),
+        }
     }
     if text.is_empty() {
         return usage_err("verify", "no text given (arguments or stdin)", VERIFY_HELP);
@@ -3839,6 +4331,13 @@ pub(crate) fn templates_cli(args: &[String]) -> i32 {
         return 0;
     }
     let as_json = opts.has("json");
+    if sub == "list" && !opts.pos.is_empty() {
+        return usage_err("templates", "list takes no argument", TEMPLATES_HELP);
+    }
+    if sub == "show" && opts.pos.len() > 1 {
+        return usage_err("templates", "show takes exactly one template id",
+                         TEMPLATES_HELP);
+    }
     match sub {
         "list" => {
             let rows: Vec<Value> =
@@ -3919,6 +4418,11 @@ mod tests {
                 "index references its same-origin assets");
         assert!(headers.iter().any(|(n, v)| n == "Content-Security-Policy"
             && v.contains("default-src 'self'")));
+        // Regression: header CSP must not tighten the meta CSP /
+        // Settings base-URL contract (any http/https gateway origin).
+        assert!(headers.iter().any(|(n, v)| n == "Content-Security-Policy"
+            && v.contains("connect-src 'self' http: https:")
+            && v.contains("media-src 'self' blob: http: https:")));
         for (path, needle) in [("/chat/style.css", "{"), ("/chat/logic.js", "function"),
                                ("/chat/app.js", "ENDPOINTS")] {
             let (code, _, _, body) = webchat_reply("GET", path).unwrap();
@@ -3940,6 +4444,36 @@ mod tests {
         assert!(!body.is_empty());
     }
 
+
+    #[test]
+    fn wave21_webhook_ingest_positional_is_usage_not_stdin_hang() {
+        let dir = test_dir("webhook-positional");
+        let bugs = test_bugs(&dir);
+        let args = |parts: &[&str]| parts.iter()
+            .map(|s| s.to_string()).collect::<Vec<_>>();
+        // Positional file: usage error (2) immediately; this call
+        // returning at all proves stdin was never read.
+        assert_eq!(telegram_cli(
+            &args(&["unified", "telegram", "webhook", "ingest",
+                    "delivery.json"]),
+            &dir, &bugs), 2);
+        assert_eq!(telegram_cli(
+            &args(&["unified", "telegram", "webhook", "ingest",
+                    "--bogus"]),
+            &dir, &bugs), 2);
+        // Supported shapes are not flagged.
+        for rest in [&["webhook", "ingest"][..],
+                     &["webhook", "ingest", "--json"][..],
+                     &["webhook", "ingest", "--file=x.json"][..],
+                     &["webhook", "ingest", "--file", "x.json",
+                       "--json"][..],
+                     &["webhook", "info"][..],
+                     &["ingest", "status"][..]] {
+            let rest: Vec<String> =
+                rest.iter().map(|s| s.to_string()).collect();
+            assert_eq!(webhook_ingest_bad_arg(&rest), None, "{rest:?}");
+        }
+    }
 
     #[test]
     fn telegram_wave16_health_trend_explain_wiring() {
@@ -3975,6 +4509,47 @@ mod tests {
         let t = telegram_mcp_dispatch("telegram_analytics_trend",
             &json!({"chat_id": -1001}), &dir, &bugs).unwrap();
         assert_eq!(t["trends"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telegram_dashboard_surfaces_corrupt_state_instead_of_hiding_it() {
+        // Missing files are honestly absent: no error, no section.
+        let dir = test_dir("dash-missing");
+        let snap = telegram_dashboard_json(&dir);
+        assert!(snap["schedule"].is_null(), "{snap}");
+        assert!(snap.get("scheduleError").is_none(), "{snap}");
+        assert!(snap.get("storeError").is_none(), "{snap}");
+        // A valid (empty) schedule still loads as a real section.
+        std::fs::write(format!("{dir}/telegram-schedule.json"),
+                       r#"{"rules":[],"occurrences":[]}"#).unwrap();
+        let snap = telegram_dashboard_json(&dir);
+        assert_eq!(snap["schedule"]["rules"], json!(0), "{snap}");
+        assert!(snap.get("scheduleError").is_none(), "{snap}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Corrupt schedule + corrupt store must not read as "no
+        // schedule / zero chats / zero cases": the errors surface,
+        // reporting is absent (not a fabricated zero), HTML warns.
+        let dir = test_dir("dash-corrupt");
+        std::fs::write(format!("{dir}/telegram-schedule.json"),
+                       "{not json").unwrap();
+        std::fs::write(format!("{dir}/telegram.json"),
+                       "{also not json").unwrap();
+        let snap = telegram_dashboard_json(&dir);
+        assert!(snap["schedule"].is_null(), "{snap}");
+        assert!(snap["scheduleError"].as_str()
+                    .is_some_and(|e| e.contains("telegram-schedule.json")),
+                "{snap}");
+        assert!(snap["storeError"].as_str()
+                    .is_some_and(|e| e.contains("telegram.json")),
+                "{snap}");
+        assert!(snap["reporting"].is_null(),
+                "corrupt store must not fabricate zero cases: {snap}");
+        assert_eq!(snap["completeness"]["reporting"], json!(false));
+        let html = telegram_dashboard_html(&dir);
+        assert!(html.contains("telegram-schedule.json"), "{html}");
+        assert!(html.contains("telegram.json"), "{html}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4220,35 +4795,40 @@ mod tests {
             <link>https://example.invalid/a2</link>\
             <description>sport summary</description></item></channel></rss>").unwrap();
         let cfg = Config::default();
-        assert_eq!(news_cli(cfg.clone(), &argv(&["unified", "news", "parse", &feed, "--json"])), 0);
+        assert_eq!(news_cli(cfg.clone(), &argv(&["unified", "news", "parse", &feed, "--json"]), &dir), 0);
         assert_eq!(news_cli(cfg.clone(), &argv(
-            &["unified", "news", "search", "Kabul", &format!("--file={feed}"), "--json"])), 0);
-        assert_eq!(news_cli(cfg.clone(), &argv(&["unified", "news", "search", "Kabul"])), 2,
-            "search without --file is usage, not a silent empty result");
-        assert_eq!(news_cli(cfg.clone(), &argv(&["unified", "news", "feeds", "--json"])), 0);
-        assert_eq!(news_cli(cfg.clone(), &argv(&["unified", "news", "bundled", "--json"])), 0);
+            &["unified", "news", "search", "Kabul", &format!("--file={feed}"), "--json"]), &dir), 0);
+        // Ingest the fixture into the store, then store search finds it.
+        assert_eq!(news_cli(cfg.clone(), &argv(
+            &["unified", "news", "ingest", &feed, "--json"]), &dir), 0);
+        assert!(std::path::Path::new(&dir).join("news.jsonl").exists());
+        assert_eq!(news_cli(cfg.clone(), &argv(
+            &["unified", "news", "search", "Kabul", "--json"]), &dir), 0,
+            "search without --file reads the ingested store");
+        assert_eq!(news_cli(cfg.clone(), &argv(&["unified", "news", "feeds", "--json"]), &dir), 0);
+        assert_eq!(news_cli(cfg.clone(), &argv(&["unified", "news", "bundled", "--json"]), &dir), 0);
         let bundled_out = format!("{dir}/bundled.opml");
         assert_eq!(news_cli(cfg.clone(), &argv(
-            &["unified", "news", "bundled", &format!("--out={bundled_out}"), "--json"])), 0);
+            &["unified", "news", "bundled", &format!("--out={bundled_out}"), "--json"]), &dir), 0);
         let bundled_opml = std::fs::read_to_string(&bundled_out).unwrap();
         assert_eq!(unified_news::opml::parse_opml(&bundled_opml).feeds.len(), 7);
         assert_eq!(news_cli(cfg.clone(), &argv(
-            &["unified", "news", "classify", "Football", "team", "wins", "final", "--json"])), 0);
+            &["unified", "news", "classify", "Football", "team", "wins", "final", "--json"]), &dir), 0);
         let opml = format!("{dir}/pack.opml");
         std::fs::write(&opml, "<?xml version=\"1.0\"?><opml version=\"2.0\"><head>\
             <title>Pack</title></head><body><outline text=\"World\">\
             <outline text=\"Feed A\" type=\"rss\" xmlUrl=\"https://example.invalid/feed.xml\"/>\
             </outline></body></opml>").unwrap();
         assert_eq!(news_cli(cfg.clone(), &argv(
-            &["unified", "news", "opml-import", &opml, "--json"])), 0);
+            &["unified", "news", "opml-import", &opml, "--json"]), &dir), 0);
         let exported = format!("{dir}/out.opml");
         assert_eq!(news_cli(cfg, &argv(
             &["unified", "news", "opml-export", &opml,
-              &format!("--out={exported}"), "--json"])), 0);
+              &format!("--out={exported}"), "--json"]), &dir), 0);
         assert!(std::fs::read_to_string(&exported).unwrap()
             .contains("example.invalid/feed.xml"));
         assert_eq!(news_cli(Config::default(),
-            &argv(&["unified", "news", "bogus"])), 2);
+            &argv(&["unified", "news", "bogus"]), &dir), 2);
         let _ = std::fs::remove_dir_all(&dir);
 
         let dir = test_dir("scanner");
@@ -4318,6 +4898,56 @@ mod tests {
             &["unified", "chat", "--site=nope", "hello"])), 2);
         assert_eq!(chat_cli(Config::default(), &argv(
             &["unified", "chat", "--site=duckai", "--stream", "hello"])), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lane_d_duplicate_bool_flags_rejected() {
+        let dup: Vec<String> = ["--json", "--json"]
+            .iter().map(|s| s.to_string()).collect();
+        let err = parse_opts(&dup, &[], &["json"]).unwrap_err();
+        assert!(err.contains("--json given more than once"), "{err}");
+        // One bool flag plus a value flag still parses; a bool flag
+        // after `--` is positional, not a duplicate.
+        let ok: Vec<String> = ["--json", "--limit=3", "--", "--json"]
+            .iter().map(|s| s.to_string()).collect();
+        let o = parse_opts(&ok, &["limit"], &["json"]).unwrap();
+        assert!(o.has("json"));
+        assert_eq!(o.pos, vec!["--json"]);
+        // CLI surface: duplicate --json is a usage error (exit 2).
+        assert_eq!(studio_cli(&argv(
+            &["unified", "studio", "tools", "--json", "--json"])), 2);
+    }
+
+    #[test]
+    fn lane_d_studio_news_input_files_capped() {
+        let dir = test_dir("input-caps");
+        // Helper: exact-limit reads, over-limit and non-UTF-8 refuse.
+        let small = format!("{dir}/small.txt");
+        std::fs::write(&small, "12345").unwrap();
+        assert_eq!(read_input_file(&small, 5, "test file").unwrap(), "12345");
+        assert!(read_input_file(&small, 4, "test file").is_err());
+        let bad = format!("{dir}/bad.txt");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        assert!(read_input_file(&bad, 100, "test file").is_err());
+        assert!(read_input_file(&format!("{dir}/missing"), 100, "test file")
+            .is_err());
+        // Studio --args-file over the 4 MiB cap: refused (exit 1),
+        // never loaded. Sparse file: the cap is hit while reading.
+        let big_args = format!("{dir}/args.json");
+        std::fs::File::create(&big_args).unwrap()
+            .set_len(MAX_STUDIO_ARGS_FILE_BYTES + 1).unwrap();
+        assert_eq!(studio_cli(&argv(&["unified", "studio", "call", "probe",
+            &format!("--args-file={big_args}")])), 1);
+        // News input file over the 8 MiB cap: refused (exit 1) on
+        // parse and on opml-import alike.
+        let big_feed = format!("{dir}/feed.xml");
+        std::fs::File::create(&big_feed).unwrap()
+            .set_len(MAX_NEWS_INPUT_FILE_BYTES + 1).unwrap();
+        assert_eq!(news_cli(Config::default(), &argv(
+            &["unified", "news", "parse", &big_feed, "--json"]), &dir), 1);
+        assert_eq!(news_cli(Config::default(), &argv(
+            &["unified", "news", "opml-import", &big_feed, "--json"]), &dir), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

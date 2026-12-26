@@ -162,3 +162,40 @@ part.
    brain accuracy synthetic-only, v9 routing weak.
 9. Real Windows / real Chrome / signed-in sites unproven;
    Windows setup unsigned; CI/training not run on GitHub.
+
+## Wave-21 integration result (local, no GitHub push)
+
+Discovery lanes audited the wave-20 build live (UI 142
+screenshots, CLI/MCP/admin, live sections, security, agent) and
+fix lanes closed the code-level findings in tree; four clean-room
+agent-ext crates (code/web/data/ops, research in
+`docs/research-wave21/`) joined the workspace (19 members).
+Integration wiring done in this lane:
+
+- **Video brief end to end:** orchestration `video_brief`
+  (title/script/music) is embedded in the unified goal plan's
+  `produce_video` instruction, stored on the goal, returned by
+  goal plan, and passed structurally as
+  `AgentVideoRequest.brief` by the unified goal runner; the
+  media pipeline consumes it (explicit fields win) and the goal
+  report carries brief + rendered title/music label.
+- **Core egress adopted by gateway:** gateway classification and
+  DNS pinning delegate to `unified_core::egress` (unwraps
+  mapped/compatible/NAT64 well-known+local-use/6to4/Teredo;
+  owned pin set, mixed answers refused whole). Gateway-local
+  inet_aton host parsing stays (URL spellings). The transport
+  pin registry in `tls.rs` remains — removing it needs the
+  dialer to take pins as a parameter; not claimed done.
+- **Integration root-cause fixes:** brain gated replay no longer
+  keeps a correction it did not learn; subtitle gateway
+  WouldBlock/TimedOut classify as timeout; stale wave-15/10
+  assertions updated to wave-21 semantics (exit-2 usage observed,
+  folded headers refused, companion/list shared operation,
+  precise 400s).
+
+Tests/packages: see BUILD-REPORT-FA.md wave-21 section and
+`evidence/wave21-integration/`. Deletion verdict unchanged:
+**NO repo deletable yet** — see
+[deletion-checklists-wave21.md](deletion-checklists-wave21.md).
+Live/manual blockers above are unchanged (Ali machine/accounts/
+keys/sign-ins); wave 21 closed code bugs, not live proof.

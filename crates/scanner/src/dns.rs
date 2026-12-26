@@ -86,27 +86,79 @@ impl RecordType {
 
 /// Decode a (possibly compressed) DNS name at `pos`; bounded jumps so a
 /// malicious packet cannot loop the parser.
-pub(crate) fn decode_name(data: &[u8], mut pos: usize) -> Result<String, String> {
+pub(crate) fn decode_name(data: &[u8], pos: usize) -> Result<String, String> {
+    decode_name_bounded(data, pos, None)
+}
+
+/// [`decode_name`] where the uncompressed wire form must fit before
+/// `end` (the rdata boundary): a name may not borrow bytes from the
+/// following record. A compression pointer itself must fit before
+/// `end`, but its target may live anywhere in the packet.
+pub(crate) fn decode_name_bounded(
+    data: &[u8],
+    mut pos: usize,
+    end: Option<usize>,
+) -> Result<String, String> {
     let mut labels = Vec::new();
     let mut jumps = 0usize;
+    // Bound applies until the first compression jump.
+    let mut bound = end;
     loop {
+        if let Some(end) = bound {
+            if pos >= end { return Err("dns: name overruns rdata".into()); }
+        }
         let len = *data.get(pos).ok_or("dns: truncated name")? as usize;
         if len == 0 { break; }
         if len & 0xC0 == 0xC0 {
+            if let Some(end) = bound {
+                if pos + 2 > end { return Err("dns: name overruns rdata".into()); }
+            }
             let b = *data.get(pos + 1).ok_or("dns: truncated compression pointer")? as usize;
             jumps += 1;
             if jumps > 16 { return Err("dns: compression pointer loop".into()); }
             pos = ((len & 0x3F) << 8) | b;
+            bound = None;
             continue;
         }
-        if len & 0xC0 != 0 || pos + 1 + len > data.len() {
+        if len & 0xC0 != 0 || pos + 1 + len > data.len()
+            || bound.map(|end| pos + 1 + len > end).unwrap_or(false)
+        {
             return Err("dns: invalid label".into());
         }
-        labels.push(String::from_utf8_lossy(&data[pos + 1..pos + 1 + len]).into_owned());
+        // Presentation-format escaping: a label byte '.' or a control
+        // byte must not decode into a string indistinguishable from
+        // extra labels or a forged log line.
+        let mut label = String::new();
+        for &byte in &data[pos + 1..pos + 1 + len] {
+            match byte {
+                b'.' | b'\\' => { label.push('\\'); label.push(byte as char); }
+                0x21..=0x7E => label.push(byte as char),
+                _ => label.push_str(&format!("\\{byte:03}")),
+            }
+        }
+        labels.push(label);
         if labels.len() > 32 { return Err("dns: too many labels".into()); }
         pos += 1 + len;
     }
     Ok(labels.join("."))
+}
+
+/// Wire end (exclusive) of the name at `pos`, which must fit before
+/// `end`; a compression pointer ends the name in two bytes.
+fn name_wire_end(data: &[u8], mut pos: usize, end: usize) -> Result<usize, String> {
+    loop {
+        if pos >= end { return Err("dns: name overruns rdata".into()); }
+        let len = *data.get(pos).ok_or("dns: truncated name")? as usize;
+        if len == 0 { return Ok(pos + 1); }
+        if len & 0xC0 == 0xC0 {
+            if pos + 2 > end { return Err("dns: name overruns rdata".into()); }
+            return Ok(pos + 2);
+        }
+        if len & 0xC0 != 0 || pos + 1 + len > end {
+            return Err("dns: invalid label".into());
+        }
+        pos += 1 + len;
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,6 +169,8 @@ pub struct ResolverAnswer {
     pub source: String,
     pub addresses: Vec<String>,
     pub rtt_ms: u128,
+    #[serde(default)]
+    pub rtt_us: u128,
     pub error: Option<String>,
 }
 
@@ -137,12 +191,24 @@ pub struct DnsConsistency {
 }
 
 pub fn validate_hostname(host: &str) -> Result<String, String> {
-    let host = host.trim().trim_end_matches('.');
-    if host.is_empty() || host.len() > 253 {
+    let host = host.trim();
+    // One trailing root dot is fine; ".." hides an empty label.
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 || host.ends_with('.') {
         return Err(format!("dns: invalid hostname {host:?}"));
     }
     if host.parse::<IpAddr>().is_ok() {
         return Err(format!("dns: {host} is an IP literal, not a hostname"));
+    }
+    if crate::is_invalid_ip_literal(host) {
+        return Err(format!(
+            "invalid IP literal {host:?}: dotted numeric address is not a valid IPv4 address"
+        ));
+    }
+    // An all-numeric final label is an IP shorthand attempt
+    // ("12345", "example.123"), never a hostname TLD.
+    if host.rsplit('.').next().map(|t| t.bytes().all(|b| b.is_ascii_digit())).unwrap_or(false) {
+        return Err(format!("dns: invalid hostname {host:?} (numeric final label)"));
     }
     for label in host.split('.') {
         if label.is_empty()
@@ -236,11 +302,18 @@ pub fn parse_answers(
             return Err("dns: truncated answer header".into());
         }
         let rtype = u16_at(pos);
+        let rclass = u16_at(pos + 2);
         let rdlen = u16_at(pos + 8) as usize;
         let rdata = pos + 10;
         if rdata + rdlen > data.len() {
             return Err("dns: truncated rdata".into());
         }
+        if rclass != 1 {
+            // Not an IN record: never collect it as one.
+            pos = rdata + rdlen;
+            continue;
+        }
+        let rend = rdata + rdlen;
         match (record, rtype, rdlen) {
             (RecordType::A, 1, 4) => addresses.push(format!(
                 "{}.{}.{}.{}",
@@ -254,7 +327,7 @@ pub fn parse_answers(
                 octets.copy_from_slice(&data[rdata..rdata + 16]);
                 addresses.push(std::net::Ipv6Addr::from(octets).to_string());
             }
-            (RecordType::Txt, 16, _) => {
+            (RecordType::Txt, 16, _) if rdlen >= 1 => {
                 // One or more length-prefixed character-strings, joined.
                 let mut text = String::new();
                 let mut at = rdata;
@@ -269,34 +342,30 @@ pub fn parse_answers(
             }
             (RecordType::Mx, 15, _) if rdlen >= 3 => {
                 let pref = u16::from_be_bytes([data[rdata], data[rdata + 1]]);
-                addresses.push(format!("{pref} {}", decode_name(data, rdata + 2)?));
-            }
-            (RecordType::Cname, 5, _) => {
-                addresses.push(decode_name(data, rdata)?);
-            }
-            (RecordType::Ns, 2, _) => {
-                addresses.push(decode_name(data, rdata)?);
-            }
-            (RecordType::Soa, 6, _) => {
-                let mname = decode_name(data, rdata)?;
-                // rname follows mname; walk wire labels (compression
-                // pointer ends a name in 2 bytes).
-                let mut at = rdata;
-                loop {
-                    let len = *data.get(at).ok_or("dns: truncated SOA mname")? as usize;
-                    if len == 0 { at += 1; break; }
-                    if len & 0xC0 == 0xC0 { at += 2; break; }
-                    at += 1 + len;
+                if name_wire_end(data, rdata + 2, rend)? != rend {
+                    return Err("dns: malformed MX rdata".into());
                 }
-                let rname = decode_name(data, at)?;
-                let mut nums_at = at;
-                loop {
-                    let len = *data.get(nums_at).ok_or("dns: truncated SOA rname")? as usize;
-                    if len == 0 { nums_at += 1; break; }
-                    if len & 0xC0 == 0xC0 { nums_at += 2; break; }
-                    nums_at += 1 + len;
+                addresses.push(format!(
+                    "{pref} {}", decode_name_bounded(data, rdata + 2, Some(rend))?));
+            }
+            (RecordType::Cname, 5, _) if rdlen >= 1 => {
+                if name_wire_end(data, rdata, rend)? != rend {
+                    return Err("dns: malformed CNAME rdata".into());
                 }
-                if nums_at + 20 > rdata + rdlen {
+                addresses.push(decode_name_bounded(data, rdata, Some(rend))?);
+            }
+            (RecordType::Ns, 2, _) if rdlen >= 1 => {
+                if name_wire_end(data, rdata, rend)? != rend {
+                    return Err("dns: malformed NS rdata".into());
+                }
+                addresses.push(decode_name_bounded(data, rdata, Some(rend))?);
+            }
+            (RecordType::Soa, 6, _) if rdlen >= 22 => {
+                let mname = decode_name_bounded(data, rdata, Some(rend))?;
+                let at = name_wire_end(data, rdata, rend)?;
+                let rname = decode_name_bounded(data, at, Some(rend))?;
+                let nums_at = name_wire_end(data, at, rend)?;
+                if nums_at + 20 != rend {
                     return Err("dns: truncated SOA numbers".into());
                 }
                 let num = |i: usize| u32::from_be_bytes([
@@ -308,20 +377,33 @@ pub fn parse_answers(
             }
             (RecordType::Srv, 33, _) if rdlen >= 7 => {
                 let u16at = |i: usize| u16::from_be_bytes([data[rdata + i], data[rdata + i + 1]]);
+                if name_wire_end(data, rdata + 6, rend)? != rend {
+                    return Err("dns: malformed SRV rdata".into());
+                }
                 addresses.push(format!(
                     "{} {} {} {}",
-                    u16at(0), u16at(2), u16at(4), decode_name(data, rdata + 6)?));
+                    u16at(0), u16at(2), u16at(4),
+                    decode_name_bounded(data, rdata + 6, Some(rend))?));
             }
             (RecordType::Caa, 257, _) if rdlen >= 2 => {
                 let flags = data[rdata];
                 let tag_len = data[rdata + 1] as usize;
-                if rdata + 2 + tag_len > rdata + rdlen {
-                    return Err("dns: truncated CAA tag".into());
+                if tag_len == 0 || rdata + 2 + tag_len > rend
+                    || !data[rdata + 2..rdata + 2 + tag_len]
+                        .iter().all(|b| b.is_ascii_alphanumeric())
+                {
+                    return Err("dns: malformed CAA tag".into());
                 }
                 let tag = String::from_utf8_lossy(&data[rdata + 2..rdata + 2 + tag_len]);
                 let value = String::from_utf8_lossy(
                     &data[rdata + 2 + tag_len..rdata + rdlen]);
                 addresses.push(format!("{flags} {tag} {value}"));
+            }
+            // The requested type with an impossible rdlen is a
+            // malformed answer, not an empty one.
+            _ if rtype == record.code() => {
+                return Err(format!(
+                    "dns: malformed {} rdata (rdlen {rdlen})", record.label()));
             }
             _ => {}
         }
@@ -387,14 +469,15 @@ pub(crate) fn udp_query_monitored(
                 ev.detail_text("resolver", resolver)
                     .detail_text("record_type", record_label)
                     .detail_int("timeout_ms", timeout.as_millis() as i64)
-                    .detail_int("rtt_ms", started.elapsed().as_millis() as i64)
+                    .detail_int("rtt_us", started.elapsed().as_micros() as i64)
             },
         );
         ResolverAnswer {
             resolver_id: resolver_id.clone(),
             source: "udp".into(),
             addresses: Vec::new(),
-            rtt_ms: started.elapsed().as_millis(),
+            rtt_ms: crate::latency_pair(started).0,
+            rtt_us: crate::latency_pair(started).1,
             error: Some(error),
         }
     };
@@ -431,8 +514,32 @@ pub(crate) fn udp_query_monitored(
         return fail(format!("send {target}: {e}"));
     }
     let mut buf = [0u8; 2048];
-    match socket.recv(&mut buf) {
-        Ok(n) => match parse_answers(&buf[..n], id, record) {
+    // A stray packet (wrong id / a query) must not kill the query:
+    // keep waiting for the real response until the deadline.
+    let deadline = Instant::now()
+        + timeout.clamp(Duration::from_millis(50), Duration::from_secs(10));
+    let received = loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            break Err("recv: timed out waiting for matching response".to_string());
+        };
+        let _ = socket.set_read_timeout(Some(left));
+        match socket.recv(&mut buf) {
+            Ok(n) => match parse_answers(&buf[..n], id, record) {
+                Err(e) if e.contains("transaction id mismatch")
+                    || e.contains("packet is a query") =>
+                {
+                    continue;
+                }
+                other => break other.map(|parsed| (n, parsed)),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(format!("recv {target}: {e}")),
+        }
+    };
+    match received {
+        Ok((_n, parsed)) => match Ok::<_, String>(parsed) {
             Ok((addresses, truncated)) => {
                 if truncated {
                     let f = crate::monitor::classify_scanner_error(
@@ -451,13 +558,14 @@ pub(crate) fn udp_query_monitored(
                     resolver_id,
                     source: "udp".into(),
                     addresses,
-                    rtt_ms: started.elapsed().as_millis(),
+                    rtt_ms: crate::latency_pair(started).0,
+            rtt_us: crate::latency_pair(started).1,
                     error: truncated.then(|| "response truncated (TC bit); UDP answer may be partial".to_string()),
                 }
             }
             Err(e) => fail(e),
         },
-        Err(e) => fail(format!("recv {target}: {e}")),
+        Err(e) => fail(e),
     }
 }
 
@@ -475,7 +583,8 @@ fn system_answer(
                 resolver_id: "system".into(),
                 source: "system".into(),
                 addresses,
-                rtt_ms: started.elapsed().as_millis(),
+                rtt_ms: crate::latency_pair(started).0,
+            rtt_us: crate::latency_pair(started).1,
                 error: None,
             }
         }
@@ -483,7 +592,8 @@ fn system_answer(
             resolver_id: "system".into(),
             source: "system".into(),
             addresses: Vec::new(),
-            rtt_ms: started.elapsed().as_millis(),
+            rtt_ms: crate::latency_pair(started).0,
+            rtt_us: crate::latency_pair(started).1,
             error: Some(e),
         },
     }
@@ -492,9 +602,13 @@ fn system_answer(
 /// Pure set comparison over already-collected answers (mr-scanner
 /// DnsConsistencyPlugin semantics).
 pub fn analyze_consistency(host: &str, answers: Vec<ResolverAnswer>) -> DnsConsistency {
+    // The same resolver listed twice is still one resolver: it
+    // cannot corroborate itself into "consistent".
+    let mut seen_resolvers = BTreeSet::new();
     let sets: Vec<BTreeSet<&str>> = answers
         .iter()
         .filter(|a| !a.addresses.is_empty())
+        .filter(|a| seen_resolvers.insert(a.resolver_id.as_str()))
         .map(|a| a.addresses.iter().map(String::as_str).collect())
         .collect();
     let answering = sets.len();
@@ -599,6 +713,18 @@ pub(crate) fn dns_consistency_monitored(
         return Err(e);
     }
     let mut answers = vec![system_answer(&host, monitor, parent_correlation_id)];
+    // Query each distinct resolver once ("1.1.1.1" == "1.1.1.1:53").
+    let mut seen = BTreeSet::new();
+    let resolvers: Vec<&str> = resolvers.iter().copied().filter(|r| {
+        let key = if let Ok(addr) = r.parse::<std::net::SocketAddr>() {
+            addr.to_string()
+        } else if let Ok(ip) = r.parse::<IpAddr>() {
+            std::net::SocketAddr::new(ip, 53).to_string()
+        } else {
+            r.trim().to_ascii_lowercase()
+        };
+        seen.insert(key)
+    }).collect();
     for chunk in resolvers.chunks(MAX_DNS_CONCURRENCY) {
         let chunk_answers: Vec<ResolverAnswer> = std::thread::scope(|s| {
             let handles: Vec<_> = chunk
@@ -680,11 +806,7 @@ pub fn analyze_email_auth(
         .filter(|r| versioned(r, "v=dmarc1", true))
         .collect();
     let dmarc_record = dmarc.first().map(|r| (*r).clone());
-    let dmarc_policy = dmarc_record.as_deref().and_then(|r| {
-        r.split(';').find_map(|part| {
-            part.trim().to_ascii_lowercase().strip_prefix("p=").map(|v| v.trim().to_string())
-        })
-    });
+    let dmarc_policy = dmarc_record.as_deref().and_then(|r| dmarc_tag(r, "p"));
     EmailAuthAudit {
         host: host.to_string(),
         spf_record_count: spf.len(),
@@ -739,7 +861,13 @@ pub fn spf_broad_sender_mechanism(record: &str) -> Option<String> {
         // Address part must be a real IP and the prefix length zero;
         // "ip4:0.0.0.0/00" is still /0, "ip4:0.0.0.0" alone is /32.
         let (addr, prefix) = rest.split_once('/')?;
-        if addr.parse::<std::net::IpAddr>().is_err() {
+        // Family must match the mechanism: ip4:::/0 is not a
+        // broad sender, it is an invalid mechanism.
+        let family_ok = matches!(
+            (name, addr.parse::<std::net::IpAddr>()),
+            ("ip4", Ok(std::net::IpAddr::V4(_))) | ("ip6", Ok(std::net::IpAddr::V6(_)))
+        );
+        if !family_ok {
             return None;
         }
         (prefix.parse::<u32>().ok() == Some(0)).then(|| tok.to_string())
@@ -793,6 +921,7 @@ mod tests {
             source: "udp".into(),
             addresses: addrs.iter().map(|s| s.to_string()).collect(),
             rtt_ms: 1,
+        rtt_us: 1000,
             error: None,
         }
     }
@@ -926,7 +1055,7 @@ mod tests {
             assert_eq!(timeouts[0]["operation"], "dns_udp_query");
             assert_eq!(timeouts[0]["outcome"], "timeout");
             assert_eq!(timeouts[0]["site"], "example.test");
-            assert_eq!(timeouts[0]["next_step"]["fa"], timeouts[0]["next_step"]["en"], "next step English-only");
+            assert!(timeouts[0]["next_step"]["fa"].is_null() || timeouts[0]["next_step"]["fa"] == timeouts[0]["next_step"]["en"], "next step English-only");
         }
         let events = read_events(&path);
         let e = find(&events, "dns_udp_query");

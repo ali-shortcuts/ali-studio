@@ -399,6 +399,8 @@ pub struct AttachOutcome {
     /// (only singleton clusters move; established clusters are
     /// never merged retroactively).
     pub reclustered_to: Option<String>,
+    /// Set when the updated row could not be persisted.
+    pub persist_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -424,6 +426,13 @@ pub struct IngestReport {
     /// Articles flagged breaking by the §164 score in this run.
     #[serde(default)]
     pub breaking_flagged: usize,
+    /// Set when the file-backed store could not persist this
+    /// ingest: `inserted` counts in-memory articles that will NOT
+    /// survive a restart. Callers must surface this as a failure,
+    /// never as a successful ingest (wave 21: this used to be
+    /// silently swallowed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -512,6 +521,11 @@ pub struct ArticlePatch {
 pub struct NewsDb {
     pub articles: Vec<Article>,
     path: Option<PathBuf>,
+    /// Last persistence failure, if any (cleared by the next
+    /// successful write). Mutators keep the in-memory change but
+    /// record the failure here instead of swallowing it, so a
+    /// caller can tell "stored" from "only in RAM".
+    last_persist_error: Option<String>,
 }
 
 impl NewsDb {
@@ -523,7 +537,15 @@ impl NewsDb {
     /// empty store; a corrupt line is an error naming the line, so data
     /// loss is never silent. Later lines upsert by `id`.
     pub fn open(path: &Path) -> Result<NewsDb, String> {
-        let mut db = NewsDb { articles: Vec::new(), path: Some(path.to_path_buf()) };
+        // Read under the writer lock so a concurrent append/compact
+        // in another process cannot hand us a torn snapshot.
+        let _lock = crate::persist::FileLock::acquire(path)
+            .map_err(|e| format!("news db lock {}: {e}", path.display()))?;
+        let mut db = NewsDb {
+            articles: Vec::new(),
+            path: Some(path.to_path_buf()),
+            last_persist_error: None,
+        };
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(db),
@@ -575,11 +597,66 @@ impl NewsDb {
                     .map_err(|e| format!("news db mkdir {}: {e}", parent.display()))?;
             }
         }
+        // Serialize appends across processes: two writers appending
+        // JSONL at once can interleave bytes mid-line and corrupt
+        // both rows.
+        let _lock = crate::persist::FileLock::acquire(path)
+            .map_err(|e| format!("news db lock {}: {e}", path.display()))?;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(path)
             .map_err(|e| format!("news db open {}: {e}", path.display()))?;
+        // A crash mid-append leaves a torn final line with no
+        // newline; appending directly would merge the next row
+        // into it, and merely terminating it would leave a corrupt
+        // line that bricks the next open(). Truncate a final line
+        // that does not parse as an article; terminate one that
+        // does (complete row, missing newline only).
+        use std::io::{Read, Seek, SeekFrom};
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > 0 {
+            let mut last = [0u8; 1];
+            let torn = file.seek(SeekFrom::End(-1)).is_ok()
+                && file.read_exact(&mut last).is_ok()
+                && last[0] != b'\n';
+            if torn {
+                // Inspect the tail (bounded: one article line is
+                // well under 4 MiB) to find the final line start.
+                let tail_len = len.min(4 * 1024 * 1024);
+                let tail_start = len - tail_len;
+                let mut tail = vec![0u8; tail_len as usize];
+                let read_ok = file.seek(SeekFrom::Start(tail_start)).is_ok()
+                    && file.read_exact(&mut tail).is_ok();
+                let line_start = if read_ok {
+                    tail.iter().rposition(|b| *b == b'\n')
+                        .map(|i| tail_start + i as u64 + 1)
+                        .or(if tail_start == 0 { Some(0) } else { None })
+                } else {
+                    None
+                };
+                match line_start {
+                    Some(start) => {
+                        let final_line = &tail[(start - tail_start) as usize..];
+                        let parses = std::str::from_utf8(final_line)
+                            .map(|text| serde_json::from_str::<Article>(text).is_ok())
+                            .unwrap_or(false);
+                        if parses {
+                            writeln!(file).map_err(|e| format!("news db write: {e}"))?;
+                        } else {
+                            file.set_len(start)
+                                .map_err(|e| format!("news db truncate torn line: {e}"))?;
+                        }
+                    }
+                    // Final line longer than the tail window: just
+                    // terminate it; open() judges it from there.
+                    None => {
+                        writeln!(file).map_err(|e| format!("news db write: {e}"))?;
+                    }
+                }
+            }
+        }
         for article in articles {
             let line = serde_json::to_string(article)
                 .map_err(|e| format!("news db encode: {e}"))?;
@@ -589,6 +666,32 @@ impl NewsDb {
         file.sync_data()
             .map_err(|e| format!("news db sync: {e}"))?;
         Ok(())
+    }
+
+    /// Record a persistence outcome: success clears any earlier
+    /// failure, failure is kept for [`NewsDb::persist_error`].
+    fn record_persist(&mut self, result: Result<(), String>) -> Option<String> {
+        match result {
+            Ok(()) => {
+                self.last_persist_error = None;
+                None
+            }
+            Err(e) => {
+                self.last_persist_error = Some(e.clone());
+                Some(e)
+            }
+        }
+    }
+
+    /// The backing JSONL path, when file-backed.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Last persistence failure not yet healed by a successful
+    /// write. `Some` means recent changes exist only in memory.
+    pub fn persist_error(&self) -> Option<&str> {
+        self.last_persist_error.as_deref()
     }
 
     pub fn len(&self) -> usize {
@@ -754,10 +857,11 @@ impl NewsDb {
             to_persist.push(article.clone());
             self.articles.push(article);
         }
-        // Persistence failure must not lose the in-memory ingest; it is
-        // surfaced by re-opening in tests and logged via report shape in
-        // the pipeline. Here we keep it simple and best-effort append.
-        let _ = self.append_lines(&to_persist);
+        // Persistence failure keeps the in-memory ingest but is
+        // reported on the report (and the db), never swallowed:
+        // `inserted` without durability is not a successful ingest.
+        let result = self.append_lines(&to_persist);
+        report.persist_error = self.record_persist(result);
         report
     }
 
@@ -1012,12 +1116,14 @@ impl NewsDb {
             article.cluster_id = cluster_id.clone();
         }
         let snapshot = article.clone();
-        let _ = self.append_lines(&[snapshot]);
+        let result = self.append_lines(&[snapshot]);
+        let persist_error = self.record_persist(result);
         Some(AttachOutcome {
             article_id: id.to_string(),
             method: extracted.method.as_str().to_string(),
             word_count: extracted.word_count,
             reclustered_to,
+            persist_error,
         })
     }
 
@@ -1087,7 +1193,8 @@ impl NewsDb {
         push_history(article, unified_core::now_ms(), action, None);
         article.version += 1;
         let snapshot = article.clone();
-        let _ = self.append_lines(&[snapshot]);
+        let result = self.append_lines(&[snapshot]);
+        self.record_persist(result);
         true
     }
     pub fn set_hidden(&mut self, id: &str, hidden: bool) -> bool {
@@ -1206,7 +1313,8 @@ impl NewsDb {
         }
         let snapshot = article.clone();
         self.articles.push(article);
-        let _ = self.append_lines(&[snapshot.clone()]);
+        let result = self.append_lines(&[snapshot.clone()]);
+        self.record_persist(result);
         Ok(snapshot)
     }
 
@@ -1318,7 +1426,8 @@ impl NewsDb {
             push_history(a, now_ms, "expiry-scheduled", None);
         }
         let snapshot = a.clone();
-        let _ = self.append_lines(&[snapshot.clone()]);
+        let result = self.append_lines(&[snapshot.clone()]);
+        self.record_persist(result);
         Ok(snapshot)
     }
 
@@ -1329,7 +1438,8 @@ impl NewsDb {
         if self.articles.len() == before {
             return false;
         }
-        let _ = self.compact();
+        let result = self.compact();
+        self.record_persist(result);
         true
     }
 
@@ -1374,7 +1484,8 @@ impl NewsDb {
             Some(format!("{} -> {}", current.as_str(), next.as_str())),
         );
         let snapshot = a.clone();
-        let _ = self.append_lines(&[snapshot.clone()]);
+        let result = self.append_lines(&[snapshot.clone()]);
+        self.record_persist(result);
         Ok(snapshot)
     }
 
@@ -1417,7 +1528,8 @@ impl NewsDb {
             moved.push(a.clone());
         }
         let n = moved.len();
-        let _ = self.append_lines(&moved);
+        let result = self.append_lines(&moved);
+        self.record_persist(result);
         n
     }
 
@@ -1435,7 +1547,8 @@ impl NewsDb {
         a.version += 1;
         push_history(a, unified_core::now_ms(), "cluster-split", Some(new_id.clone()));
         let snapshot = a.clone();
-        let _ = self.append_lines(&[snapshot]);
+        let result = self.append_lines(&[snapshot]);
+        self.record_persist(result);
         Some(new_id)
     }
 
@@ -1499,7 +1612,8 @@ impl NewsDb {
         });
         let removed = before - self.articles.len();
         if removed > 0 {
-            let _ = self.compact();
+            let result = self.compact();
+            self.record_persist(result);
         }
         removed
     }
@@ -1538,20 +1652,18 @@ impl NewsDb {
     /// atomically via temp + rename.
     pub fn compact(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("news db mkdir {}: {e}", parent.display()))?;
-            }
-        }
-        let tmp = path.with_extension("jsonl.tmp");
         let mut out = String::new();
         for article in &self.articles {
             out.push_str(&serde_json::to_string(article).map_err(|e| e.to_string())?);
             out.push('\n');
         }
-        std::fs::write(&tmp, out).map_err(|e| format!("news db write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("news db rename: {e}"))
+        // Locked + atomic (unique temp, fsync, rename): a fixed
+        // temp name let two compactors corrupt each other, and an
+        // unlocked rename could lose a concurrent append.
+        let _lock = crate::persist::FileLock::acquire(path)
+            .map_err(|e| format!("news db lock {}: {e}", path.display()))?;
+        crate::persist::atomic_write_locked(path, out.as_bytes())
+            .map_err(|e| format!("news db compact {}: {e}", path.display()))
     }
 }
 
@@ -2232,6 +2344,78 @@ mod tests {
         assert!(!loaded.delete_article(&created.id));
         assert_eq!(NewsDb::open(&path).unwrap().len(), 0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wave21_ingest_persistence_failure_is_reported_not_swallowed() {
+        // Path whose parent is a regular file: every append fails.
+        let blocker = std::env::temp_dir().join(format!(
+            "unified-news-blocker-{}-{}",
+            std::process::id(),
+            unified_core::now_ms()
+        ));
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("news.jsonl");
+        let mut db = NewsDb { articles: Vec::new(), path: Some(path), last_persist_error: None };
+        let report = db.ingest_items(
+            vec![item("Floods hit Herat city center", "https://a.af/1", "A", 1000)],
+            &meta("A"),
+        );
+        assert_eq!(report.inserted, 1);
+        assert!(report.persist_error.is_some(), "failure must surface: {report:?}");
+        assert!(db.persist_error().is_some());
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn wave21_torn_final_line_and_concurrent_ingest_survive_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "unified-news-store-{}-{}",
+            std::process::id(),
+            unified_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("news.jsonl");
+        // Simulate a crash mid-append: torn line, no newline.
+        std::fs::write(&path, "{\"id\":\"art_torn\",\"title\":\"half").unwrap();
+        let mut db = NewsDb::open(&path).unwrap();
+        assert_eq!(db.len(), 0, "torn line recovered, not fatal");
+        let report = db.ingest_items(
+            vec![item("Floods hit Herat city center", "https://a.af/1", "A", 1000)],
+            &meta("A"),
+        );
+        assert_eq!(report.persist_error, None);
+        // The new row must not merge into the torn line.
+        assert_eq!(NewsDb::open(&path).unwrap().len(), 1);
+
+        // Concurrent writers (separate NewsDb handles = separate
+        // processes for locking purposes) lose no rows and never
+        // interleave bytes mid-line.
+        let mut handles = Vec::new();
+        for w in 0..4 {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut db = NewsDb::open(&p).unwrap();
+                for i in 0..10 {
+                    let report = db.ingest_items(
+                        vec![item(
+                            &format!("Story {w} number {i} from Kabul province"),
+                            &format!("https://a.af/w{w}-{i}"),
+                            "A",
+                            2000 + (w * 100 + i) as u128,
+                        )],
+                        &meta("A"),
+                    );
+                    assert_eq!(report.persist_error, None, "{report:?}");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let loaded = NewsDb::open(&path).unwrap();
+        assert_eq!(loaded.len(), 41, "1 + 4x10 rows, none lost or torn");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
