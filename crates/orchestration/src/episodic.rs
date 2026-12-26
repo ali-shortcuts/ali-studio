@@ -222,6 +222,27 @@ impl Episode {
                 ));
             }
         }
+        // Every other owned string is capped too: uncapped fact
+        // text/tags/trajectory let one accepted episode push the
+        // saved file past the loader's size cap, making the whole
+        // store unloadable.
+        for (name, text, cap) in [
+            ("id", self.id.as_str(), 512),
+            ("section", self.section.as_str(), 512),
+            ("trajectory_ref", self.trajectory_ref.as_str(), 512),
+        ] {
+            if text.chars().count() > cap {
+                return Err(format!("episode {name} exceeds {cap} chars (capped)"));
+            }
+        }
+        if self.tags.len() > 32 || self.tags.iter().any(|t| t.chars().count() > 128) {
+            return Err("episode tags exceed 32 tags of 128 chars (capped)".into());
+        }
+        if self.consolidated_fact_ids.len() > 256
+            || self.consolidated_fact_ids.iter().any(|t| t.chars().count() > 512)
+        {
+            return Err("episode consolidated_fact_ids exceed caps".into());
+        }
         if !self.importance.is_finite() || !(0.0..=1.0).contains(&self.importance) {
             return Err(format!("episode importance {} outside 0.0..=1.0", self.importance));
         }
@@ -231,6 +252,12 @@ impl Episode {
         for fact in &self.facts {
             if fact.key.trim().is_empty() || fact.text.trim().is_empty() {
                 return Err("candidate fact needs non-empty key and text".into());
+            }
+            if fact.text.chars().count() > MAX_EPISODE_TEXT_CHARS
+                || fact.key.chars().count() > 256
+                || fact.category.as_deref().is_some_and(|c| c.chars().count() > 256)
+            {
+                return Err("candidate fact key/category/text exceeds caps".into());
             }
             if !fact.confidence.is_finite() || !(0.0..=1.0).contains(&fact.confidence) {
                 return Err(format!("fact confidence {} outside 0.0..=1.0", fact.confidence));
@@ -476,19 +503,30 @@ impl EpisodicMemory {
         weights: RecallWeights,
     ) -> Vec<ScoredEpisode> {
         let query_tokens = tokenize(query);
+        // A non-empty query with no usable tokens ("the and", "C")
+        // is not an empty query: returning recency-ranked episodes
+        // would inject unrelated lessons. Only a truly empty query
+        // ranks by recency+importance alone.
+        if query_tokens.is_empty() && !query.trim().is_empty() {
+            return Vec::new();
+        }
         // Negative/NaN weights are a caller bug; fall back to the
         // documented defaults instead of ranking by nonsense.
         let sane = [weights.relevance, weights.recency, weights.importance]
             .iter()
             .all(|w| w.is_finite() && *w >= 0.0);
         let weights = if sane { weights } else { RecallWeights::default() };
-        let total_w = weights.relevance + weights.recency + weights.importance;
-        let (wr, wc, wi) = if total_w > 0.0 {
-            (
-                weights.relevance / total_w,
-                weights.recency / total_w,
-                weights.importance / total_w,
-            )
+        // Scale by the max first: 1e308 + 1e308 overflows to inf
+        // and every normalised weight silently became 0.
+        let max_w = weights.relevance.max(weights.recency).max(weights.importance);
+        let (wr, wc, wi) = if max_w > 0.0 {
+            let (r, c, i) = (
+                weights.relevance / max_w,
+                weights.recency / max_w,
+                weights.importance / max_w,
+            );
+            let total_w = r + c + i;
+            (r / total_w, c / total_w, i / total_w)
         } else {
             (0.5, 0.3, 0.2)
         };
@@ -631,6 +669,17 @@ impl EpisodicMemory {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        // Never write a file load_from would refuse as too large:
+        // that silently bricks the whole store on next load. Fail
+        // here instead, leaving any previous good file untouched.
+        let jsonl = self.to_jsonl();
+        if jsonl.len() as u64 > MAX_EPISODIC_FILE_BYTES {
+            return Err(format!(
+                "episodic memory: serialized size {} bytes exceeds load cap \
+                 {MAX_EPISODIC_FILE_BYTES}; refusing to write an unloadable file",
+                jsonl.len()
+            ));
+        }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("episodic memory: create dir: {e}"))?;
@@ -646,7 +695,7 @@ impl EpisodicMemory {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)
                 .map_err(|e| format!("episodic memory: write: {e}"))?;
-            f.write_all(self.to_jsonl().as_bytes())
+            f.write_all(jsonl.as_bytes())
                 .and_then(|()| f.sync_all())
                 .map_err(|e| format!("episodic memory: write: {e}"))?;
         }
@@ -830,6 +879,19 @@ pub fn consolidate(
     for idx in pending {
         report.episodes_processed += 1;
         let episode = episodic.episodes[idx].clone();
+        // Re-validate at consolidation, as documented: episodes can
+        // arrive via deserialize/hand-built structs that never went
+        // through add(), and an invalid fact (empty key/text, NaN or
+        // out-of-range confidence) must not reach provenance memory.
+        if let Err(reason) = episode.validate() {
+            for fact in &episode.facts {
+                report.facts_rejected.push(format!(
+                    "{}/{}: invalid episode: {reason}",
+                    episode.id, fact.key
+                ));
+            }
+            continue;
+        }
         let mut all_settled = true;
         let mut written_ids: Vec<String> = Vec::new();
 

@@ -24,7 +24,7 @@ use crate::admin::{
 };
 use crate::api::{
     article_json, categories, create_article, delete_article, editorial_duplicate_check,
-    home_with_topics, merge_clusters, notifications, opml_export,
+    home_with_topics, merge_clusters, notifications, opportunities, opml_export,
     provinces, review_article, review_articles_bulk, review_queue, search_articles_ranked,
     split_article_cluster, update_article, ApiError, ArticleCreateRequest, ArticlePatchRequest,
     PushRegistry,
@@ -83,7 +83,12 @@ const PAGE_CSS: &str = "body{font-family:system-ui,sans-serif;margin:1rem;max-wi
 .card{border:1px solid #8884;border-radius:.5rem;padding:.75rem;margin:.5rem 0}\
 nav a{margin-right:.75rem}table{border-collapse:collapse}\
 td,th{border:1px solid #8884;padding:.3rem .6rem;text-align:left}\
-.badge{font-weight:700}.muted{opacity:.75}img{max-width:100%;height:auto}";
+.badge{font-weight:700}.muted{opacity:.75}img{max-width:100%;height:auto}\
+label{display:block;margin:.5rem 0}input,select{font:inherit;max-width:100%}\
+html[data-theme=dark] body{background:#111;color:#eee}\
+html[data-theme=dark] a{color:#8ab4ff}\
+@media (prefers-color-scheme:dark){html[data-theme=system] body{background:#111;color:#eee}\
+html[data-theme=system] a{color:#8ab4ff}}";
 
 fn page(title: &str, body: &str) -> String {
     format!(
@@ -98,9 +103,17 @@ fn page(title: &str, body: &str) -> String {
 /// are the installable PWA — manifest link, theme colour, icon and
 /// the push client (which registers the service worker) must be in
 /// every page or install/push silently never happens.
-fn reader_page(title: &str, body: &str) -> String {
+fn reader_page(title: &str, body: &str, theme: &str) -> String {
+    // The stored theme setting must actually style the page:
+    // light/dark pin the scheme, system follows the OS media query
+    // in PAGE_CSS. Anything unrecognized falls back to system.
+    let theme = match theme.trim().to_ascii_lowercase().as_str() {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system",
+    };
     format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        "<!DOCTYPE html><html lang=\"en\" data-theme=\"{theme}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"theme-color\" content=\"#111111\">\
          <link rel=\"manifest\" href=\"/reader/manifest.webmanifest\">\
@@ -858,6 +871,7 @@ fn article_rows(data: &Value) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ReaderSettings {
     /// Content language filter: fa | ps | en (UI stays English).
     pub language: String,
@@ -889,12 +903,58 @@ impl Default for ReaderSettings {
 }
 
 impl ReaderSettings {
+    /// Canonical form: `EN`/`en-US` -> `en`, theme lowercased,
+    /// topics normalized to category ids and deduplicated,
+    /// province lowercased. Persisted settings from any client
+    /// version converge to the stored form instead of failing to
+    /// load (and silently resetting the reader's language).
+    pub fn normalize(&mut self) {
+        if let Some(lang) = crate::normalize::normalize_language_tag(&self.language) {
+            self.language = lang.to_string();
+        }
+        self.theme = self.theme.trim().to_ascii_lowercase();
+        let mut topics: Vec<String> = Vec::new();
+        for topic in &self.topics {
+            let normalized = crate::api::normalize_category_id(topic);
+            if crate::classify::category_ref(&normalized).is_some()
+                && !topics.contains(&normalized)
+                && topics.len() < 32
+            {
+                topics.push(normalized);
+            }
+        }
+        self.topics = topics;
+        self.followed_province = self
+            .followed_province
+            .as_deref()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| crate::classify::province_ref(p).is_some());
+        self.server_url = self
+            .server_url
+            .as_deref()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+    }
+
     pub fn validate(&self) -> Result<(), ApiError> {
-        if !["fa", "ps", "en"].contains(&self.language.as_str()) {
+        if crate::normalize::normalize_language_tag(&self.language).is_none() {
             return Err(ApiError::invalid("language must be fa, ps or en"));
         }
-        if !["light", "dark", "system"].contains(&self.theme.as_str()) {
+        if !["light", "dark", "system"].contains(&self.theme.trim().to_ascii_lowercase().as_str()) {
             return Err(ApiError::invalid("theme must be light, dark or system"));
+        }
+        if self.topics.len() > 32 {
+            return Err(ApiError::invalid("at most 32 topics"));
+        }
+        for topic in &self.topics {
+            if crate::classify::category_ref(&crate::api::normalize_category_id(topic)).is_none() {
+                return Err(ApiError::invalid(format!("unknown topic {topic:?}")));
+            }
+        }
+        if let Some(province) = &self.followed_province {
+            if crate::classify::province_ref(&province.trim().to_ascii_lowercase()).is_none() {
+                return Err(ApiError::invalid(format!("unknown province {province:?}")));
+            }
         }
         if !(0.8..=1.6).contains(&self.text_scale) {
             return Err(ApiError::invalid("text scale must be 0.8 to 1.6"));
@@ -913,7 +973,16 @@ impl ReaderSettings {
 pub fn validate_server_url(url: &str) -> Result<String, ApiError> {
     let url = url.trim().trim_end_matches('/');
     if let Some(rest) = url.strip_prefix("http://") {
-        let host = rest.split(['/', ':', '?']).next().unwrap_or("");
+        // Bracketed IPv6 host contains ':' itself; splitting on it
+        // made the [::1] loopback allowance unreachable.
+        let host = if let Some(after) = rest.strip_prefix('[') {
+            match after.find(']') {
+                Some(end) => &rest[..end + 2],
+                None => "",
+            }
+        } else {
+            rest.split(['/', ':', '?', '#']).next().unwrap_or("")
+        };
         if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
             return Err(ApiError::invalid(
                 "server URL must be https (http only for loopback)",
@@ -929,6 +998,7 @@ pub fn validate_server_url(url: &str) -> Result<String, ApiError> {
 /// Reader state: the Room-equivalent local store, as JSON the client
 /// persists (localStorage/IndexedDB in the PWA, a file in tests).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ReaderState {
     pub settings: ReaderSettings,
     /// Saved article ids, newest first.
@@ -976,8 +1046,10 @@ impl ReaderState {
         if query.is_empty() {
             return;
         }
-        self.recent_searches.retain(|q| q != query);
-        self.recent_searches.insert(0, query.chars().take(200).collect());
+        let stored: String = query.chars().take(200).collect();
+        self.recent_searches
+            .retain(|q| !q.eq_ignore_ascii_case(&stored));
+        self.recent_searches.insert(0, stored);
         self.recent_searches.truncate(20);
     }
 
@@ -1027,10 +1099,47 @@ impl ReaderState {
     }
 
     pub fn from_json(text: &str) -> Result<ReaderState, String> {
-        let state: ReaderState =
+        let mut state: ReaderState =
             serde_json::from_str(text).map_err(|e| format!("reader state decode: {e}"))?;
+        state.settings.normalize();
         state.settings.validate().map_err(|e| e.message)?;
         Ok(state)
+    }
+
+    /// Load persisted reader state from `path`; a missing file is
+    /// a fresh default state (first run), a corrupt file is an
+    /// error the caller must surface — never a silent reset that
+    /// loses the reader's language/saved stories.
+    pub fn load_from_path(path: &std::path::Path) -> Result<ReaderState, String> {
+        match crate::persist::read_locked(path)? {
+            Some(raw) => ReaderState::from_json(&raw),
+            None => Ok(ReaderState::new()),
+        }
+    }
+
+    /// Persist atomically under the file lock (unique temp +
+    /// fsync + rename; see [`crate::persist`]).
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        crate::persist::atomic_write(path, self.to_json()?.as_bytes())
+    }
+
+    /// Load-modify-save as one locked transaction, so concurrent
+    /// settings/saved changes cannot lose each other. The closure
+    /// mutates the loaded state; on `Err` nothing is written.
+    pub fn update_persisted<T>(
+        path: &std::path::Path,
+        update: impl FnOnce(&mut ReaderState) -> Result<T, String>,
+    ) -> Result<(ReaderState, T), String> {
+        let _lock = crate::persist::FileLock::acquire(path)?;
+        let mut state = match crate::persist::read_unlocked(path)? {
+            Some(raw) => ReaderState::from_json(&raw)?,
+            None => ReaderState::new(),
+        };
+        let value = update(&mut state)?;
+        state.settings.normalize();
+        state.settings.validate().map_err(|e| e.message)?;
+        crate::persist::atomic_write_locked(path, state.to_json()?.as_bytes())?;
+        Ok((state, value))
     }
 }
 
@@ -1068,6 +1177,8 @@ pub enum ReaderRoute {
     Category(String),
     Search(String),
     Saved,
+    Jobs,
+    Tenders,
     Provinces,
     Sources,
     Notifications,
@@ -1084,6 +1195,9 @@ pub fn parse_reader_route(raw: &str) -> Result<ReaderRoute, ApiError> {
     if raw.is_empty() || raw.chars().any(|c| c.is_control()) || raw.contains("..") {
         return Err(ApiError::invalid("invalid reader link"));
     }
+    // A fragment is client-side only; deep links carrying one
+    // (/reader/saved#top) must still resolve.
+    let raw = raw.split('#').next().unwrap_or("");
     let (path, query) = match raw.split_once('?') {
         Some((p, q)) => (p, q),
         None => (raw, ""),
@@ -1095,7 +1209,10 @@ pub fn parse_reader_route(raw: &str) -> Result<ReaderRoute, ApiError> {
         .unwrap_or(path)
         .trim_matches('/');
     let mut parts = path.splitn(2, '/');
-    let head = parts.next().unwrap_or("");
+    // Section names are case-insensitive (/reader/Settings from a
+    // hand-typed or shared link); ids keep their case.
+    let head_owned = parts.next().unwrap_or("").to_ascii_lowercase();
+    let head = head_owned.as_str();
     let tail = parts.next().unwrap_or("");
     let id = |tail: &str| -> Result<String, ApiError> {
         if tail.is_empty()
@@ -1106,22 +1223,36 @@ pub fn parse_reader_route(raw: &str) -> Result<ReaderRoute, ApiError> {
         }
         Ok(tail.to_string())
     };
+    // Fixed sections take no tail: /reader/settings/anything is a
+    // bad link, not the settings page (only categories checked
+    // this before, so stray tails silently rendered a section).
+    let fixed = |route: ReaderRoute| -> Result<ReaderRoute, ApiError> {
+        if tail.is_empty() {
+            Ok(route)
+        } else {
+            Err(ApiError::invalid(format!("unknown reader section {head}/{tail:?}")))
+        }
+    };
     match head {
-        "" | "home" => Ok(ReaderRoute::Home),
-        "afghanistan" => Ok(ReaderRoute::Afghanistan),
-        "world" => Ok(ReaderRoute::World),
-        "categories" if tail.is_empty() => Ok(ReaderRoute::Categories),
-        "category" => Ok(ReaderRoute::Category(id(tail)?)),
-        "more" => Ok(ReaderRoute::More),
+        "" | "home" => fixed(ReaderRoute::Home),
+        "afghanistan" => fixed(ReaderRoute::Afghanistan),
+        "world" => fixed(ReaderRoute::World),
+        "categories" => fixed(ReaderRoute::Categories),
+        "category" => Ok(ReaderRoute::Category(
+            crate::api::normalize_category_id(&id(tail)?),
+        )),
+        "more" => fixed(ReaderRoute::More),
         "article" => Ok(ReaderRoute::Article(id(tail)?)),
-        "province" => Ok(ReaderRoute::Province(id(tail)?)),
-        "provinces" => Ok(ReaderRoute::Provinces),
-        "sources" => Ok(ReaderRoute::Sources),
-        "saved" => Ok(ReaderRoute::Saved),
-        "notifications" => Ok(ReaderRoute::Notifications),
-        "settings" => Ok(ReaderRoute::Settings),
-        "about" => Ok(ReaderRoute::About),
-        "onboarding" => Ok(ReaderRoute::Onboarding),
+        "province" => Ok(ReaderRoute::Province(id(tail)?.to_ascii_lowercase())),
+        "provinces" => fixed(ReaderRoute::Provinces),
+        "sources" => fixed(ReaderRoute::Sources),
+        "saved" => fixed(ReaderRoute::Saved),
+        "jobs" | "job" => fixed(ReaderRoute::Jobs),
+        "tenders" | "tender" => fixed(ReaderRoute::Tenders),
+        "notifications" => fixed(ReaderRoute::Notifications),
+        "settings" => fixed(ReaderRoute::Settings),
+        "about" => fixed(ReaderRoute::About),
+        "onboarding" => fixed(ReaderRoute::Onboarding),
         "search" => {
             let q = query
                 .split('&')
@@ -1150,6 +1281,19 @@ fn percent_decode(text: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// Installable PWA manifest (Android-equivalent install surface).
@@ -1198,7 +1342,8 @@ pub fn reader_service_worker(saved_article_ids: &[String]) -> String {
 fn reader_nav() -> &'static str {
     "<nav><a href=\"/reader/\">Home</a><a href=\"/reader/afghanistan\">Afghanistan</a>\
      <a href=\"/reader/world\">World</a><a href=\"/reader/categories\">Categories</a>\
-     <a href=\"/reader/saved\">Saved</a><a href=\"/reader/search\">Search</a>\
+     <a href=\"/reader/saved\">Saved</a><a href=\"/reader/jobs\">Jobs</a>\
+     <a href=\"/reader/tenders\">Tenders</a><a href=\"/reader/search\">Search</a>\
      <a href=\"/reader/provinces\">Provinces</a><a href=\"/reader/sources\">Sources</a>\
      <a href=\"/reader/notifications\">Notifications</a>\
      <a href=\"/reader/settings\">Settings</a><a href=\"/reader/more\">More</a></nav>"
@@ -1238,6 +1383,35 @@ fn article_card(item: &Value, state: &ReaderState) -> String {
     )
 }
 
+/// Language filter to actually apply: the reader's chosen
+/// language when the store has public stories in it; otherwise
+/// `None` (all languages) with the caller showing a notice —
+/// a fresh reader defaulting to `fa` over an en/ps-only store
+/// must not render an empty PWA (wave 21 probe B2).
+pub fn effective_reader_language<'a>(
+    db: &NewsDb,
+    settings: &'a ReaderSettings,
+) -> (Option<&'a str>, bool) {
+    let chosen = crate::normalize::normalize_language_tag(&settings.language)
+        .unwrap_or("fa");
+    let mut any_public = false;
+    let mut any_chosen = false;
+    for a in &db.articles {
+        if a.is_public() {
+            any_public = true;
+            if a.language == chosen {
+                any_chosen = true;
+                break;
+            }
+        }
+    }
+    if any_chosen || !any_public {
+        (Some(chosen), false)
+    } else {
+        (None, true)
+    }
+}
+
 fn article_cards(items: &Value, state: &ReaderState) -> String {
     match items.as_array() {
         Some(items) if !items.is_empty() => {
@@ -1265,10 +1439,17 @@ pub fn render_reader_html(
     body.push_str(&format!("<main style=\"font-size:{}rem\">", scale));
     match route {
         ReaderRoute::Home | ReaderRoute::Afghanistan | ReaderRoute::World => {
+            let (language, fell_back) = effective_reader_language(db, &state.settings);
+            if fell_back {
+                body.push_str(&format!(
+                    "<p class=\"muted\">No {} stories yet; showing all languages.                      Change the content language in Settings.</p>",
+                    escape_html(&state.settings.language)
+                ));
+            }
             let home = home_with_topics(
                 db,
                 state.settings.followed_province.as_deref(),
-                Some(&state.settings.language),
+                language,
                 &state.settings.topics,
             );
             let (title, key) = match route {
@@ -1285,7 +1466,7 @@ pub fn render_reader_html(
             body.push_str(&format!("<h2>{title}</h2>"));
             body.push_str(&article_cards(&home[key], state));
             if matches!(route, ReaderRoute::Home) {
-                for (label, key) in [("Economy", "economy"), ("Jobs", "jobs")] {
+                for (label, key) in [("Economy", "economy"), ("Jobs", "jobs"), ("Tenders", "tenders")] {
                     if home[key].as_array().is_some_and(|a| !a.is_empty()) {
                         body.push_str(&format!("<h2>{label}</h2>"));
                         body.push_str(&article_cards(&home[key], state));
@@ -1313,11 +1494,12 @@ pub fn render_reader_html(
             body.push_str("</ul>");
         }
         ReaderRoute::Category(category) => {
+            let (language, _) = effective_reader_language(db, &state.settings);
             let results = search_articles_ranked(
                 db,
                 &format!("category:{category}"),
                 Some(category),
-                Some(&state.settings.language),
+                language,
                 30,
             )?;
             body.push_str(&format!("<h2>{}</h2>", escape_html(&title_case(category))));
@@ -1410,10 +1592,14 @@ pub fn render_reader_html(
         }
         ReaderRoute::Saved => {
             body.push_str("<h2>Saved</h2>");
+            // Same public filter as the JSON twin: a story hidden
+            // or unpublished after saving must not leak its title
+            // and summary through the HTML saved page.
             let items: Vec<Value> = state
                 .saved_ids
                 .iter()
                 .filter_map(|id| db.get(id))
+                .filter(|a| a.is_public_at(now_ms))
                 .map(|a| article_json(db, a))
                 .collect();
             body.push_str(&article_cards(&json!(items), state));
@@ -1425,32 +1611,53 @@ pub fn render_reader_html(
             ));
         }
         ReaderRoute::Search(query) => {
-            body.push_str(
+            body.push_str(&format!(
                 "<h2>Search</h2><form data-action=\"reader.search\">\
-                 <label>Search <input name=\"q\"></label>\
+                 <label>Search <input name=\"q\" value=\"{}\"></label>\
                  <button type=\"submit\">Search</button></form>",
-            );
+                escape_html(query)
+            ));
             if !state.recent_searches.is_empty() {
                 body.push_str("<p>Recent: ");
                 for recent in &state.recent_searches {
+                    // Percent-encode: HTML escaping alone left
+                    // "a&b" / "a#b" / "a+b" recents pointing at a
+                    // different query than the one recorded.
                     body.push_str(&format!(
                         "<a href=\"/reader/search?q={}\">{}</a> ",
-                        escape_html(recent),
+                        percent_encode(recent),
                         escape_html(recent)
                     ));
                 }
                 body.push_str("</p>");
             }
-            if !query.trim().is_empty() {
-                let results = search_articles_ranked(
-                    db,
-                    query,
-                    None,
-                    Some(&state.settings.language),
-                    30,
-                )?;
+            if query.trim().chars().count() == 1 {
+                body.push_str("<p class=\"muted\">Type at least 2 characters to search.</p>");
+            } else if !query.trim().is_empty() {
+                // Effective language, like home/category and the
+                // JSON twin: the raw chosen language made HTML
+                // search empty whenever no story existed in it yet.
+                let (language, _) = effective_reader_language(db, &state.settings);
+                let results = search_articles_ranked(db, query, None, language, 30)?;
                 body.push_str(&article_cards(&results["items"], state));
             }
+        }
+        ReaderRoute::Jobs | ReaderRoute::Tenders => {
+            let (label, kind) = if matches!(route, ReaderRoute::Jobs) {
+                ("Jobs", "jobs")
+            } else {
+                ("Tenders", "tenders")
+            };
+            let (language, _) = effective_reader_language(db, &state.settings);
+            let results = opportunities(db, Some(kind), language, 30)?;
+            body.push_str(&format!("<h2>{label}</h2>"));
+            if results["items"].as_array().is_some_and(|a| a.is_empty()) {
+                body.push_str(&format!(
+                    "<p class=\"muted\">No open {} right now.</p>",
+                    label.to_ascii_lowercase()
+                ));
+            }
+            body.push_str(&article_cards(&results["items"], state));
         }
         ReaderRoute::Notifications => {
             body.push_str("<h2>Notifications</h2>");
@@ -1474,14 +1681,55 @@ pub fn render_reader_html(
         }
         ReaderRoute::Settings => {
             let s = &state.settings;
+            let selected = |current: &str, value: &str| {
+                if current.eq_ignore_ascii_case(value) { " selected" } else { "" }
+            };
+            let language = crate::normalize::normalize_language_tag(&s.language).unwrap_or("fa");
+            let mut topics_html = String::new();
+            if let Some(items) = categories()["items"].as_array() {
+                for item in items {
+                    let id = item["id"].as_str().unwrap_or("");
+                    topics_html.push_str(&format!(
+                        "<label><input type=\"checkbox\" name=\"topics\" value=\"{}\"{}> {}</label>",
+                        escape_html(id),
+                        if s.topics.iter().any(|t| t == id) { " checked" } else { "" },
+                        vtext(&item["name"])
+                    ));
+                }
+            }
+            let mut province_html = format!(
+                "<option value=\"\"{}>None</option>",
+                if s.followed_province.is_none() { " selected" } else { "" }
+            );
+            if let Some(items) = provinces(db)["items"].as_array() {
+                for item in items {
+                    let id = item["id"].as_str().unwrap_or("");
+                    province_html.push_str(&format!(
+                        "<option value=\"{}\"{}>{}</option>",
+                        escape_html(id),
+                        selected(s.followed_province.as_deref().unwrap_or(""), id),
+                        vtext(&item["name"])
+                    ));
+                }
+            }
             body.push_str(&format!(
                 "<h2>Settings</h2><form data-action=\"reader.settings\">\
-                 <label>Content language <input name=\"language\" value=\"{}\"></label>\
-                 <label>Theme <input name=\"theme\" value=\"{}\"></label>\
-                 <label>Text scale <input name=\"textScale\" value=\"{}\"></label>\
+                 <label>Content language <select name=\"language\">\
+                 <option value=\"fa\"{}>Dari (fa)</option>\
+                 <option value=\"ps\"{}>Pashto (ps)</option>\
+                 <option value=\"en\"{}>English (en)</option></select></label>\
+                 <label>Theme <select name=\"theme\">\
+                 <option value=\"system\"{}>System</option>\
+                 <option value=\"light\"{}>Light</option>\
+                 <option value=\"dark\"{}>Dark</option></select></label>\
+                 <label>Text scale <input name=\"textScale\" type=\"number\" \
+                 min=\"0.8\" max=\"1.6\" step=\"0.1\" value=\"{}\"></label>\
                  <label>Data saver <input name=\"dataSaver\" type=\"checkbox\"{}></label>\
-                 <label>Cache budget (MB) <input name=\"cacheBudgetMb\" value=\"{}\"></label>\
-                 <label>Server URL <input name=\"serverUrl\" value=\"{}\"></label>\
+                 <label>Cache budget (MB) <input name=\"cacheBudgetMb\" type=\"number\" \
+                 min=\"0\" max=\"1024\" step=\"1\" value=\"{}\"></label>\
+                 <label>Server URL <input name=\"serverUrl\" type=\"url\" value=\"{}\"></label>\
+                 <label>Followed province <select name=\"followedProvince\">{}</select></label>\
+                 <fieldset><legend>Topics</legend>{}</fieldset>\
                  <button type=\"submit\">Save settings</button></form>\
                  <p class=\"muted\">Interface language is English; fa/ps/en selects story content.</p>\
                  <section class=\"card\"><h3>Breaking notifications</h3>\
@@ -1494,12 +1742,18 @@ pub fn render_reader_html(
                  if(window.NewsPush){{NewsPush.status().then(show).catch(function(){{show({{state:'error'}});}});\
                  document.getElementById('push-enable').onclick=function(){{NewsPush.enable(['breaking']).then(show);}};\
                  document.getElementById('push-disable').onclick=function(){{NewsPush.disable().then(show);}};}}}});</script>",
-                escape_html(&s.language),
-                escape_html(&s.theme),
+                selected(language, "fa"),
+                selected(language, "ps"),
+                selected(language, "en"),
+                selected(&s.theme, "system"),
+                selected(&s.theme, "light"),
+                selected(&s.theme, "dark"),
                 s.text_scale,
                 if s.data_saver { " checked" } else { "" },
                 s.cache_budget_bytes / (1024 * 1024),
-                escape_html(s.server_url.as_deref().unwrap_or(""))
+                escape_html(s.server_url.as_deref().unwrap_or("")),
+                province_html,
+                topics_html
             ));
         }
         ReaderRoute::Onboarding => {
@@ -1528,7 +1782,7 @@ pub fn render_reader_html(
         }
     }
     body.push_str("</main>");
-    Ok(reader_page("Afghanistan News", &body))
+    Ok(reader_page("Afghanistan News", &body, &state.settings.theme))
 }
 
 // ---------------------------------------------------------------------------
@@ -1646,6 +1900,8 @@ pub fn reader_data(
         ReaderRoute::Category(_) => "category",
         ReaderRoute::Search(_) => "search",
         ReaderRoute::Saved => "saved",
+        ReaderRoute::Jobs => "jobs",
+        ReaderRoute::Tenders => "tenders",
         ReaderRoute::Provinces => "provinces",
         ReaderRoute::Sources => "sources",
         ReaderRoute::Notifications => "notifications",
@@ -1655,12 +1911,15 @@ pub fn reader_data(
     };
     let data = match route {
         ReaderRoute::Home | ReaderRoute::Afghanistan | ReaderRoute::World => {
-            let home = home_with_topics(
+            let (language, fell_back) = effective_reader_language(db, &state.settings);
+            let mut home = home_with_topics(
                 db,
                 state.settings.followed_province.as_deref(),
-                Some(&state.settings.language),
+                language,
                 &state.settings.topics,
             );
+            home["languageFallback"] = json!(fell_back);
+            home["selectedLanguage"] = json!(state.settings.language);
             match route {
                 ReaderRoute::Afghanistan => json!({ "items": home["latestAfghanistan"] }),
                 ReaderRoute::World => json!({ "items": home["world"] }),
@@ -1672,7 +1931,7 @@ pub fn reader_data(
             db,
             &format!("category:{category}"),
             Some(category),
-            Some(&state.settings.language),
+            effective_reader_language(db, &state.settings).0,
             30,
         )?,
         ReaderRoute::Article(id) => {
@@ -1713,11 +1972,18 @@ pub fn reader_data(
                 "cacheBudgetBytes": state.settings.cache_budget_bytes,
             })
         }
+        ReaderRoute::Jobs => opportunities(
+            db, Some("jobs"), effective_reader_language(db, &state.settings).0, 30)?,
+        ReaderRoute::Tenders => opportunities(
+            db, Some("tenders"), effective_reader_language(db, &state.settings).0, 30)?,
         ReaderRoute::Search(query) => {
-            let results = if query.trim().is_empty() {
+            // A 1-character query is a reader typing, not a 400:
+            // the ranked API keeps its min-length contract, the
+            // reader surface just shows no results yet.
+            let results = if query.trim().chars().count() < 2 {
                 json!({ "items": [] })
             } else {
-                search_articles_ranked(db, query, None, Some(&state.settings.language), 30)?
+                search_articles_ranked(db, query, None, effective_reader_language(db, &state.settings).0, 30)?
             };
             json!({
                 "query": query,
@@ -1734,7 +2000,7 @@ pub fn reader_data(
         ReaderRoute::Onboarding => reader_onboarding(pack, &state.settings),
         ReaderRoute::More | ReaderRoute::About => json!({
             "about": "Afghanistan News reader: stories from registered sources with attribution and original links.",
-            "sections": ["home", "afghanistan", "world", "categories", "saved", "search",
+            "sections": ["home", "afghanistan", "world", "categories", "saved", "jobs", "tenders", "search",
                          "provinces", "sources", "notifications", "settings"],
         }),
     };
@@ -1794,50 +2060,80 @@ pub fn reader_action(
             Ok(json!({ "onboarded": true }))
         }
         "reader.settings" => {
+            // Strict field types: a present-but-wrong-typed field
+            // is a 400, never silently ignored (the reader would
+            // believe their language changed when it did not).
             let mut next = state.settings.clone();
-            if let Some(v) = payload["language"].as_str() {
-                next.language = v.to_string();
+            if let Some(v) = payload.get("language") {
+                let raw = v.as_str().ok_or_else(|| {
+                    ApiError::invalid("language must be a string (fa|ps|en)")
+                })?;
+                next.language = crate::normalize::normalize_language_tag(raw)
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        ApiError::invalid(format!("unsupported language {raw:?} (fa|ps|en)"))
+                    })?;
             }
-            if let Some(v) = payload["theme"].as_str() {
-                next.theme = v.to_string();
+            if let Some(v) = payload.get("theme") {
+                next.theme = v.as_str()
+                    .ok_or_else(|| ApiError::invalid("theme must be a string"))?
+                    .trim().to_ascii_lowercase();
             }
-            if let Some(v) = payload["textScale"].as_f64() {
-                next.text_scale = v;
+            if let Some(v) = payload.get("textScale") {
+                next.text_scale = v.as_f64()
+                    .ok_or_else(|| ApiError::invalid("textScale must be a number"))?;
             }
-            if let Some(v) = payload["dataSaver"].as_bool() {
-                next.data_saver = v;
+            if let Some(v) = payload.get("dataSaver") {
+                next.data_saver = v.as_bool()
+                    .ok_or_else(|| ApiError::invalid("dataSaver must be a boolean"))?;
             }
-            if let Some(v) = payload["cacheBudgetBytes"].as_u64() {
-                next.cache_budget_bytes = v;
+            if let Some(v) = payload.get("cacheBudgetBytes") {
+                next.cache_budget_bytes = v.as_u64()
+                    .ok_or_else(|| ApiError::invalid("cacheBudgetBytes must be a non-negative integer"))?;
             }
             if payload.get("serverUrl").is_some() {
                 next.server_url = match payload["serverUrl"].as_str() {
                     Some(url) if !url.trim().is_empty() => Some(validate_server_url(url)?),
-                    _ => None,
+                    Some(_) => None,
+                    None if payload["serverUrl"].is_null() => None,
+                    _ => return Err(ApiError::invalid("serverUrl must be a string or null")),
                 };
             }
-            if let Some(topics) = payload["topics"].as_array() {
+            if let Some(v) = payload.get("topics") {
+                let topics = v.as_array()
+                    .ok_or_else(|| ApiError::invalid("topics must be an array of strings"))?;
                 if topics.len() > 32 {
                     return Err(ApiError::invalid("at most 32 topics"));
                 }
-                next.topics = topics
-                    .iter()
-                    .filter_map(|t| t.as_str())
-                    .map(|t| t.trim().to_ascii_lowercase())
-                    .filter(|t| {
-                        !t.is_empty()
-                            && t.len() <= 64
-                            && t.chars()
-                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                    })
-                    .collect();
+                let mut normalized_topics: Vec<String> = Vec::new();
+                for topic in topics {
+                    let raw = topic.as_str()
+                        .ok_or_else(|| ApiError::invalid("topics must be an array of strings"))?;
+                    let normalized = crate::api::normalize_category_id(raw);
+                    if crate::classify::category_ref(&normalized).is_none() {
+                        return Err(ApiError::invalid(format!("unknown topic {raw:?}")));
+                    }
+                    if !normalized_topics.contains(&normalized) {
+                        normalized_topics.push(normalized);
+                    }
+                }
+                next.topics = normalized_topics;
             }
             if payload.get("followedProvince").is_some() {
-                next.followed_province = payload["followedProvince"]
-                    .as_str()
-                    .map(|p| p.trim().to_ascii_lowercase())
-                    .filter(|p| !p.is_empty());
+                next.followed_province = match payload["followedProvince"].as_str() {
+                    Some(p) if !p.trim().is_empty() => {
+                        let province = p.trim().to_ascii_lowercase();
+                        if crate::classify::province_ref(&province).is_none() {
+                            return Err(ApiError::invalid(format!("unknown province {p:?}")));
+                        }
+                        Some(province)
+                    }
+                    Some(_) => None,
+                    None if payload["followedProvince"].is_null() => None,
+                    _ => return Err(ApiError::invalid("followedProvince must be a string or null")),
+                };
             }
+            next.normalize();
             next.validate()?;
             state.settings = next;
             Ok(json!({ "settings": reader_settings_json(state) }))
@@ -2154,7 +2450,7 @@ mod tests {
         let updated = reader_action(
             &mut reader,
             "reader.settings",
-            &json!({ "theme": "dark", "textScale": 1.2, "topics": ["Economy", "bad topic!"] }),
+            &json!({ "theme": "dark", "textScale": 1.2, "topics": ["Economy"] }),
             now,
         )
         .unwrap();
@@ -2173,4 +2469,133 @@ mod tests {
         reader_action(&mut reader, "reader.notifications_seen", &json!({}), now).unwrap();
         assert_eq!(reader.notifications_seen_ms, now);
     }
+
+    #[test]
+    fn wave21_reader_language_settings_persist_en_ps_fa() {
+        let dir = std::env::temp_dir().join(format!(
+            "unified-news-reader-{}-{}",
+            std::process::id(),
+            unified_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("reader.json");
+        for (given, stored) in [("EN", "en"), ("ps-AF", "ps"), ("fa", "fa")] {
+            let (state, _) = ReaderState::update_persisted(&path, |state| {
+                reader_action(
+                    state,
+                    "reader.settings",
+                    &json!({ "language": given }),
+                    1000,
+                )
+                .map(|_| ())
+                .map_err(|e| e.message)
+            })
+            .unwrap();
+            assert_eq!(state.settings.language, stored);
+            // Survives a fresh load (the restart the probe lacked).
+            assert_eq!(ReaderState::load_from_path(&path).unwrap().settings.language, stored);
+        }
+        // Partial/legacy JSON loads with defaults, language kept.
+        let legacy = ReaderState::from_json(r#"{"settings":{"language":"PS"}}"#).unwrap();
+        assert_eq!(legacy.settings.language, "ps");
+        assert_eq!(legacy.settings.theme, "system");
+        // Wrong-typed / unknown language is refused, state unchanged.
+        let mut reader = ReaderState::load_from_path(&path).unwrap();
+        for payload in [json!({"language": 42}), json!({"language": "de"}),
+                        json!({"topics": ["bogus-topic"]}), json!({"followedProvince": "nowhere"})] {
+            assert!(reader_action(&mut reader, "reader.settings", &payload, 1000).is_err(),
+                    "{payload}");
+            assert_eq!(reader.settings.language, "fa");
+        }
+        // Corrupt persisted state errors instead of silent reset.
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(ReaderState::load_from_path(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave21_reader_falls_back_when_no_stories_in_chosen_language() {
+        // en-only store + default fa settings: home must show the
+        // stories (with fallback flagged), not "No stories yet."
+        let state = seeded_state();
+        let reader = ReaderState::new();
+        assert_eq!(reader.settings.language, "fa");
+        let data = reader_data(&state.db, &state.pack, &reader, &ReaderRoute::Home, 1_700_000_000_000)
+            .unwrap();
+        assert_eq!(data["data"]["languageFallback"], true);
+        assert!(!data["data"]["topStories"].as_array().unwrap().is_empty(), "{}", data["data"]);
+        let html = render_reader_html(&state.db, &state.pack, &reader, &ReaderRoute::Home, 1_700_000_000_000)
+            .unwrap();
+        assert!(html.contains("showing all languages"), "{html}");
+        assert!(!html.contains("No stories yet."), "{html}");
+    }
+    #[test]
+    fn wave21_cycle2_reader_theme_settings_search_jobs_tenders() {
+        // Routes: jobs/tenders exist, case/fragment tolerant,
+        // fixed sections reject stray tails.
+        assert_eq!(parse_reader_route("/reader/jobs").unwrap(), ReaderRoute::Jobs);
+        assert_eq!(parse_reader_route("/reader/Tenders#top").unwrap(), ReaderRoute::Tenders);
+        assert_eq!(parse_reader_route("/reader/Settings").unwrap(), ReaderRoute::Settings);
+        assert_eq!(parse_reader_route("/reader/saved#top").unwrap(), ReaderRoute::Saved);
+        assert!(parse_reader_route("/reader/settings/evil").is_err());
+        assert_eq!(
+            parse_reader_route("/reader/category/tenders").unwrap(),
+            ReaderRoute::Category("tender".into())
+        );
+        assert_eq!(
+            parse_reader_route("/reader/province/HERAT").unwrap(),
+            ReaderRoute::Province("herat".into())
+        );
+        // IPv6 loopback server URL is allowed, as documented.
+        assert!(validate_server_url("http://[::1]:8080").is_ok());
+        assert!(validate_server_url("http://127.0.0.1.evil.com").is_err());
+
+        let state = seeded_state();
+        let mut reader = ReaderState::new(); // fa default, en-only store
+        reader.settings.theme = "dark".into();
+        reader.settings.topics = vec!["economy".into()];
+        reader.settings.followed_province = Some("kabul".into());
+        reader.record_search("a&b#c+d");
+        let now = 1_700_000_100_000;
+        // Theme setting styles the page; settings controls are
+        // selects/typed inputs covering topics + province too.
+        let settings = render_reader_html(&state.db, &state.pack, &reader, &ReaderRoute::Settings, now).unwrap();
+        assert!(settings.contains("data-theme=\"dark\""), "{settings}");
+        assert!(settings.contains("<select name=\"language\">"));
+        assert!(settings.contains("<option value=\"fa\" selected>"));
+        assert!(settings.contains("name=\"textScale\" type=\"number\""));
+        assert!(settings.contains("name=\"topics\" value=\"economy\" checked"));
+        assert!(settings.contains("<option value=\"kabul\" selected>"));
+        // HTML search uses the effective language (en fallback),
+        // retains the query, encodes recents, tolerates 1 char.
+        let search = render_reader_html(&state.db, &state.pack, &reader,
+            &ReaderRoute::Search("Kabul".into()), now).unwrap();
+        assert!(search.contains("value=\"Kabul\""), "{search}");
+        assert!(search.contains("/reader/search?q=a%26b%23c%2Bd"), "{search}");
+        assert!(!search.contains("No stories yet."), "{search}");
+        let short = render_reader_html(&state.db, &state.pack, &reader,
+            &ReaderRoute::Search("k".into()), now).unwrap();
+        assert!(short.contains("at least 2 characters"));
+        let short_data = reader_data(&state.db, &state.pack, &reader,
+            &ReaderRoute::Search("k".into()), now).unwrap();
+        assert_eq!(short_data["data"]["items"].as_array().unwrap().len(), 0);
+        // Jobs/tenders pages + data render (empty is honest here).
+        for (route, label) in [(ReaderRoute::Jobs, "Jobs"), (ReaderRoute::Tenders, "Tenders")] {
+            let html = render_reader_html(&state.db, &state.pack, &reader, &route, now).unwrap();
+            assert!(html.contains(&format!("<h2>{label}</h2>")), "{html}");
+            assert!(html.contains(&format!("/reader/{}", label.to_ascii_lowercase())));
+            let data = reader_data(&state.db, &state.pack, &reader, &route, now).unwrap();
+            assert_eq!(data["route"], label.to_ascii_lowercase());
+            assert_eq!(data["data"]["total"], 0);
+        }
+        // Saved page must not leak a story hidden after saving.
+        let mut state2 = seeded_state();
+        let id = state2.db.articles[0].id.clone();
+        let mut reader2 = ReaderState::new();
+        reader2.toggle_saved(&id);
+        state2.db.articles[0].hidden = true;
+        let saved = render_reader_html(&state2.db, &state2.pack, &reader2, &ReaderRoute::Saved, now).unwrap();
+        assert!(!saved.contains("road reopened"), "{saved}");
+    }
+
 }

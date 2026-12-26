@@ -14,7 +14,7 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 // ---------------------------------------------------------------------
 // Proxy configuration (original: per-provider `proxy_url`)
@@ -238,9 +238,30 @@ impl EgressPolicy {
         if !self.is_active() {
             return Ok(());
         }
-        let host_l = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
-        if let Ok(ip) = host_l.parse::<IpAddr>() {
-            if self.deny_loopback && ip.is_loopback() {
+        // Normalize every spelling of the same target before
+        // classifying: brackets, a trailing root dot, an IPv6
+        // zone id, percent-encoded zone separators, IPv4-mapped /
+        // IPv4-compatible IPv6 (`::ffff:127.0.0.1`, `::127.0.0.1`)
+        // and inet_aton IPv4 forms (`127.1`, `0x7f000001`,
+        // `2130706433`, `0177.0.0.1`) that resolvers accept but
+        // `IpAddr::parse` rejects. Without this, deny-private /
+        // deny-loopback was bypassed by respelling the address.
+        let raw = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        let raw = raw.strip_suffix('.').unwrap_or(&raw).to_string();
+        let no_zone = raw
+            .split('%')
+            .next()
+            .unwrap_or(&raw)
+            .to_string();
+        let ip = parse_ip_literal(&no_zone);
+        // Canonical host for allow-list matching and messages: a
+        // mapped address matches (and is reported as) its IPv4.
+        let host_l = match ip {
+            Some(ip) => ip.to_string(),
+            None => no_zone.clone(),
+        };
+        if let Some(ip) = ip {
+            if self.deny_loopback && ip_is_loopback(ip) {
                 return Err(format!("egress policy denies loopback upstream {host_l}"));
             }
             if self.deny_private_ips && ip_is_non_public(ip) {
@@ -248,12 +269,24 @@ impl EgressPolicy {
                     "egress policy denies non-public upstream address {host_l}"
                 ));
             }
-        } else if self.deny_loopback && (host_l == "localhost" || host_l.ends_with(".localhost")) {
+        } else if self.deny_loopback
+            && (host_l == "localhost" || host_l.ends_with(".localhost"))
+        {
             return Err("egress policy denies loopback upstream localhost".into());
         }
         if !self.allow_host_suffixes.is_empty() {
             let allowed = self.allow_host_suffixes.iter().any(|suffix| {
-                let suffix = suffix.trim().trim_start_matches('.').to_ascii_lowercase();
+                let suffix = suffix
+                    .trim()
+                    .trim_matches(['[', ']'])
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                // An allow-list entry spelled as a mapped address
+                // canonicalizes the same way as the host.
+                let suffix = parse_ip_literal(&suffix)
+                    .map(|ip| ip.to_string())
+                    .unwrap_or(suffix);
                 host_l == suffix || host_l.ends_with(&format!(".{suffix}"))
             });
             if !allowed {
@@ -291,24 +324,114 @@ impl EgressPolicy {
     }
 }
 
-fn ip_is_non_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.octets()[0] == 0
-                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+/// Parse an IP literal in any spelling a resolver/dialer accepts,
+/// canonicalizing IPv4-mapped and IPv4-compatible IPv6 to IPv4.
+fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(canonical_ip(ip));
+    }
+    parse_inet_aton_ipv4(host).map(IpAddr::V4)
+}
+
+/// `::ffff:a.b.c.d` (mapped) and `::a.b.c.d` (compatible, except
+/// `::`/`::1`) are the IPv4 address for egress purposes: dialing
+/// them reaches the IPv4 target on dual-stack hosts.
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    if let IpAddr::V6(v6) = ip {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return IpAddr::V4(v4);
         }
-        IpAddr::V6(v6) => {
-            v6.is_unspecified()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local()
-                || v6.segments()[0] & 0xffc0 == 0xfe80
+        let seg = v6.segments();
+        if seg[..6] == [0; 6] && !(seg[6] == 0 && seg[7] <= 1) {
+            return IpAddr::V4(Ipv4Addr::new(
+                (seg[6] >> 8) as u8,
+                seg[6] as u8,
+                (seg[7] >> 8) as u8,
+                seg[7] as u8,
+            ));
+        }
+        // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4
+        // target (e.g. the cloud metadata address); classify the
+        // embedded address, not the translation prefix.
+        if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+            return IpAddr::V4(Ipv4Addr::new(
+                (seg[6] >> 8) as u8,
+                seg[6] as u8,
+                (seg[7] >> 8) as u8,
+                seg[7] as u8,
+            ));
         }
     }
+    ip
+}
+
+/// inet_aton spellings: 1-4 dot parts, each decimal / `0x` hex /
+/// leading-`0` octal; the last part fills the remaining bytes
+/// (`127.1` = 127.0.0.1, `2130706433` = 127.0.0.1). Gateway-local
+/// (see ip_is_loopback): URL hosts may carry these spellings,
+/// core egress classifies parsed addresses only.
+fn parse_inet_aton_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut values: Vec<u64> = Vec::with_capacity(parts.len());
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        let value = if let Some(hex) = part
+            .strip_prefix("0x")
+            .or_else(|| part.strip_prefix("0X"))
+        {
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            u64::from_str_radix(part, 8).ok()?
+        } else {
+            part.parse::<u64>().ok()?
+        };
+        values.push(value);
+    }
+    let n = values.len();
+    for (i, value) in values.iter().enumerate() {
+        let limit = if i + 1 == n {
+            1u64 << (8 * (5 - n))
+        } else {
+            256
+        };
+        if *value >= limit {
+            return None;
+        }
+    }
+    let mut addr = values[n - 1] as u32;
+    for (i, value) in values[..n - 1].iter().enumerate() {
+        addr |= (*value as u32) << (24 - 8 * i);
+    }
+    Some(Ipv4Addr::from(addr))
+}
+
+/// Wave 21 integration: classification is delegated to the shared
+/// core egress module (`unified_core::egress`), the single
+/// implementation every dialer uses. It unwraps every IPv4-in-IPv6
+/// spelling (mapped, compatible, NAT64 well-known + local-use,
+/// 6to4, Teredo) before classifying, so deny-private /
+/// deny-loopback cannot be bypassed by respelling the target —
+/// the gateway-local copy this replaces missed Teredo and
+/// local-use NAT64. `parse_inet_aton_ipv4` above stays gateway
+/// local: core deliberately classifies parsed addresses only,
+/// while URL hosts may carry inet_aton spellings.
+fn ip_is_loopback(ip: IpAddr) -> bool {
+    unified_core::egress::is_loopback_ip(ip)
+}
+
+fn ip_is_non_public(ip: IpAddr) -> bool {
+    use unified_core::egress::IpClass;
+    // Loopback is deny_loopback's job, kept separate so an
+    // allow-listed local model server survives deny-private.
+    !matches!(
+        unified_core::egress::classify_ip(ip),
+        IpClass::Public | IpClass::Loopback
+    )
 }
 
 // ---------------------------------------------------------------------

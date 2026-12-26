@@ -45,12 +45,35 @@ pub fn decode_content_encoding(
 }
 
 fn gunzip(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    // RFC 1952: a gzip body is one or more members concatenated;
+    // the decoded body is the concatenation of theirs. Trailing
+    // bytes that are not another whole member are corruption.
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = data;
+    loop {
+        let (member, consumed) = gunzip_member(rest, max_bytes - out.len())?;
+        out.extend_from_slice(&member);
+        rest = &rest[consumed..];
+        if rest.is_empty() {
+            return Ok(out);
+        }
+    }
+}
+
+/// Decode one gzip member at the start of `data`, returning its
+/// output and the member's total byte length (header + deflate
+/// stream + trailer).
+fn gunzip_member(data: &[u8], max_bytes: usize) -> Result<(Vec<u8>, usize), String> {
     // RFC 1952 header: magic, method, flags, mtime, xfl, os, then
     // optional extra field / filename / comment / header CRC.
     if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
         return Err("fetcher: malformed gzip body".into());
     }
     let flags = data[3];
+    if flags & 0xe0 != 0 {
+        // Reserved flag bits must be zero (RFC 1952).
+        return Err("fetcher: malformed gzip body".into());
+    }
     let mut pos = 10usize;
     if flags & 0x04 != 0 {
         // FEXTRA
@@ -75,14 +98,18 @@ fn gunzip(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     if pos + 8 > data.len() {
         return Err("fetcher: malformed gzip body".into());
     }
-    let trailer = &data[data.len() - 8..];
+    let (out, deflate_len) = inflate_consumed(&data[pos..], max_bytes)?;
+    let trailer_start = pos + deflate_len;
+    if trailer_start + 8 > data.len() {
+        return Err("fetcher: malformed gzip body".into());
+    }
+    let trailer = &data[trailer_start..trailer_start + 8];
     let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
     let expected_len = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-    let out = inflate(&data[pos..data.len() - 8], max_bytes)?;
     if out.len() as u64 % (1u64 << 32) != expected_len as u64 || crc32(&out) != expected_crc {
         return Err("fetcher: gzip body corrupt (crc/length mismatch)".into());
     }
-    Ok(out)
+    Ok((out, trailer_start + 8))
 }
 
 fn inflate_zlib_or_raw(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -247,6 +274,14 @@ const DIST_EXTRA: [u32; 30] = [
 
 /// Inflate a raw DEFLATE stream, refusing output over `max_bytes`.
 pub fn inflate(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    inflate_consumed(data, max_bytes).map(|(out, _)| out)
+}
+
+/// [`inflate`] plus the stream's byte length: the final block may
+/// end mid-byte, and the padding bits of that last byte belong to
+/// the stream, while whole buffered-but-unread bytes do not. A
+/// gzip member's trailer (or the next member) starts there.
+fn inflate_consumed(data: &[u8], max_bytes: usize) -> Result<(Vec<u8>, usize), String> {
     let mut reader = BitReader::new(data);
     let mut out: Vec<u8> = Vec::new();
     loop {
@@ -290,7 +325,8 @@ pub fn inflate(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
             break;
         }
     }
-    Ok(out)
+    let consumed = reader.pos - (reader.bit_len / 8) as usize;
+    Ok((out, consumed))
 }
 
 fn dynamic_tables(reader: &mut BitReader) -> Result<(Huffman, Huffman), String> {
@@ -431,6 +467,28 @@ fn decode_latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| b as char).collect()
 }
 
+/// windows-1252 codepoints for bytes 0x80..=0x9F (smart quotes,
+/// dashes, euro sign); the rest matches Latin-1. Decoding it as
+/// Latin-1 turned publisher punctuation into C1 control characters.
+const CP1252_C1: [u32; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039,
+    0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+];
+
+fn decode_cp1252(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if (0x80..=0x9f).contains(&b) {
+                char::from_u32(CP1252_C1[(b - 0x80) as usize]).unwrap_or('\u{fffd}')
+            } else {
+                b as char
+            }
+        })
+        .collect()
+}
+
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
     let units: Vec<u16> = bytes
         .chunks_exact(2)
@@ -448,9 +506,14 @@ fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
 /// Charset named by a Content-Type header value, lowercased.
 pub fn charset_of(content_type: &str) -> Option<String> {
     for part in content_type.split(';').skip(1) {
-        let part = part.trim();
-        if let Some(value) = part.to_ascii_lowercase().strip_prefix("charset=") {
-            return Some(value.trim_matches('"').trim().to_string());
+        // `charset = 'windows-1256'` (spaces, single quotes) is a
+        // legal header shape and must not be silently ignored.
+        let Some((key, value)) = part.split_once('=') else { continue };
+        if key.trim().eq_ignore_ascii_case("charset") {
+            let value = value.trim().trim_matches(['"', '\'']).trim();
+            if !value.is_empty() {
+                return Some(value.to_ascii_lowercase());
+            }
         }
     }
     None
@@ -494,7 +557,8 @@ pub fn decode_body(bytes: &[u8], content_type: &str) -> String {
         Some("windows-1256") | Some("cp1256") | Some("iso-8859-6") | Some("arabic") => {
             decode_cp1256(bytes)
         }
-        Some("iso-8859-1") | Some("latin1") | Some("windows-1252") => decode_latin1(bytes),
+        Some("iso-8859-1") | Some("latin1") => decode_latin1(bytes),
+        Some("windows-1252") | Some("cp1252") => decode_cp1252(bytes),
         Some("utf-16") | Some("utf-16le") => decode_utf16(bytes, false),
         Some("utf-16be") => decode_utf16(bytes, true),
         _ => String::from_utf8_lossy(bytes).into_owned(),
@@ -541,6 +605,34 @@ mod tests {
         assert!(decode_content_encoding("br", &gz, 1 << 20).is_err());
         assert!(inflate(&[0xff, 0xff, 0xff], 1 << 20).is_err());
         assert!(inflate(&[], 1 << 20).is_err());
+    }
+
+    #[test]
+    fn gzip_multi_member_concatenated() {
+        // RFC 1952: a gzip body may be several members back to
+        // back; the decoded body is their concatenation.
+        let gz = hex("1f8b08000000000002033d8d490a80300c00bfd21718bc4ac855bf5124b5c16ea4b9d8d78b0a5e676006b577c23dfa5238118a712634b1c4b40e69ae5bd5cb05add96dacde103e8949ca49d1acf50580271fe01833c28b11be0efc5d783637e2ec38126c000000");
+        let mut multi = gz.clone();
+        multi.extend_from_slice(&gz);
+        let mut expected = BODY.as_bytes().to_vec();
+        expected.extend_from_slice(BODY.as_bytes());
+        assert_eq!(
+            decode_content_encoding("gzip", &multi, 1 << 20).unwrap(),
+            expected
+        );
+        // The cap applies to the concatenated output, and trailing
+        // garbage after the last member is corruption, not ignored.
+        assert!(decode_content_encoding("gzip", &multi, BODY.len()).is_err());
+        let mut trailing = gz.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(decode_content_encoding("gzip", &trailing, 1 << 20).is_err());
+        // A corrupt second member fails the whole body.
+        let mut bad_second = gz.clone();
+        let mut second = gz.clone();
+        let n = second.len();
+        second[n - 5] ^= 0xff;
+        bad_second.extend_from_slice(&second);
+        assert!(decode_content_encoding("gzip", &bad_second, 1 << 20).is_err());
     }
 
     #[test]

@@ -479,20 +479,27 @@ pub fn apply_template(
     let t = template(kind);
     let mut project = StudioProject::new(name, language);
     let mut scenes = split_script(script, &SplitOptions::default(), t.palette);
-    let card = |id: &str, title: &str, hex: &str| crate::studio_project::Scene {
+    // Wave 21: the intro card carries the project's own title --
+    // specific to this video -- as its on-screen title, spoken
+    // narration and subtitle. The template's generic intro word
+    // ("Promo", "News", ...) must never reach the voiceover or the
+    // subtitle track. The outro card is visual-only (empty
+    // narration: silent under the music, no generic subtitle).
+    let intro_title = if name.trim().is_empty() { t.intro_title } else { name.trim() };
+    let card = |id: &str, title: &str, narration: &str, hex: &str| crate::studio_project::Scene {
         id: id.into(),
         title: title.into(),
-        narration: title.into(),
+        narration: narration.into(),
         visual: VisualKind::Color { hex: hex.into() },
-        duration_secs: 2.0,
+        duration_secs: 1.2,
         transition_in: crate::studio_project::Transition {
             kind: TransitionKind::Fade,
             duration_secs: 0.4,
         },
     };
-    let mut all = vec![card("intro", t.intro_title, t.palette[0])];
+    let mut all = vec![card("intro", intro_title, intro_title, t.palette[0])];
     all.append(&mut scenes);
-    all.push(card("outro", t.outro_title, t.palette[t.palette.len() - 1]));
+    all.push(card("outro", t.outro_title, "", t.palette[t.palette.len() - 1]));
     project.scenes = all;
     project.audio_tracks.push(AudioTrack {
         id: "voiceover".into(),
@@ -762,6 +769,14 @@ pub struct RenderOptions {
     pub music_gain_db: f64,
     #[serde(default = "default_duck_db")]
     pub duck_db: f64,
+    /// Requested total duration the scene timing was fitted to
+    /// (wave 21). When set, speech longer than its fitted scene is
+    /// pitch-preserved time-compressed (ffmpeg `atempo`, labelled
+    /// engine) to honour the requested duration instead of
+    /// stretching the scene past it. `None` keeps the legacy
+    /// stretch-to-voice behaviour.
+    #[serde(default)]
+    pub target_duration_secs: Option<f64>,
 }
 
 fn default_music_gain_db() -> f64 { -14.0 }
@@ -777,6 +792,7 @@ impl Default for RenderOptions {
             music_bed_id: None,
             music_gain_db: default_music_gain_db(),
             duck_db: default_duck_db(),
+            target_duration_secs: None,
         }
     }
 }
@@ -856,6 +872,7 @@ fn prepare_scene_audio(
     speech_wav: Option<&Path>,
     tone_freq_hz: f64,
     duration_secs: f64,
+    silent: bool,
     out_wav: &Path,
 ) -> Result<PcmAudio, String> {
     let mut audio = match speech_wav {
@@ -869,6 +886,9 @@ fn prepare_scene_audio(
             a.fade_out(0.05);
             a
         }
+        // A narration-free card (outro) is silence under the music,
+        // never a tone beep pretending to be a voice scene.
+        None if silent => PcmAudio::silence(48000, 1, duration_secs),
         None => PcmAudio::tone(tone_freq_hz, duration_secs, 48000),
     };
     if audio.channels == 1 {
@@ -991,29 +1011,76 @@ pub fn render_project_with_options(
     };
     emit("preparing", 0, 2.0, format!("Preparing {} scenes", scenes_total))?;
 
-    // ---- Voiceover first (native timing fit): synthesize every scene,
-    // measure the real speech, and stretch scenes that are too short
-    // for their narration so speech is never truncated and captions
-    // stay in sync. Tone scenes keep the planned duration.
+    // ---- Voiceover first (native timing fit): synthesize every
+    // narrated scene and measure the real speech. Without a
+    // requested total duration, scenes too short for their
+    // narration stretch so speech is never truncated. With a
+    // target (wave 21: "make a 15 second video"), scene timing is
+    // already fitted to that total, so over-long speech is
+    // pitch-preserved time-compressed into its scene (ffmpeg
+    // `atempo`) instead of pushing the video past the request;
+    // compression beyond 3x would be unintelligible, so only
+    // then does the scene stretch and the total honestly miss.
+    // Narration-free cards are silent, never TTS'd or toned.
     let mut effective = project.clone();
     let mut speech_wavs: Vec<Option<PathBuf>> = Vec::with_capacity(scenes_total);
     let mut speech_scenes = 0usize;
+    let mut narration_scenes = 0usize;
+    let mut commands = 0usize;
     for (i, scene) in project.scenes.iter().enumerate() {
         let mut wav: Option<PathBuf> = None;
-        if provider.is_speech() {
-            let raw_wav = work_dir.join(format!("vo-raw-{i:03}.wav"));
-            match crate::studio_tts::synthesize(provider, &scene.narration, &raw_wav) {
-                Ok(result) => {
-                    let needed = result.duration_secs + 0.35;
-                    if needed > effective.scenes[i].duration_secs {
-                        effective.scenes[i].duration_secs = needed;
+        if !scene.narration.trim().is_empty() {
+            narration_scenes += 1;
+            if provider.is_speech() {
+                let raw_wav = work_dir.join(format!("vo-raw-{i:03}.wav"));
+                match crate::studio_tts::synthesize(provider, &scene.narration, &raw_wav) {
+                    Ok(result) => {
+                        let scene_secs = effective.scenes[i].duration_secs;
+                        let needed = result.duration_secs + 0.35;
+                        let mut chosen = raw_wav.clone();
+                        if needed > scene_secs {
+                            let factor = result.duration_secs
+                                / (scene_secs - 0.15).max(0.2);
+                            if options.target_duration_secs.is_some()
+                                && factor <= 3.0
+                            {
+                                let fast_wav = work_dir.join(format!("vo-fit-{i:03}.wav"));
+                                // atempo accepts 0.5..=100 in modern
+                                // ffmpeg; chain two stages for safety
+                                // on older builds (each <= 2.0).
+                                let filter = if factor > 2.0 {
+                                    format!("atempo=2.0,atempo={:.4}", factor / 2.0)
+                                } else {
+                                    format!("atempo={factor:.4}")
+                                };
+                                match run(
+                                    Command::new("ffmpeg")
+                                        .args(["-y", "-v", "error", "-i"])
+                                        .arg(&raw_wav)
+                                        .args(["-filter:a", &filter, "-ar", "48000"])
+                                        .arg(&fast_wav),
+                                    "voice time-compression",
+                                ) {
+                                    Ok(()) => {
+                                        commands += 1;
+                                        chosen = fast_wav;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("voice fit scene {} failed, stretching: {e}", scene.id);
+                                        effective.scenes[i].duration_secs = needed;
+                                    }
+                                }
+                            } else {
+                                effective.scenes[i].duration_secs = needed;
+                            }
+                        }
+                        speech_scenes += 1;
+                        wav = Some(chosen);
                     }
-                    speech_scenes += 1;
-                    wav = Some(raw_wav);
-                }
-                Err(e) => {
-                    // Honest per-scene fallback, counted in the report.
-                    eprintln!("voiceover scene {} fell back to tone: {e}", scene.id);
+                    Err(e) => {
+                        // Honest per-scene fallback, counted in the report.
+                        eprintln!("voiceover scene {} fell back to tone: {e}", scene.id);
+                    }
                 }
             }
         }
@@ -1025,9 +1092,7 @@ pub fn render_project_with_options(
             format!("Voiceover scene {}/{}", i + 1, scenes_total),
         )?;
     }
-    let tone_scenes = scenes_total - speech_scenes;
-
-    let mut commands = 0usize;
+    let tone_scenes = narration_scenes - speech_scenes;
     let font = find_font();
     // Title size follows the narrower dimension so vertical frames
     // do not clip title text (wave 12 evidence frame caught this).
@@ -1088,6 +1153,7 @@ pub fn render_project_with_options(
             speech_wavs[i].as_deref(),
             tone_freq,
             scene.duration_secs,
+            scene.narration.trim().is_empty(),
             &audio_wav,
         )?);
 
@@ -1246,7 +1312,8 @@ pub fn render_project_with_options(
                       "-metadata:s:s:0", &format!("language={}", project.language)]);
             soft_subtitle_track = true;
         }
-        cmd.args(["-movflags", "+faststart"]).arg(output);
+        cmd.args(["-metadata", &format!("title={}", project.name),
+                  "-movflags", "+faststart"]).arg(output);
         run(&mut cmd, "music mux")?;
         commands += 1;
     } else if options.keep_soft_subtitles && !cues.is_empty() {
@@ -1257,6 +1324,7 @@ pub fn render_project_with_options(
                 .arg(&srt_path)
                 .args(["-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"])
                 .args(["-metadata:s:s:0", &format!("language={}", project.language)])
+                .args(["-metadata", &format!("title={}", project.name)])
                 .args(["-movflags", "+faststart"])
                 .arg(output),
             "subtitle mux",
@@ -1280,18 +1348,18 @@ pub fn render_project_with_options(
         planned_duration_secs: project.total_duration_secs(),
         subtitle_srt: srt_path.to_string_lossy().to_string(),
         subtitle_ass: ass_path.to_string_lossy().to_string(),
-        voiceover_label: if speech_scenes == scenes_total && speech_scenes > 0 {
+        voiceover_label: if speech_scenes == narration_scenes && speech_scenes > 0 {
             provider.label()
         } else if speech_scenes > 0 {
             format!(
-                "{} for {speech_scenes}/{} scenes, tone-placeholder (NOT speech) for the rest",
+                "{} for {speech_scenes}/{} narrated scenes, tone-placeholder (NOT speech) for the rest",
                 provider.label(),
-                scenes_total
+                narration_scenes
             )
         } else {
             "tone-placeholder (NOT speech)".to_string()
         },
-        voiceover_is_speech: speech_scenes == scenes_total && speech_scenes > 0,
+        voiceover_is_speech: speech_scenes == narration_scenes && speech_scenes > 0,
         ffmpeg_commands_run: commands,
         actual_duration_secs,
         captions_burned,

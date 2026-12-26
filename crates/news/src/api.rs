@@ -124,7 +124,9 @@ pub fn article_json(db: &NewsDb, a: &Article) -> Value {
             "employmentType": o.employment_type,
             "referenceNumber": o.reference_number,
             "deadlineAt": o.deadline_ms.map(format_rfc3339_ms),
-            "expired": o.expired
+            // Judged at read time: the stored flag goes stale the
+            // moment the deadline passes.
+            "expired": o.deadline_ms.map(|d| d < unified_core::now_ms() as i64).unwrap_or(o.expired)
         }))
     })
 }
@@ -154,8 +156,22 @@ fn validate_query(query: &ArticleQuery) -> Result<(), ApiError> {
 }
 
 fn page_json(db: &NewsDb, query: &ArticleQuery) -> Result<Value, ApiError> {
-    validate_query(query)?;
-    let page = db.query(query).map_err(ApiError::invalid)?;
+    // Public aliases/casing normalize to stored ids: `tenders` is
+    // the push/home name for the `tender` category, `EN`/`en-US`
+    // are the `en` language. Without this they 400 or match nothing.
+    let mut normalized = query.clone();
+    if let Some(c) = &normalized.category_id {
+        normalized.category_id = Some(normalize_category_id(c));
+    }
+    if let Some(l) = &normalized.language {
+        normalized.language = Some(
+            crate::normalize::normalize_language_tag(l)
+                .map(str::to_string)
+                .unwrap_or_else(|| l.clone()),
+        );
+    }
+    validate_query(&normalized)?;
+    let page = db.query(&normalized).map_err(ApiError::invalid)?;
     Ok(json!({
         "items": page.items.iter().map(|a| article_json(db, a)).collect::<Vec<_>>(),
         "nextCursor": page.next_cursor
@@ -506,6 +522,86 @@ pub fn apply_source_diversity<'a>(items: Vec<&'a Article>) -> Vec<&'a Article> {
     out
 }
 
+/// Public category alias -> stored category id (`tenders` is the
+/// home/push name; the stored category is `tender`).
+pub fn normalize_category_id(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tenders" => "tender".into(),
+        "job" => "jobs".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Opportunity still open at `now_ms` (no deadline = open; a passed
+/// deadline = expired regardless of the stored flag).
+pub fn opportunity_open(a: &Article, now_ms: u128) -> bool {
+    a.opportunity
+        .as_ref()
+        .is_none_or(|o| o.deadline_ms.is_none_or(|d| d >= now_ms as i64))
+}
+
+fn is_job_article(a: &Article) -> bool {
+    let opp_type = a.opportunity.as_ref().map(|o| o.opportunity_type.as_str());
+    // A tender filed under a jobs feed is a tender, not a job.
+    opp_type != Some("TENDER")
+        && (a.category_ids.iter().any(|c| c == "jobs")
+            || matches!(opp_type, Some("JOB" | "INTERNSHIP" | "SCHOLARSHIP")))
+}
+
+fn is_tender_article(a: &Article) -> bool {
+    let opp_type = a.opportunity.as_ref().map(|o| o.opportunity_type.as_str());
+    // Mirror of is_job_article: a job filed under a tender feed is
+    // a job, not both. The explicit opportunity type wins over
+    // the category in both directions, so nothing double-lists.
+    opp_type == Some("TENDER")
+        || (a.category_ids.iter().any(|c| c == "tender")
+            && !matches!(opp_type, Some("JOB" | "INTERNSHIP" | "SCHOLARSHIP")))
+}
+
+/// GET /v1/opportunities?kind=jobs|tenders|all — open (unexpired)
+/// jobs/tenders only, newest first. Expired postings are never
+/// presented as applyable; the count is the real stored count, so
+/// an empty section honestly means no open postings were ingested.
+pub fn opportunities(
+    db: &NewsDb,
+    kind: Option<&str>,
+    language: Option<&str>,
+    limit: usize,
+) -> Result<Value, ApiError> {
+    let kind = kind.unwrap_or("all").trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "jobs" | "job" | "tenders" | "tender" | "all") {
+        return Err(ApiError::invalid(format!("unknown opportunities kind {kind:?} (jobs|tenders|all)")));
+    }
+    let language = match language {
+        Some(l) => Some(
+            crate::normalize::normalize_language_tag(l)
+                .ok_or_else(|| ApiError::invalid(format!("unsupported language {l:?} (fa|ps|en)")))?,
+        ),
+        None => None,
+    };
+    let now_ms = unified_core::now_ms();
+    let limit = if limit == 0 { 30 } else { limit.min(100) };
+    let mut items: Vec<&Article> = db
+        .articles
+        .iter()
+        .filter(|a| a.is_public_at(now_ms) && opportunity_open(a, now_ms))
+        .filter(|a| language.is_none_or(|l| a.language == l))
+        .filter(|a| match kind.as_str() {
+            "jobs" | "job" => is_job_article(a),
+            "tenders" | "tender" => is_tender_article(a),
+            _ => is_job_article(a) || is_tender_article(a),
+        })
+        .collect();
+    sort_newest(&mut items);
+    let total = items.len();
+    items.truncate(limit);
+    Ok(json!({
+        "kind": if kind == "job" { "jobs" } else if kind == "tender" { "tenders" } else { kind.as_str() },
+        "total": total,
+        "items": items.iter().map(|a| article_json(db, a)).collect::<Vec<_>>(),
+    }))
+}
+
 /// GET /v1/home — preassembled payload (contract section sizes).
 pub fn home(db: &NewsDb, province_id: Option<&str>, language: Option<&str>) -> Value {
     home_with_topics(db, province_id, language, &[])
@@ -521,6 +617,7 @@ pub fn home_with_topics(
     topics: &[String],
 ) -> Value {
     let now_ms = unified_core::now_ms();
+    let language = language.and_then(crate::normalize::normalize_language_tag);
     let in_lang = |a: &Article| language.map(|l| a.language == l).unwrap_or(true);
     let pick = |pred: &dyn Fn(&Article) -> bool| -> Vec<&Article> {
         db.articles.iter().filter(|a| a.is_public() && in_lang(a) && pred(a)).collect()
@@ -536,7 +633,8 @@ pub fn home_with_topics(
         diverse.truncate(max);
         json!(diverse.iter().map(|a| article_json(db, a)).collect::<Vec<_>>())
     };
-    let followed: Vec<&Article> = match province_id {
+    let province_norm = province_id.map(|p| p.trim().to_ascii_lowercase());
+    let followed: Vec<&Article> = match province_norm.as_deref() {
         Some(p) => pick(&|a| a.province_id.as_deref() == Some(p)),
         None => Vec::new(),
     };
@@ -545,6 +643,10 @@ pub fn home_with_topics(
         .take(8)
         .filter(|t| !t.trim().is_empty())
         .filter_map(|topic| {
+            // Public aliases/casing (tenders -> tender, EN-style
+            // casing) normalize like every other category input;
+            // the raw topic matched no stored category before.
+            let topic = &normalize_category_id(topic);
             let items = pick(&|a| has_cat(a, topic));
             if items.iter().all(|a| !digest_eligible(a)) {
                 return None;
@@ -581,16 +683,13 @@ pub fn home_with_topics(
             a.province_id.is_some() || has_cat(a, "afghanistan") || has_cat(a, "provincial")
         }), 8),
         "followedProvincePreview": take_json(db, followed, 5),
-        "followedProvinceName": province_id.and_then(province_ref).map(|n| n.0),
+        "followedProvinceName": province_norm.as_deref().and_then(province_ref).map(|n| n.0),
         "economy": section(pick(&|a| has_cat(a, "economy")), 5),
-        // Jobs never show expired opportunities when a deadline is
-        // known (Go HomePayload jobs filter).
-        "jobs": section(pick(&|a| {
-            has_cat(a, "jobs")
-                && a.opportunity.as_ref().is_none_or(|o| {
-                    o.deadline_ms.is_none_or(|d| d >= now_ms as i64)
-                })
-        }), 5),
+        // Jobs/tenders never show expired opportunities when a
+        // deadline is known (Go HomePayload jobs filter); tenders
+        // are their own section, not folded into jobs.
+        "jobs": section(pick(&|a| is_job_article(a) && opportunity_open(a, now_ms)), 5),
+        "tenders": section(pick(&|a| is_tender_article(a) && opportunity_open(a, now_ms)), 5),
         "world": section(pick(&|a| has_cat(a, "world")), 5),
         "personalizedSections": personalized
     })
@@ -815,6 +914,26 @@ pub fn if_none_match_matches(header: Option<&str>, etag: &str) -> bool {
     }
 }
 
+/// [`server_config`] with the real open jobs/tenders counts from
+/// the store, so `features.jobs/tenders: true` (the capability)
+/// is never read as "postings exist" when none were ingested.
+pub fn server_config_for(db: &NewsDb, feed_pack_version: Option<&str>) -> Value {
+    let now_ms = unified_core::now_ms();
+    let count = |pred: &dyn Fn(&Article) -> bool| {
+        db.articles
+            .iter()
+            .filter(|a| a.is_public_at(now_ms) && opportunity_open(a, now_ms) && pred(a))
+            .count()
+    };
+    let mut config = server_config(feed_pack_version);
+    config["counts"] = json!({
+        "articles": db.articles.iter().filter(|a| a.is_public_at(now_ms)).count(),
+        "jobs": count(&is_job_article),
+        "tenders": count(&is_tender_article),
+    });
+    config
+}
+
 /// GET /v1/config shape.
 pub fn server_config(feed_pack_version: Option<&str>) -> Value {
     json!({
@@ -865,19 +984,71 @@ pub struct PushRegistration {
 
 const PUSH_PLATFORMS: &[&str] = &["ANDROID", "IOS", "WEB_PREVIEW"];
 
+/// Normalize one push topic to its stored form, or `None` when it
+/// is not a topic anyone can ever publish to. The catalogue is:
+/// `breaking`, every category id (`economy`, `jobs`, …; `tender`
+/// normalizes to the catalogue name `tenders`), and
+/// `province-{id}` for a real province. Anything else (the wave-21
+/// probe's `bogus-topic-xyz`) is refused at subscribe time instead
+/// of being stored as a subscription that silently never matches.
+pub fn normalize_push_topic(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() || t.len() > 64 {
+        return None;
+    }
+    if t == "tender" {
+        return Some("tenders".into());
+    }
+    if t == "tenders" || category_ref(&t).is_some() {
+        return Some(t);
+    }
+    if let Some(province) = t.strip_prefix("province-") {
+        if province_ref(province).is_some() {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// Validate a subscribe-time topic list strictly: every topic must
+/// be in the catalogue ([`normalize_push_topic`]), duplicates
+/// collapse, at most 32 are kept, and an empty list defaults to
+/// `breaking` (the documented default).
+pub fn validate_push_topics(topics: &[String]) -> Result<Vec<String>, String> {
+    if topics.len() > 256 {
+        return Err("too many topics (max 256)".into());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for topic in topics {
+        let Some(normalized) = normalize_push_topic(topic) else {
+            let shown: String = topic.trim().chars().take(64).collect();
+            return Err(format!(
+                "unknown push topic {shown:?} (breaking, a category id, jobs, tenders, or province-{{id}})"
+            ));
+        };
+        if !out.contains(&normalized) && out.len() < 32 {
+            out.push(normalized);
+        }
+    }
+    if out.is_empty() {
+        out.push("breaking".into());
+    }
+    Ok(out)
+}
+
+/// Lenient form for persisted rows and internal message shaping:
+/// invalid topics are dropped (a registry written before topic
+/// validation must load, minus its bogus topics, not brick).
 pub(crate) fn sanitize_topics(topics: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    // Bounded: a registration cannot mint unbounded topics.
     for topic in topics.iter().take(256) {
         if out.len() >= 32 {
             break;
         }
-        let t = topic.trim().to_lowercase();
-        let valid = !t.is_empty()
-            && t.len() <= 64
-            && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        if valid && !out.contains(&t) {
-            out.push(t);
+        if let Some(normalized) = normalize_push_topic(topic) {
+            if !out.contains(&normalized) {
+                out.push(normalized);
+            }
         }
     }
     if out.is_empty() {
@@ -943,13 +1114,23 @@ impl PushRegistry {
         if !PUSH_PLATFORMS.contains(&platform.as_str()) {
             return Err(ApiError::invalid(format!("unsupported platform {platform:?}")));
         }
-        let topics = sanitize_topics(&req.topics);
+        let topics = validate_push_topics(&req.topics).map_err(ApiError::invalid)?;
+        let language = match &req.language {
+            Some(l) if !l.trim().is_empty() => Some(
+                crate::normalize::normalize_language_tag(l)
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        ApiError::invalid(format!("unsupported language {l:?} (fa|ps|en)"))
+                    })?,
+            ),
+            _ => None,
+        };
         let token_hash = sha256_hex(token.as_bytes());
         let id = stable_id("push", &token_hash);
         if let Some(existing) = self.registrations.iter_mut().find(|r| r.id == id) {
             existing.platform = platform;
             existing.app_version = req.app_version.clone();
-            existing.language = req.language.clone();
+            existing.language = language;
             existing.topics = topics.clone();
             existing.active = true;
             existing.updated_ms = now_ms;
@@ -962,7 +1143,7 @@ impl PushRegistry {
                 token_hash,
                 platform,
                 app_version: req.app_version.clone(),
-                language: req.language.clone(),
+                language,
                 topics: topics.clone(),
                 active: true,
                 created_ms: now_ms,
@@ -987,7 +1168,8 @@ impl PushRegistry {
     pub fn audience(&self, topic: &str) -> usize {
         // Topics are stored lowercase; judge the query the same way
         // so audience("Breaking") is not silently zero (wave 12).
-        let topic = topic.trim().to_lowercase();
+        let topic = normalize_push_topic(topic)
+            .unwrap_or_else(|| topic.trim().to_ascii_lowercase());
         self.registrations
             .iter()
             .filter(|r| r.active && r.topics.iter().any(|t| *t == topic))
@@ -1021,6 +1203,68 @@ impl PushRegistry {
             reg.topics = sanitize_topics(&reg.topics);
         }
         Ok(PushRegistry { registrations })
+    }
+
+    /// Load from `path` (missing file = empty registry).
+    pub fn load_from_path(path: &std::path::Path) -> Result<PushRegistry, String> {
+        match crate::persist::read_locked(path)? {
+            Some(raw) => PushRegistry::from_json(&raw),
+            None => Ok(PushRegistry::new()),
+        }
+    }
+
+    /// Persist atomically under the file lock (unique temp +
+    /// fsync + rename; see [`crate::persist`]).
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        crate::persist::atomic_write(path, self.to_json()?.as_bytes())
+    }
+
+    /// Register and persist as one locked transaction: the lock is
+    /// held across load-modify-save, so concurrent registrations
+    /// (threads or processes) cannot lose each other's updates.
+    /// Returns the registration view; `self` is replaced with the
+    /// persisted state.
+    pub fn register_persisted(
+        &mut self,
+        path: &std::path::Path,
+        req: &PushRegisterRequest,
+        now_ms: u128,
+    ) -> Result<Value, ApiError> {
+        let _lock = crate::persist::FileLock::acquire(path)
+            .map_err(|e| ApiError { status: 500, code: "PERSIST_FAILED", message: e })?;
+        let mut registry = match crate::persist::read_unlocked(path)
+            .map_err(|e| ApiError { status: 500, code: "PERSIST_FAILED", message: e })?
+        {
+            Some(raw) => PushRegistry::from_json(&raw)
+                .map_err(|e| ApiError { status: 500, code: "PERSIST_FAILED", message: e })?,
+            None => PushRegistry::new(),
+        };
+        let view = registry.register(req, now_ms)?;
+        crate::persist::atomic_write_locked(path, registry.to_json().map_err(|e| ApiError {
+            status: 500, code: "PERSIST_FAILED", message: e,
+        })?.as_bytes())
+        .map_err(|e| ApiError { status: 500, code: "PERSIST_FAILED", message: e })?;
+        *self = registry;
+        Ok(view)
+    }
+
+    /// Unregister and persist as one locked transaction.
+    pub fn unregister_persisted(
+        &mut self,
+        path: &std::path::Path,
+        registration_id: &str,
+    ) -> Result<bool, String> {
+        let _lock = crate::persist::FileLock::acquire(path)?;
+        let mut registry = match crate::persist::read_unlocked(path)? {
+            Some(raw) => PushRegistry::from_json(&raw)?,
+            None => PushRegistry::new(),
+        };
+        let removed = registry.unregister(registration_id);
+        if removed {
+            crate::persist::atomic_write_locked(path, registry.to_json()?.as_bytes())?;
+        }
+        *self = registry;
+        Ok(removed)
     }
 }
 
@@ -1898,7 +2142,7 @@ mod tests {
             platform: Some("ANDROID".into()),
             app_version: Some("1.0".into()),
             language: Some("fa".into()),
-            topics: vec!["Breaking".into(), "province-kabul".into(), "breaking".into(), "bad topic!".into()],
+            topics: vec!["Breaking".into(), "province-kabul".into(), "breaking".into()],
         };
         let resp = reg.register(&req, 1000).unwrap();
         let id = resp["registrationId"].as_str().unwrap().to_string();
@@ -2007,7 +2251,7 @@ mod tests {
         assert_eq!(not_found["cause"]["code"], "NEWS_API_NOT_FOUND_HTTP_404");
         assert_eq!(not_found["cause"]["http_status"], 404);
         assert_eq!(not_found["outcome"], "refused");
-        assert_eq!(not_found["next_step"]["fa"], not_found["next_step"]["en"], "next step must be English-only");
+        assert!(not_found["next_step"]["fa"].is_null() && not_found["next_step"]["en"].as_str().is_some_and(|t| !t.is_empty()), "next step must be English-only");
         let invalid = find(&events, "api_search_articles");
         assert_eq!(invalid["cause"]["code"], "NEWS_API_INVALID_HTTP_400");
         let push: Vec<_> = events.iter()
@@ -2153,14 +2397,20 @@ mod tests {
     #[test]
     fn wave12_push_bounds_topics_and_registry_validation() {
         let mut reg = PushRegistry::new();
-        let many_topics: Vec<String> = (0..100).map(|i| format!("topic-{i}")).collect();
+        // 100 valid catalogue topics (categories + provinces),
+        // capped at 32 stored.
+        let mut many_topics: Vec<String> = crate::classify::category_refs()
+            .iter().map(|c| c.0.to_string()).collect();
+        many_topics.extend(crate::classify::province_refs().iter()
+            .map(|p| format!("province-{}", p.0)));
+        many_topics.extend(many_topics.clone());
         let out = reg.register(&PushRegisterRequest {
             token: "device-token-123456".into(),
             platform: Some("ANDROID".into()),
             app_version: None, language: None, topics: many_topics,
         }, 1000).unwrap();
         assert_eq!(out["topics"].as_array().unwrap().len(), 32);
-        assert_eq!(reg.audience("Topic-1"), 1);
+        assert_eq!(reg.audience("ECONOMY"), 1);
         // Oversized token / metadata refuse.
         assert!(reg.register(&PushRegisterRequest {
             token: "x".repeat(5000), platform: None,
@@ -2190,5 +2440,101 @@ mod tests {
         assert_eq!(trend["items"].as_array().unwrap().len(), 0);
         let trend = trending(&db, 48, 20, 70_000).unwrap();
         assert!(!trend["items"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wave21_push_topics_validated_and_jobs_tenders_honest() {
+        let mut reg = PushRegistry::new();
+        // Bogus topic refused, not stored (probe B4).
+        let bogus = PushRegisterRequest {
+            token: "device-token-123456".into(), platform: None, app_version: None,
+            language: Some("EN-us".into()),
+            topics: vec!["breaking".into(), "province-kabul".into(), "bogus-topic-xyz".into()],
+        };
+        let err = reg.register(&bogus, 1000).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("bogus-topic-xyz"), "{}", err.message);
+        assert_eq!(reg.len(), 0, "failed registration stored nothing");
+        // Catalogue topics pass; tender normalizes to tenders.
+        let mut ok_req = bogus.clone();
+        ok_req.topics = vec!["jobs".into(), "tender".into(), "province-herat".into()];
+        let out = reg.register(&ok_req, 1000).unwrap();
+        assert_eq!(out["topics"], json!(["jobs", "tenders", "province-herat"]));
+        assert_eq!(reg.audience("tender"), 1);
+        assert_eq!(reg.audience("province-nowhere"), 0);
+        // Unknown language refused instead of stored unmatchable.
+        let mut bad_lang = ok_req.clone();
+        bad_lang.language = Some("de".into());
+        assert!(reg.register(&bad_lang, 1000).is_err());
+        // Persisted bogus topics from before validation load dropped.
+        let legacy = r#"[{"id":"push_a","token_hash":"h","platform":"ANDROID","topics":["bogus-topic-xyz","jobs"],"active":true,"created_ms":1,"updated_ms":1}]"#;
+        let loaded = PushRegistry::from_json(legacy).unwrap();
+        assert_eq!(loaded.audience("jobs"), 1);
+        assert_eq!(loaded.audience("bogus-topic-xyz"), 0);
+
+        // Jobs/tenders: expired hidden, tender not in jobs, counts real.
+        let mut db = seeded_db();
+        let now = unified_core::now_ms();
+        let mk_opp = |db: &mut NewsDb, title: &str, url: &str, cat: &str, ty: &str, deadline: i64| {
+            db.ingest_items(vec![crate::NewsItem {
+                title: title.into(), link: url.into(),
+                summary: "Apply now for this opening in Kabul province today".into(),
+                source: "Jobs Wire".into(), category: cat.into(), fetched_ms: now,
+                guid: None, published_ms: Some(now as i64), author: None,
+                image_url: None, full_text: None, extraction_method: None,
+            }], &FeedMeta::default());
+            let a = db.articles.iter_mut().find(|a| a.original_url == url).unwrap();
+            a.category_ids = vec![cat.into()];
+            a.opportunity = Some(crate::classify::Opportunity {
+                opportunity_type: ty.into(), organization: None, location: None,
+                employment_type: None, reference_number: None,
+                deadline_ms: Some(deadline), expired: false,
+            });
+        };
+        mk_opp(&mut db, "Open job vacancy in Kabul office", "https://j.af/1", "jobs", "JOB", now as i64 + 86_400_000);
+        mk_opp(&mut db, "Expired job vacancy in Kabul office", "https://j.af/2", "jobs", "JOB", now as i64 - 86_400_000);
+        mk_opp(&mut db, "Open road tender notice for Herat", "https://j.af/3", "tender", "TENDER", now as i64 + 86_400_000);
+        let home = home(&db, None, Some("EN"));
+        let job_titles: Vec<&str> = home["jobs"].as_array().unwrap().iter()
+            .map(|a| a["title"].as_str().unwrap()).collect();
+        assert!(job_titles.iter().any(|t| t.contains("Open job")), "{job_titles:?}");
+        assert!(!job_titles.iter().any(|t| t.contains("Expired") || t.contains("tender")), "{job_titles:?}");
+        let tender_titles: Vec<&str> = home["tenders"].as_array().unwrap().iter()
+            .map(|a| a["title"].as_str().unwrap()).collect();
+        assert_eq!(tender_titles.len(), 1, "{tender_titles:?}");
+        let opps = opportunities(&db, Some("tenders"), None, 30).unwrap();
+        assert_eq!(opps["total"], 1);
+        assert_eq!(opportunities(&db, Some("jobs"), None, 30).unwrap()["total"], 1);
+        assert!(opportunities(&db, Some("bogus"), None, 30).is_err());
+        let config = server_config_for(&db, None);
+        assert_eq!(config["counts"]["jobs"], 1);
+        assert_eq!(config["counts"]["tenders"], 1);
+        // Expired flag judged at read time, not the stored false.
+        let expired = db.articles.iter().find(|a| a.original_url == "https://j.af/2").unwrap();
+        assert_eq!(article_json(&db, expired)["opportunity"]["expired"], true);
+        // A JOB filed under the tender category is a job only —
+        // never double-listed in both sections.
+        mk_opp(&mut db, "Misfiled job vacancy in Kandahar office", "https://j.af/4", "tender", "JOB", now as i64 + 86_400_000);
+        assert_eq!(opportunities(&db, Some("tenders"), None, 30).unwrap()["total"], 1);
+        assert_eq!(opportunities(&db, Some("jobs"), None, 30).unwrap()["total"], 2);
+        // Search operators normalize public aliases like the API:
+        // category:tenders / lang:dari-style tags must not match
+        // nothing silently.
+        let found = search_articles_ranked(&db, "category:tenders road", None, None, 30).unwrap();
+        assert_eq!(found["items"].as_array().unwrap().len(), 1, "{found}");
+        let found = search_articles_ranked(&db, "lang:en-US vacancy", None, None, 30).unwrap();
+        assert!(!found["items"].as_array().unwrap().is_empty(), "{found}");
+        // Home topic alias tenders -> tender section has content.
+        let home = home_with_topics(&db, Some("KABUL"), Some("en"), &["tenders".into()]);
+        assert!(home["personalizedSections"].as_array().unwrap().iter()
+            .any(|sec| sec["key"] == "tender"), "{home}");
+        // tenders alias works as a category query.
+        let page = list_articles(&db, &ArticleQuery {
+            category_id: Some("tenders".into()), language: Some("EN".into()),
+            ..Default::default()
+        }).unwrap();
+        // Both tender-category articles (the tender notice and
+        // the misfiled job) list under the category alias.
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
     }
 }

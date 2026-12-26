@@ -21,7 +21,7 @@
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::wave18::EgressPolicy;
@@ -1355,27 +1355,29 @@ pub fn resolve_and_validate(
 ) -> Result<Vec<SocketAddr>, String> {
     let host_clean = host.trim().trim_matches(['[', ']']);
     policy.check_host(host_clean)?;
-    if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    let addrs: Vec<SocketAddr> = (host_clean, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("egress DNS resolution for {host_clean} failed: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("egress DNS resolution for {host_clean}: no addresses"));
-    }
-    // Every answer must pass: a mixed public/private answer set is
-    // the classic rebinding shape and is refused whole.
-    for addr in &addrs {
-        policy.check_host(&addr.ip().to_string()).map_err(|_| {
+    // Wave 21 integration: resolution + pinning is the shared core
+    // egress implementation. It resolves exactly once, validates
+    // EVERY answer (a mixed public+denied set is refused whole,
+    // never filtered), validates IP literals instead of returning
+    // them unchecked, and returns an owned pin set — no
+    // process-global map for concurrent gateways/policies to race.
+    // The transport still dials exactly these addresses (see
+    // `tls::register_dns_pins`); removing that registry needs the
+    // dialer to take pins as a parameter and is not claimed here.
+    let policy = policy.clone();
+    let pinned = unified_core::egress::resolve_pinned(host_clean, port, |ip| {
+        policy.check_host(&ip.to_string()).is_ok()
+    })
+    .map_err(|e| {
+        if e.contains("blocked address") {
             format!(
-                "egress policy denies resolved address {} for host {host_clean} (DNS pinning)",
-                addr.ip()
+                "egress policy denies resolved address for host {host_clean} (DNS pinning): {e}"
             )
-        })?;
-    }
-    Ok(addrs)
+        } else {
+            format!("egress DNS resolution for {host_clean} failed: {e}")
+        }
+    })?;
+    Ok(pinned.addrs)
 }
 
 /// SSE frame for one operator event (wave-18 event ring row).

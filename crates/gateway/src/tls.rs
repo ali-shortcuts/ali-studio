@@ -849,9 +849,7 @@ fn parse_url(url: &str, scheme: &str, default_port: u16) -> Result<(String, u16,
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         let end = stripped.find(']').ok_or("invalid IPv6 host in URL")?;
         let host = &stripped[..end];
-        if host.is_empty()
-            || !host.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
-        {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
             return Err("invalid IPv6 host in URL".into());
         }
         let port = match &stripped[end + 1..] {
@@ -2911,7 +2909,7 @@ async fn https_stream_http11(
             .ok_or_else(|| {
                 OutboundFailure::Fatal(format!(
                     "malformed HTTP response from {label}: {}",
-                    &status_line[..status_line.len().min(120)]
+                    status_line.chars().take(120).collect::<String>()
                 ))
             })?;
         if (100..200).contains(&status) && status != 101 {
@@ -3050,7 +3048,7 @@ fn parse_http_response_bytes(raw: &[u8]) -> Result<HttpResponse, String> {
             .nth(1)
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| {
-                format!("malformed HTTP response: {}", &head[..head.len().min(120)])
+                format!("malformed HTTP response: {}", head.chars().take(120).collect::<String>())
             })?;
         if (100..200).contains(&status) && status != 101 && !payload.is_empty() {
             raw = payload;
@@ -3970,6 +3968,16 @@ mod tests {
         vec!["localhost".into(), "127.0.0.1".into()]
     }
 
+    #[test]
+    fn malformed_multibyte_head_errors_instead_of_panicking() {
+        // Regression: the error preview sliced the head at byte 120,
+        // inside a multibyte character of a hostile/broken upstream
+        // response, panicking instead of returning the error.
+        let raw = format!("{} rest\r\n\r\n", "\u{62e}".repeat(100));
+        let err = parse_http_response_bytes(raw.as_bytes()).unwrap_err();
+        assert!(err.contains("malformed HTTP response"), "{err}");
+    }
+
     /// Spawn a one-shot TLS server that replies with a fixed JSON body.
     fn spawn_tls_server(config: Arc<ServerConfig>) -> u16 {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -4060,6 +4068,18 @@ mod tests {
         );
         assert!(parse_https_url("http://example.com").is_err());
         assert!(parse_https_url("https://user:pass@example.com").is_err());
+        // Bracketed hosts must be real IPv6 addresses, not hex/colon
+        // soup that only fails later at connect/SNI time.
+        for bad in [
+            "https://[12345::]/", "https://[1::2::3]/",
+            "https://[::ffff:999.1.1.1]/", "https://[:::]/",
+        ] {
+            assert!(parse_https_url(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse_https_url("https://[::ffff:127.0.0.1]/").unwrap().0,
+            "::ffff:127.0.0.1"
+        );
     }
 
     #[test]

@@ -606,6 +606,27 @@ pub struct ResumeReport {
 /// Normalize a loaded DAG for resumption: skip `Done`, requeue
 /// `Running` -> `Pending` (clearing any partial result).
 pub fn resume_dag(dag: &mut Dag) -> ResumeReport {
+    // Normalize `order` first: deduplicate it and append any task it
+    // forgot (sorted by id, matching `Checkpoint::from_parts`, which
+    // preserves such tasks). Without this a forgotten Running task
+    // was never requeued and stayed invisible to `remaining`, and a
+    // duplicated id was reported in two buckets at once.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut order: Vec<String> = dag
+        .order
+        .iter()
+        .filter(|id| dag.tasks.contains_key(id.as_str()) && seen.insert((*id).clone()))
+        .cloned()
+        .collect();
+    let mut forgotten: Vec<String> = dag
+        .tasks
+        .keys()
+        .filter(|id| !seen.contains(id.as_str()))
+        .cloned()
+        .collect();
+    forgotten.sort();
+    order.extend(forgotten);
+    dag.order = order;
     let mut report = ResumeReport::default();
     for id in dag.order.clone() {
         let Some(task) = dag.tasks.get_mut(&id) else { continue };
@@ -797,12 +818,72 @@ impl EventLog {
             .map_err(|e| format!("serialize event: {e}"))?;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.path)
             .map_err(|e| format!("open event log {}: {e}", self.path.display()))?;
+        // Repair a non-newline-terminated tail before appending, or
+        // the new JSON glues onto it and the whole log reads as
+        // corrupt forever. A tail that parses as a complete event
+        // (crash between write and newline) is kept and separated; a
+        // torn tail was never acknowledged (append fsyncs before
+        // returning Ok), so it is truncated away.
+        let mut prefix = "";
+        let len = f
+            .metadata()
+            .map_err(|e| format!("stat event log {}: {e}", self.path.display()))?
+            .len();
+        if len > 0 {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut last = [0u8; 1];
+            f.seek(SeekFrom::Start(len - 1))
+                .and_then(|_| f.read_exact(&mut last))
+                .map_err(|e| format!("read event log tail {}: {e}", self.path.display()))?;
+            if last[0] != b'\n' {
+                // Find the start of the final line, scanning back.
+                let mut tail_start = 0u64;
+                let mut end = len;
+                'scan: while end > 0 {
+                    let start = end.saturating_sub(64 * 1024);
+                    let mut buf = vec![0u8; (end - start) as usize];
+                    f.seek(SeekFrom::Start(start))
+                        .and_then(|_| f.read_exact(&mut buf))
+                        .map_err(|e| {
+                            format!("read event log tail {}: {e}", self.path.display())
+                        })?;
+                    if let Some(pos) = buf.iter().rposition(|b| *b == b'\n') {
+                        tail_start = start + pos as u64 + 1;
+                        break 'scan;
+                    }
+                    end = start;
+                }
+                if len - tail_start > MAX_EVENT_LOG_FILE_BYTES {
+                    // A single line past the read cap can never be
+                    // read back; it was never acknowledged either.
+                    f.set_len(tail_start).map_err(|e| {
+                        format!("truncate torn event log tail {}: {e}", self.path.display())
+                    })?;
+                } else {
+                let mut tail = vec![0u8; (len - tail_start) as usize];
+                f.seek(SeekFrom::Start(tail_start))
+                    .and_then(|_| f.read_exact(&mut tail))
+                    .map_err(|e| format!("read event log tail {}: {e}", self.path.display()))?;
+                let tail_is_event = std::str::from_utf8(&tail)
+                    .map(|s| serde_json::from_str::<Event>(s.trim()).is_ok())
+                    .unwrap_or(false);
+                if tail_is_event {
+                    prefix = "\n";
+                } else {
+                    f.set_len(tail_start).map_err(|e| {
+                        format!("truncate torn event log tail {}: {e}", self.path.display())
+                    })?;
+                }
+                }
+            }
+        }
         // One write_all of the whole line, fsynced: an acknowledged
         // event must survive the crash it may be recording.
-        f.write_all(format!("{line}\n").as_bytes())
+        f.write_all(format!("{prefix}{line}\n").as_bytes())
             .and_then(|()| f.sync_data())
             .map_err(|e| format!("append event log {}: {e}", self.path.display()))
     }
@@ -860,6 +941,80 @@ impl EventLog {
         Ok(events)
     }
 
+    /// Streaming tail read for compaction: `(total_events, newest
+    /// keep_last events)`. No total-size cap (that is the point), but
+    /// each single line is capped at the read cap so a hostile file
+    /// cannot force an unbounded allocation. A missing file is empty.
+    fn read_tail(&self, keep_last: usize) -> Result<(usize, Vec<Event>), String> {
+        use std::io::{BufRead as _, Read as _};
+        let file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+            Err(e) => return Err(format!("read event log {}: {e}", self.path.display())),
+        };
+        let mut reader = std::io::BufReader::new(file);
+        let mut total = 0usize;
+        let mut kept: std::collections::VecDeque<Event> = std::collections::VecDeque::new();
+        let mut line_no = 0usize;
+        // A malformed line is only forgiven if it turns out to be the
+        // torn final line (no trailing newline, nothing after it).
+        let mut pending_bad: Option<(usize, String)> = None;
+        loop {
+            let mut buf: Vec<u8> = Vec::new();
+            let n = reader
+                .by_ref()
+                .take(MAX_EVENT_LOG_FILE_BYTES + 2)
+                .read_until(b'\n', &mut buf)
+                .map_err(|e| format!("read event log {}: {e}", self.path.display()))?;
+            if n == 0 {
+                break;
+            }
+            line_no += 1;
+            if buf.len() as u64 > MAX_EVENT_LOG_FILE_BYTES + 1 {
+                return Err(format!(
+                    "corrupt event log {}: line {line_no} exceeds the {} byte line cap",
+                    self.path.display(),
+                    MAX_EVENT_LOG_FILE_BYTES
+                ));
+            }
+            if let Some((bad_line, msg)) = pending_bad.take() {
+                return Err(format!(
+                    "corrupt event log {}: line {bad_line} is malformed: {msg}",
+                    self.path.display()
+                ));
+            }
+            let has_newline = buf.last() == Some(&b'\n');
+            let text = String::from_utf8_lossy(&buf);
+            let line = text.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Event>(line) {
+                Ok(event) => {
+                    total += 1;
+                    if keep_last > 0 {
+                        if kept.len() == keep_last {
+                            kept.pop_front();
+                        }
+                        kept.push_back(event);
+                    }
+                }
+                Err(e) => {
+                    if has_newline {
+                        return Err(format!(
+                            "corrupt event log {}: line {line_no} is malformed: {e}",
+                            self.path.display()
+                        ));
+                    }
+                    pending_bad = Some((line_no, e.to_string()));
+                }
+            }
+        }
+        // pending_bad at EOF without a newline is the torn final
+        // line: tolerated, exactly as in read_all.
+        Ok((total, kept.into_iter().collect()))
+    }
+
     /// Explicit compaction: keep only the newest `keep_last` events.
     /// This is the one operation that rewrites the log; it does so
     /// atomically and leaves a `log_compacted` marker as the first line
@@ -868,18 +1023,30 @@ impl EventLog {
     pub fn compact(&self, keep_last: usize) -> Result<usize, String> {
         let lock = path_lock(&self.path);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        let events = self.read_all()?;
-        if events.len() <= keep_last {
+        // Stream the log instead of `read_all`: read_all refuses
+        // files over MAX_EVENT_LOG_FILE_BYTES and tells the caller
+        // to compact, so compacting through it was a dead end for
+        // exactly the logs that need it most. Only the newest
+        // `keep_last` events are held in memory; corruption rules
+        // match read_all (only a torn final line is tolerated).
+        let (total, kept) = match self.read_tail(keep_last) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.record_failure("checkpoint-event-log", &msg);
+                return Err(msg);
+            }
+        };
+        if total <= keep_last {
             return Ok(0);
         }
-        let pruned = events.len() - keep_last;
+        let pruned = total - keep_last;
         let marker = Event::new(
             "log_compacted",
             None,
             &format!("pruned {pruned} oldest events, kept {keep_last}"),
         );
         let mut out = String::new();
-        for e in std::iter::once(&marker).chain(events[pruned..].iter()) {
+        for e in std::iter::once(&marker).chain(kept.iter()) {
             out.push_str(&serde_json::to_string(e).map_err(|e| format!("serialize event: {e}"))?);
             out.push('\n');
         }
@@ -1110,12 +1277,24 @@ pub fn remaining(dag: &Dag) -> Vec<String> {
         .map(|t| t.id.as_str())
         .collect();
     let mut seen = HashSet::new();
-    dag.order
+    let mut out: Vec<String> = dag
+        .order
         .iter()
         .filter(|id| seen.insert(id.as_str()) && dag.tasks.contains_key(id.as_str()))
         .filter(|id| !terminal.contains(id.as_str()))
         .cloned()
-        .collect()
+        .collect();
+    // Tasks `order` forgot still need to run; hiding them would let
+    // a caller conclude the DAG is finished while work remains.
+    let mut forgotten: Vec<String> = dag
+        .tasks
+        .keys()
+        .filter(|id| !seen.contains(id.as_str()) && !terminal.contains(id.as_str()))
+        .cloned()
+        .collect();
+    forgotten.sort();
+    out.extend(forgotten);
+    out
 }
 
 // ---------------------------------------------------------------------------

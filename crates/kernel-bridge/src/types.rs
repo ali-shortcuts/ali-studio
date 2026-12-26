@@ -22,9 +22,17 @@ impl SectionId {
         &self.0
     }
     pub fn is_valid(&self) -> bool {
-        !self.0.is_empty()
-            && self.0.len() <= 64
-            && self.0.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        // Same segment rule as capabilities, so `section.<id>` is
+        // always a valid capability: start/end alphanumeric, so "-",
+        // "_" and "-media" are not section ids.
+        let bytes = self.0.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 64
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
     }
 }
 impl From<&str> for SectionId {

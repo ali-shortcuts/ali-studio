@@ -195,6 +195,71 @@ impl StudioProject {
     }
 }
 
+/// Scale every scene proportionally so the project totals exactly
+/// `target_secs` (wave 21: a requested duration is honoured, not
+/// merely warned about). Narration text is never truncated; the
+/// renderer time-compresses speech to the fitted scene timing when
+/// a target is set. Returns the applied scale factor, or `None`
+/// when the target is not finite/positive or the project is empty.
+/// Transitions are clamped below their (possibly shrunk) scene.
+fn card_secs(id: &str, target_secs: f64) -> f64 {
+    if id == "intro" {
+        (target_secs * 0.08).clamp(0.8, 1.2)
+    } else {
+        (target_secs * 0.04).clamp(0.4, 0.8)
+    }
+}
+
+pub fn fit_project_to_duration(project: &mut StudioProject, target_secs: f64) -> Option<f64> {
+    let total = project.total_duration_secs();
+    if !target_secs.is_finite() || target_secs <= 0.0 || total <= 0.0
+        || project.scenes.is_empty()
+    {
+        return None;
+    }
+    let scale = target_secs / total;
+    // Title cards keep a readable minimum instead of scaling to a
+    // fraction of a second (a spoken title cannot fit 0.6s, and
+    // stretching it back is exactly how a fitted 15s render used
+    // to come out at 16.7s). Narration scenes share the rest
+    // proportionally; a silent outro card stays short.
+    let is_card = |id: &str| id == "intro" || id == "outro";
+    let card_total: f64 = project.scenes.iter()
+        .filter(|s| is_card(&s.id))
+        .map(|s| card_secs(&s.id, target_secs))
+        .sum();
+    let body_total: f64 = project.scenes.iter()
+        .filter(|s| !is_card(&s.id))
+        .map(|s| s.duration_secs)
+        .sum();
+    let body_scale = if body_total > 0.0 && target_secs > card_total {
+        (target_secs - card_total) / body_total
+    } else {
+        scale
+    };
+    for scene in &mut project.scenes {
+        scene.duration_secs = if is_card(&scene.id) && body_total > 0.0
+            && target_secs > card_total
+        {
+            card_secs(&scene.id, target_secs)
+        } else {
+            scene.duration_secs * body_scale
+        };
+        if scene.transition_in.duration_secs >= scene.duration_secs {
+            scene.transition_in.duration_secs = scene.duration_secs * 0.45;
+        }
+    }
+    // Absorb float residue into the last scene: exact total.
+    let residue = target_secs - project.total_duration_secs();
+    if let Some(last) = project.scenes.last_mut() {
+        last.duration_secs += residue;
+        if last.transition_in.duration_secs >= last.duration_secs {
+            last.transition_in.duration_secs = last.duration_secs * 0.45;
+        }
+    }
+    Some(scale)
+}
+
 pub fn is_hex_color(hex: &str) -> bool {
     hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }

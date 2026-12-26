@@ -34,46 +34,103 @@ pub struct Cue {
 }
 
 fn parse_timestamp(s: &str) -> Option<f64> {
-    // "00:01:02,500" / "00:01:02.500" / "01:02.500" / "62.5"
+    // "00:01:02,500" / "00:01:02.500" / "01:02.500" / "62.5".
+    // Strict clock fields: digits only (no sign, exponent, inf/NaN),
+    // seconds < 60, and minutes < 60 when an hour field is present
+    // (WebVTT allows minutes past 59 in the mm:ss form).
     let s = s.trim().replace(',', ".");
+    if s.is_empty()
+        || !s.chars().all(|c| c.is_ascii_digit() || c == ':' || c == '.')
+    {
+        return None;
+    }
     let parts: Vec<&str> = s.split(':').collect();
+    let int_part = |p: &str| -> Option<f64> {
+        if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+            None
+        } else {
+            p.parse().ok()
+        }
+    };
+    let sec_part = |p: &str| -> Option<f64> {
+        if !p.chars().next().is_some_and(|c| c.is_ascii_digit())
+            || p.matches('.').count() > 1
+        {
+            return None;
+        }
+        p.parse::<f64>().ok().filter(|v| v.is_finite() && *v < 60.0)
+    };
     match parts.len() {
-        1 => s.parse().ok(),
-        2 => Some(parts[0].parse::<f64>().ok()? * 60.0 + parts[1].parse::<f64>().ok()?),
-        3 => Some(
-            parts[0].parse::<f64>().ok()? * 3600.0
-                + parts[1].parse::<f64>().ok()? * 60.0
-                + parts[2].parse::<f64>().ok()?,
-        ),
+        1 => {
+            let v: f64 = s.parse().ok()?;
+            v.is_finite().then_some(v)
+        }
+        2 => Some(int_part(parts[0])? * 60.0 + sec_part(parts[1])?),
+        3 => {
+            let m = int_part(parts[1])?;
+            if m >= 60.0 {
+                return None;
+            }
+            Some(int_part(parts[0])? * 3600.0 + m * 60.0 + sec_part(parts[2])?)
+        }
         _ => None,
     }
+}
+
+fn parse_timing_line(line: &str) -> Option<(f64, f64)> {
+    let mut it = line.split("-->");
+    let start = it.next().and_then(parse_timestamp)?;
+    let end = it
+        .next()
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(parse_timestamp)?;
+    Some((start, end))
 }
 
 /// Parse SRT or WebVTT text into cues. Index/header lines and VTT
 /// cue settings are tolerated; timing lines are the anchor.
 pub fn parse_srt(text: &str) -> Vec<Cue> {
+    let lines: Vec<&str> = text.lines().collect();
     let mut cues = Vec::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        let line = line.trim();
-        if !line.contains("-->") {
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        // WebVTT metadata blocks are not cues, even when a comment
+        // line inside one happens to look like a timing line.
+        if line == "STYLE"
+            || line == "REGION"
+            || line == "NOTE"
+            || line.starts_with("NOTE ")
+            || line.starts_with("NOTE\t")
+        {
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                i += 1;
+            }
             continue;
         }
-        let mut it = line.split("-->");
-        let (Some(start), Some(end)) = (
-            it.next().and_then(parse_timestamp),
-            it.next()
-                .and_then(|s| s.split_whitespace().next())
-                .and_then(parse_timestamp),
-        ) else {
+        let Some((start, end)) = parse_timing_line(line) else {
+            i += 1;
             continue;
         };
+        i += 1;
         let mut body: Vec<String> = Vec::new();
-        while let Some(next) = lines.peek() {
-            if next.trim().is_empty() {
+        while i < lines.len() {
+            let next = lines[i].trim();
+            if next.is_empty() {
                 break;
             }
-            body.push(lines.next().unwrap().trim().to_string());
+            // A missing blank line between cues must not swallow the
+            // next cue (its index and/or timing line) into this body.
+            if parse_timing_line(next).is_some() {
+                break;
+            }
+            if next.parse::<u32>().is_ok()
+                && lines.get(i + 1).is_some_and(|l| parse_timing_line(l.trim()).is_some())
+            {
+                break;
+            }
+            body.push(next.to_string());
+            i += 1;
         }
         let text = body.join("\n").trim().to_string();
         if !text.is_empty() && end > start {
@@ -98,7 +155,7 @@ fn cue_from_json(v: &Value) -> Option<Cue> {
         .or_else(|| v.get("end_s"))
         .and_then(Value::as_f64)
         .or_else(|| v.get("end_ms").and_then(Value::as_f64).map(|ms| ms / 1000.0))?;
-    if end > start {
+    if start.is_finite() && end.is_finite() && start >= 0.0 && end > start {
         Some(Cue { start, end, text })
     } else {
         None
@@ -108,10 +165,19 @@ fn cue_from_json(v: &Value) -> Option<Cue> {
 /// Group word timings into display cues: break on a >0.6 s gap,
 /// 42 chars, or 4 s of speech — whichever comes first.
 fn cues_from_words(words: &[Value]) -> Vec<Cue> {
+    let mut words: Vec<Cue> = words.iter().filter_map(cue_from_json).collect();
+    // ASR word lists are normally chronological, but an out-of-order
+    // or overlapping word must not merge into a cue whose end moves
+    // backwards past its start.
+    words.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.end.partial_cmp(&b.end).unwrap_or(std::cmp::Ordering::Equal))
+    });
     let mut cues = Vec::new();
     let mut cur: Option<Cue> = None;
-    for w in words {
-        let Some(word) = cue_from_json(w) else { continue };
+    for word in words {
         match cur.as_mut() {
             None => cur = Some(word),
             Some(c) => {
@@ -124,7 +190,7 @@ fn cues_from_words(words: &[Value]) -> Vec<Cue> {
                 } else {
                     c.text.push(' ');
                     c.text.push_str(&word.text);
-                    c.end = word.end;
+                    c.end = c.end.max(word.end);
                 }
             }
         }
@@ -137,7 +203,10 @@ fn cues_from_words(words: &[Value]) -> Vec<Cue> {
 
 pub(crate) fn collect_cues(args: &Value) -> Result<(Vec<Cue>, &'static str), Value> {
     for key in ["cues", "segments"] {
-        if let Some(arr) = args.get(key).and_then(Value::as_array) {
+        if let Some(v) = args.get(key) {
+            let Some(arr) = v.as_array() else {
+                return Err(err("input", format!("{key} must be an array of cues")));
+            };
             let cues: Vec<Cue> = arr.iter().filter_map(cue_from_json).collect();
             if cues.is_empty() {
                 return Err(err("input", format!("{key} given but no valid cue (need start/end/text with end>start)")));
@@ -145,7 +214,10 @@ pub(crate) fn collect_cues(args: &Value) -> Result<(Vec<Cue>, &'static str), Val
             return Ok((cues, if key == "cues" { "cues" } else { "segments" }));
         }
     }
-    if let Some(arr) = args.get("words").and_then(Value::as_array) {
+    if let Some(v) = args.get("words") {
+        let Some(arr) = v.as_array() else {
+            return Err(err("input", "words must be an array of word timings"));
+        };
         let cues = cues_from_words(arr);
         if cues.is_empty() {
             return Err(err("input", "words given but no valid word timing"));
@@ -226,10 +298,43 @@ fn ass_color(hex: &str, alpha: u8) -> Option<String> {
 }
 
 fn ass_escape(text: &str) -> String {
-    text.replace('\\', "\\\\")
+    // Normalise CR/CRLF to line breaks first: a raw CR inside a
+    // Dialogue line can be read as a line break by ASS parsers and
+    // would let cue text inject whole extra Dialogue lines. Other
+    // control characters are not displayable; they become spaces.
+    let normalised = text.replace("\r\n", "\n").replace('\r', "\n");
+    normalised
+        .replace('\\', "\\\\")
         .replace('{', "\\{")
         .replace('}', "\\}")
+        .chars()
+        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+        .collect::<String>()
         .replace('\n', "\\N")
+}
+
+/// ASS colour field (`&HAABBGGRR`): keep only the characters that
+/// can legally appear, so a hand-built style cannot inject fields.
+fn ass_colour_field(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '&')
+        .collect();
+    if cleaned.is_empty() {
+        "&H00FFFFFF".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// One-line ASS field (font name, title): commas separate Style
+/// fields and newlines separate records, so neither may survive.
+fn ass_one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == ',' || c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 pub struct AssStyle {
@@ -264,23 +369,34 @@ impl Default for AssStyle {
 pub fn generate_ass(cues: &[Cue], style: &AssStyle, title: &str) -> String {
     let mut out = String::new();
     out.push_str("[Script Info]\n");
-    out.push_str(&format!("Title: {}\n", title.replace(['\n', '\r'], " ")));
+    out.push_str(&format!("Title: {}\n", ass_one_line(title)));
     out.push_str("ScriptType: v4.00+\nWrapStyle: 0\nScaledBorderAndShadow: yes\n");
-    out.push_str(&format!("PlayResX: {}\nPlayResY: {}\n\n", style.play_res_x, style.play_res_y));
+    out.push_str(&format!(
+        "PlayResX: {}\nPlayResY: {}\n\n",
+        style.play_res_x.clamp(1, 16384),
+        style.play_res_y.clamp(1, 16384)
+    ));
     out.push_str("[V4+ Styles]\n");
     out.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
     out.push_str(&format!(
         "Style: Default,{},{},{},{},{},&H64000000,{},0,0,0,100,100,0,0,1,2,1,{},{},{},{},1\n\n",
-        style.font.replace(',', " "),
-        style.font_size,
-        style.primary,
-        style.primary,
-        style.outline_color,
+        {
+            let f = ass_one_line(&style.font);
+            if f.is_empty() { "DejaVu Sans".to_string() } else { f }
+        },
+        if style.font_size.is_finite() {
+            style.font_size.clamp(1.0, 1000.0)
+        } else {
+            28.0
+        },
+        ass_colour_field(&style.primary),
+        ass_colour_field(&style.primary),
+        ass_colour_field(&style.outline_color),
         if style.bold { -1 } else { 0 },
-        style.alignment,
+        style.alignment.clamp(1, 9),
         24,
         24,
-        style.margin_v,
+        style.margin_v.clamp(0, 10000),
     ));
     out.push_str("[Events]\n");
     out.push_str("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
@@ -306,7 +422,11 @@ fn style_from_args(args: &Value, width: Option<i64>, height: Option<i64>) -> Res
         }
     }
     if let Some(f) = arg_str(args, &["font", "font_name"]) {
-        st.font = f.to_string();
+        let f = ass_one_line(f);
+        if f.is_empty() {
+            return Err(err("input", "font must not be empty"));
+        }
+        st.font = f;
     }
     if let Some(v) = arg_f64(args, &["font_size", "size"]) {
         if !(8.0..=120.0).contains(&v) {
@@ -334,6 +454,9 @@ fn style_from_args(args: &Value, width: Option<i64>, height: Option<i64>) -> Res
         };
     }
     if let Some(v) = arg_f64(args, &["margin_v"]) {
+        if !(0.0..=10000.0).contains(&v) {
+            return Err(err("input", "margin_v out of range 0..10000"));
+        }
         st.margin_v = v as i64;
     }
     Ok(st)
@@ -374,9 +497,24 @@ pub fn caption(args: &Value) -> NResult {
             }
         }
     }
+    let lang = arg_str(args, &["language", "lang"]);
+    if let Some(lang) = lang {
+        if lang.is_empty()
+            || lang.len() > 16
+            || !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(err("input", format!("invalid language tag '{lang}'")));
+        }
+    }
+    let lang_primary = lang
+        .unwrap_or("")
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let rtl = cues.iter().any(|c| is_rtl_text(&c.text))
         || matches!(
-            arg_str(args, &["language", "lang"]).unwrap_or(""),
+            lang_primary.as_str(),
             "fa" | "ps" | "ar" | "ur" | "he" | "per" | "pus" | "ara"
         );
 
