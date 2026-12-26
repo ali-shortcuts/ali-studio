@@ -185,8 +185,8 @@ fn dedupe_signals(signals: &[Signal]) -> Vec<Signal> {
 
 /// Compute the report as mr-scanner's ConfidenceEngineV3 does, with the
 /// wave-11 per-plugin dedupe documented at the top of this module.
-pub fn compute(signals: &[Signal]) -> ConfidenceReport {
-    let signals = &dedupe_signals(signals);
+pub fn compute(all_signals: &[Signal]) -> ConfidenceReport {
+    let signals = &dedupe_signals(all_signals);
     let log_odds: f64 = signals.iter().map(|s| s.signed_weight()).sum();
     let raw = 1.0 / (1.0 + (-log_odds).exp());
     let confidence = raw.clamp(0.05, 0.95);
@@ -209,7 +209,11 @@ pub fn compute(signals: &[Signal]) -> ConfidenceReport {
         (false, false) => Verdict::WeakSignalOnly,
     };
     let active: Vec<Signal> = signals.to_vec();
-    let explanation = explain(verdict, &active, confidence);
+    // Wave 21: the explanation is built from ALL input signals, so
+    // abstentions (a section that ran but could not vote, e.g. TLS
+    // refused) are named with their reason instead of vanishing
+    // into a cryptic "top=[]".
+    let explanation = explain_all(verdict, &active, all_signals, confidence, log_odds);
     ConfidenceReport {
         confidence,
         log_odds,
@@ -219,43 +223,94 @@ pub fn compute(signals: &[Signal]) -> ConfidenceReport {
     }
 }
 
-/// Same explanation shape as mr-scanner's EvidenceExplainer.
+/// Plain-English explanation (wave 21). The old mr-scanner shape
+/// (`verdict=... DEF xS0/R0 top=[]`) told a reader nothing: which
+/// checks voted, how strongly, why others abstained, and what the
+/// verdict means are all spelled out now. Kept as a public wrapper
+/// over the contributing signals only.
 pub fn explain(verdict: Verdict, signals: &[Signal], confidence: f64) -> String {
-    if signals.is_empty() {
-        return format!("verdict={} conf={:.2} top=[]", verdict.label(), confidence);
+    let log_odds: f64 = signals.iter().map(|s| s.signed_weight()).sum();
+    explain_all(verdict, signals, signals, confidence, log_odds)
+}
+
+fn verdict_meaning(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::ConfirmedCandidate => {
+            "decisive evidence supports the candidate finding (one DEFINITIVE signal, or at least two independent STRONG signals, on the supporting side)"
+        }
+        Verdict::ConfirmedNotVulnerable => {
+            "decisive evidence refutes the candidate finding (one DEFINITIVE signal, or at least two independent STRONG signals, on the refuting side)"
+        }
+        Verdict::WeakSignalOnly => {
+            "no decisive evidence either way (decisive means one DEFINITIVE signal or two independent STRONG signals on one side); treat this as unproven, not as safe or vulnerable"
+        }
     }
-    let mut top: Vec<&Signal> = signals.iter().collect();
-    top.sort_by(|a, b| {
-        b.evidence_class
-            .log_odds_weight()
-            .partial_cmp(&a.evidence_class.log_odds_weight())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let top_str = top
-        .iter()
-        .take(5)
-        .map(|s| {
-            let short = s.plugin_id.rsplit('.').next().unwrap_or(&s.plugin_id);
-            format!("{}:{}/{}", short, s.polarity.label(), s.evidence_class.label())
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let count = |class: EvidenceClass, polarity: SignalPolarity| {
-        signals
-            .iter()
-            .filter(|s| s.evidence_class == class && s.polarity == polarity)
-            .count()
-    };
-    format!(
-        "verdict={} conf={:.2} DEF xS{}/R{} STR xS{}/R{} top=[{}]",
+}
+
+fn explain_all(
+    verdict: Verdict,
+    active: &[Signal],
+    all: &[Signal],
+    confidence: f64,
+    log_odds: f64,
+) -> String {
+    let mut out = format!(
+        "verdict {} with confidence {:.2} (log-odds {:+.2}; 0.50 would mean no evidence,          and confidence is clamped to 0.05..=0.95 so it never claims certainty): {}",
         verdict.label(),
         confidence,
-        count(EvidenceClass::Definitive, SignalPolarity::Supports),
-        count(EvidenceClass::Definitive, SignalPolarity::Refutes),
-        count(EvidenceClass::Strong, SignalPolarity::Supports),
-        count(EvidenceClass::Strong, SignalPolarity::Refutes),
-        top_str
-    )
+        log_odds,
+        verdict_meaning(verdict)
+    );
+    if active.is_empty() {
+        out.push_str(". No check cast a vote");
+    } else {
+        let votes: Vec<String> = active
+            .iter()
+            .map(|s| {
+                let direction = match s.polarity {
+                    SignalPolarity::Supports => "supports",
+                    SignalPolarity::Refutes => "refutes",
+                    SignalPolarity::Abstain => "abstains",
+                };
+                let reason = s
+                    .reason
+                    .as_deref()
+                    .map(|r| format!(" — {r}"))
+                    .unwrap_or_default();
+                format!(
+                    "{} {} ({}, {:+.1}){}",
+                    s.plugin_id,
+                    direction,
+                    s.evidence_class.label(),
+                    s.signed_weight(),
+                    reason
+                )
+            })
+            .collect();
+        out.push_str(&format!(". Votes: {}", votes.join("; ")));
+    }
+    let abstentions: Vec<String> = all
+        .iter()
+        .filter(|s| s.polarity == SignalPolarity::Abstain)
+        .map(|s| {
+            let reason = s
+                .reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            format!("{}{}", s.plugin_id, reason)
+        })
+        .collect();
+    if !abstentions.is_empty() {
+        out.push_str(&format!(
+            ". Abstained (ran but could not vote, counted as no evidence either way): {}",
+            abstentions.join("; ")
+        ));
+    }
+    out.push_str(
+        ". Weights: DEFINITIVE 3.0, STRONG 1.5, MODERATE 0.7, WEAK 0.3; repeated signals          from the same plugin count once, so corroboration must come from independent checks",
+    );
+    out
 }
 
 #[cfg(test)]
@@ -280,6 +335,30 @@ mod tests {
         let r = compute(&[sig(SignalPolarity::Abstain, EvidenceClass::Definitive)]);
         assert_eq!(r.verdict, Verdict::WeakSignalOnly);
         assert!(r.contributing_signals.is_empty());
+    }
+
+    #[test]
+    fn wave21_explanation_names_votes_abstentions_and_meaning() {
+        // Refused TLS + abstaining HTTP: no votes, but the reader
+        // must see WHY, not "top=[]".
+        let r = compute(&[
+            Signal::abstain("plugin.host.snisan", EvidenceClass::Definitive,
+                "connect 127.0.0.1:443: Connection refused"),
+            Signal::abstain("securityheader", EvidenceClass::Weak,
+                "no HTTP response (connection refused)"),
+        ]);
+        assert_eq!(r.verdict, Verdict::WeakSignalOnly);
+        for needle in ["WEAK_SIGNAL_ONLY", "No check cast a vote", "Abstained",
+                       "plugin.host.snisan", "Connection refused", "unproven"] {
+            assert!(r.explanation.contains(needle), "missing {needle}: {}", r.explanation);
+        }
+        assert!(!r.explanation.contains("top=[]"), "{}", r.explanation);
+        // A real vote is named with direction, class, weight, reason.
+        let r = compute(&[Signal::new("plugin.host.snisan",
+            SignalPolarity::Supports, EvidenceClass::Definitive, "SAN mismatch")]);
+        for needle in ["CONFIRMED_CANDIDATE", "supports (DEFINITIVE, +3.0)", "SAN mismatch"] {
+            assert!(r.explanation.contains(needle), "missing {needle}: {}", r.explanation);
+        }
     }
 
     #[test]

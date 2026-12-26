@@ -22,12 +22,25 @@ pub const TOKEN_ENV: &str = "UNIFIED_TELEGRAM_BOT_TOKEN";
 pub struct BotToken(String);
 
 impl BotToken {
-    /// Wrap a token obtained from secure config. Rejects empty or
-    /// whitespace-bearing values (a pasted token with a newline is a
-    /// config error, not something to silently trim into a credential).
+    /// Wrap a token obtained from secure config. Only the real
+    /// BotFather shape is accepted — `<digits>:<20+ token chars>` —
+    /// so a malformed or crafted value can never inject path
+    /// segments, a query string or headers into the request line
+    /// the token is embedded in.
     pub fn new(raw: impl Into<String>) -> Result<BotToken, String> {
         let raw = raw.into();
-        if raw.is_empty() || raw.chars().any(char::is_whitespace) || !raw.contains(':') {
+        let valid = match raw.split_once(':') {
+            Some((id, secret)) => {
+                id.len() >= 5
+                    && id.chars().all(|c| c.is_ascii_digit())
+                    && secret.chars().count() >= 20
+                    && secret
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            }
+            None => false,
+        };
+        if !valid {
             return Err("bot token is missing or malformed".to_string());
         }
         Ok(BotToken(raw))
@@ -74,34 +87,129 @@ impl std::fmt::Display for BotToken {
 /// Scrub anything that looks like a bot token (`<digits>:<35 chars>`)
 /// out of arbitrary text before it reaches a log or monitor event.
 pub fn redact_token_like(text: &str) -> String {
+    // Single left-to-right scan. (The previous version rescanned the
+    // digit run from every position: quadratic on a long digit string
+    // in an attacker-controlled title/note.)
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < bytes.len() {
-        // Candidate: 5+ digits, ':', then 20+ token chars.
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i - start >= 5 && i < bytes.len() && bytes[i] == b':' {
-            let mut j = i + 1;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_')
-            {
-                j += 1;
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
             }
-            if j - (i + 1) >= 20 {
-                out.push_str("<redacted-token>");
-                i = j;
-                continue;
+            if i - start >= 5 && i < bytes.len() && bytes[i] == b':' {
+                let mut j = i + 1;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_')
+                {
+                    j += 1;
+                }
+                if j - (i + 1) >= 20 {
+                    out.push_str("<redacted-token>");
+                    i = j;
+                    continue;
+                }
             }
+            out.push_str(&text[start..i]);
+            continue;
         }
-        // Not a token: emit one char (UTF-8 safe via char_indices step).
-        let ch_len = text[start..].chars().next().map_or(1, |c| c.len_utf8());
-        out.push_str(&text[start..start + ch_len]);
-        i = start + ch_len;
+        let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
     }
     out
+}
+
+/// True when `host` (a URL authority host, brackets already stripped)
+/// is not a plain public host: localhost spellings, private /
+/// loopback / link-local / multicast / documentation / CGNAT IPs,
+/// IPv4-mapped IPv6, and non-canonical numeric IP spellings
+/// (`2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`) that URL
+/// parsers resolve to an address while a naive `IpAddr` parse sees
+/// a hostname. Percent-encoded and zone-id hosts are also refused.
+pub(crate) fn host_is_nonpublic(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.contains('%')
+        || host == "localhost"
+        || host.ends_with(".localhost")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip_is_nonpublic(ip);
+    }
+    // Numeric-IP shape in a non-canonical spelling: every label is a
+    // decimal/octal/hex number. Only a canonical dotted quad (which
+    // the IpAddr parse above already handled) may pass.
+    let labels: Vec<&str> = host.split('.').collect();
+    let numeric_label = |l: &str| {
+        !l.is_empty()
+            && (l.chars().all(|c| c.is_ascii_digit())
+                || l.strip_prefix("0x")
+                    .map(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+                    .unwrap_or(false))
+    };
+    if labels.len() <= 4 && labels.iter().all(|l| numeric_label(l)) {
+        return true;
+    }
+    // A public host must be a fully-qualified domain name: a
+    // single label (`intranet`, `com`) can resolve through search
+    // domains or a LAN resolver to a non-public machine Telegram
+    // would then fetch, and a numeric/one-letter TLD is not a real
+    // public suffix (`example.123`, `example.c`).
+    if host.len() > 253 || labels.len() < 2 {
+        return true;
+    }
+    let tld = labels[labels.len() - 1];
+    if tld.len() < 2
+        || !(tld.chars().all(|c| c.is_ascii_alphabetic()) || tld.starts_with("xn--"))
+    {
+        return true;
+    }
+    // Plain hostname: LDH labels only.
+    host.split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+fn ip_is_nonpublic(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_nonpublic(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_multicast()
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xe000) != 0x2000
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -184,6 +292,16 @@ impl ChatMember {
     pub fn is_admin(&self) -> bool {
         self.status == "creator" || self.status == "administrator"
     }
+    /// True when this member is actually in the chat. A `restricted`
+    /// user with `is_member=false` is banned-from-joining, not a
+    /// member: counting them as in fabricates joins and hides leaves.
+    pub fn is_in_chat(&self) -> bool {
+        match self.status.as_str() {
+            "creator" | "administrator" | "member" => true,
+            "restricted" => self.is_member.unwrap_or(true),
+            _ => false,
+        }
+    }
     pub fn permissions(&self) -> BotPermissions {
         BotPermissions {
             can_delete_messages: self.can_delete_messages.unwrap_or(false),
@@ -220,6 +338,10 @@ pub struct Message {
     pub caption: Option<String>,
     #[serde(default)]
     pub entities: Vec<MessageEntity>,
+    /// Entities inside `caption` (media messages): links/mentions
+    /// there count exactly like text entities.
+    #[serde(default)]
+    pub caption_entities: Vec<MessageEntity>,
     #[serde(default)]
     pub new_chat_members: Vec<User>,
     #[serde(default)]
@@ -301,6 +423,7 @@ impl Message {
     pub fn link_count(&self) -> usize {
         self.entities
             .iter()
+            .chain(self.caption_entities.iter())
             .filter(|e| e.entity_type == "url" || e.entity_type == "text_link")
             .count()
     }
@@ -342,6 +465,7 @@ impl Message {
     pub fn mention_count(&self) -> usize {
         self.entities
             .iter()
+            .chain(self.caption_entities.iter())
             .filter(|e| e.entity_type == "mention" || e.entity_type == "text_mention")
             .count()
     }
@@ -645,7 +769,8 @@ impl HumanConfirmation {
     }
     /// Gate check used by the Bot API client before any destructive call.
     pub fn authorizes(&self, action: ModerationAction) -> bool {
-        self.action == action
+        // An unnamed confirmation is not a human confirmation.
+        self.action == action && !self.confirmed_by.trim().is_empty()
     }
 }
 
@@ -731,5 +856,36 @@ mod tests {
         let update = Update::parse_json(json).unwrap();
         assert_eq!(update.chat_id(), Some(-100123));
         assert_eq!(update.message.unwrap().body(), "سلام به همه");
+    }
+
+    #[test]
+    fn token_shape_and_caption_entities() {
+        // Anything that is not <digits>:<token chars> is refused, so a
+        // crafted value cannot inject path segments into the request.
+        for bad in ["a:b", "123456:short", "123456:../../etc/passwd-1234567890",
+                    "123456:AAEexampleTokenValue_1234567890abc/extra",
+                    "123456:AAEexampleTokenValue_1234567890abc?x=1"] {
+            assert!(BotToken::new(bad).is_err(), "{bad}");
+        }
+        // Links/mentions in a media caption count like text entities.
+        let json = r#"{"update_id":1,"message":{"message_id":5,"date":1700000000,
+            "chat":{"id":-100123,"type":"supergroup"},
+            "caption":"see link @someone",
+            "caption_entities":[{"type":"url","offset":4,"length":4},
+                                {"type":"mention","offset":9,"length":8}],
+            "photo":[{"file_id":"x"}]}}"#;
+        let m = Update::parse_json(json).unwrap().message.unwrap();
+        assert_eq!(m.link_count(), 1);
+        assert_eq!(m.mention_count(), 1);
+    }
+
+    #[test]
+    fn public_host_must_be_a_fully_qualified_domain_name() {
+        for host in ["intranet", "com", "example.123", "example.c", "a..example.com"] {
+            assert!(host_is_nonpublic(host), "single-label/non-FQDN host accepted: {host}");
+        }
+        for host in ["example.com", "hooks.example.co.uk", "xn--nxasmq6b.example", "example.xn--p1ai"] {
+            assert!(!host_is_nonpublic(host), "real FQDN refused: {host}");
+        }
     }
 }

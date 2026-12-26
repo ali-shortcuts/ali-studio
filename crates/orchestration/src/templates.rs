@@ -51,25 +51,46 @@ impl RoleTemplate {
     /// Validate one template. Fail-closed: anything ambiguous or
     /// unbounded is an error naming the exact field.
     pub fn validate(&self) -> Result<(), String> {
-        if self.id.trim().is_empty()
+        // Ids double as factory agent names: punctuation-only or
+        // punctuation-edged ids ("-", "_planner") are not names.
+        if self.id.len() > 64
             || !self
                 .id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            || !self.id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            || !self.id.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+            || self.id.contains("--")
+            || self.id.contains("__")
         {
             return Err(format!(
-                "role template: id {:?} must be non-empty [A-Za-z0-9_-]",
+                "role template: id {:?} must be 1-64 chars [A-Za-z0-9_-],                  starting and ending alphanumeric",
                 self.id
             ));
         }
-        if self.title.trim().is_empty() {
-            return Err(format!("role template {}: title is required", self.id));
-        }
-        if self.description.trim().is_empty() {
-            return Err(format!("role template {}: description is required", self.id));
+        // Title/description are one-line user-facing labels; import
+        // is untrusted, so bound them and refuse control characters
+        // that would corrupt listings or logs.
+        for (field, text, max) in [
+            ("title", &self.title, 200usize),
+            ("description", &self.description, 2_000),
+        ] {
+            if text.trim().is_empty()
+                || text.chars().count() > max
+                || text.chars().any(|c| c.is_control())
+            {
+                return Err(format!(
+                    "role template {}: {field} must be one line of 1-{max} chars",
+                    self.id
+                ));
+            }
         }
         if let AgentRole::Custom(role) = &self.role {
-            if role.trim().is_empty() || role.trim() != role {
+            if role.trim().is_empty()
+                || role.trim() != role
+                || role.chars().count() > 64
+                || role.chars().any(|c| c.is_control())
+            {
                 return Err(format!("role template {}: invalid custom role", self.id));
             }
         }

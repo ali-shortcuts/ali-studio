@@ -79,12 +79,23 @@ fn specialist_live_scenarios_execute_end_to_end() {
                 | unified_orchestration::specialists::SpecialistId::Crawler => {
                     Action::Research { query: "sales".into() }
                 }
+                // Planner does not write files; it summarizes.
+                unified_orchestration::specialists::SpecialistId::Planner => {
+                    Action::Summarize { instruction: "plan".into() }
+                }
                 unified_orchestration::specialists::SpecialistId::Verifier
-                | unified_orchestration::specialists::SpecialistId::Tester => {
+                | unified_orchestration::specialists::SpecialistId::Tester
+                // Security is read-only by design: it verifies.
+                | unified_orchestration::specialists::SpecialistId::Security => {
                     Action::VerifyText { text: "sales data report".into(),
                         criteria: vec!["contains:sales".into()] }
                 }
-                _ => Action::Note { text: format!("{} done", step.key) },
+                // Wave 21: a note is not a deliverable; steps that
+                // produce something write a real artifact file.
+                _ => Action::WriteFile {
+                    path: format!("{}.txt", step.key),
+                    content: format!("{} done\n", step.key),
+                },
             };
             actions.insert(step.key.clone(), action);
         }

@@ -61,6 +61,8 @@ pub struct HttpAudit {
     /// live audit too, not only on raw fixtures.
     pub headers: Vec<(String, String)>,
     pub latency_ms: u128,
+    #[serde(default)]
+    pub latency_us: u128,
     pub error: Option<String>,
     pub method: &'static str,
 }
@@ -108,6 +110,9 @@ pub(crate) fn final_header_lines(raw: &str) -> Vec<&str> {
 pub fn audit_cookies(raw_response: &str) -> Vec<CookieFinding> {
     let mut cookies = Vec::new();
     for line in final_header_lines(raw_response) {
+        // Folded continuations belong to the previous header; they
+        // are never a Set-Cookie of their own.
+        if line.starts_with([' ', '\t']) { continue; }
         let Some((name, value)) = line.split_once(':') else { continue };
         if !name.trim().eq_ignore_ascii_case("set-cookie") {
             continue;
@@ -119,6 +124,7 @@ pub fn audit_cookies(raw_response: &str) -> Vec<CookieFinding> {
         let (mut path, mut domain_present, mut max_age_secs, mut expires_present) =
             (None, false, None, false);
         let mut partitioned = false;
+        let mut same_site_invalid = false;
         let mut expires_lifetime: Option<i64> = None;
         for attr in parts {
             // Attribute name/value with optional spaces around '='
@@ -138,7 +144,23 @@ pub fn audit_cookies(raw_response: &str) -> Vec<CookieFinding> {
                 "httponly" => http_only = true,
                 "partitioned" => partitioned = true,
                 "samesite" => {
-                    same_site = attr_value.map(|v| v.to_ascii_lowercase());
+                    // Only Lax/Strict/None mean anything; an invalid
+                    // value is ignored by browsers and must not
+                    // erase a valid earlier attribute.
+                    match attr_value.map(|v| v.to_ascii_lowercase()) {
+                        Some(v) if matches!(v.as_str(), "lax" | "strict" | "none") => {
+                            same_site = Some(v);
+                            same_site_invalid = false;
+                        }
+                        // Keep the invalid value visible (the
+                        // catalog flags it as samesite-invalid),
+                        // unless a valid value already stands.
+                        Some(v) if same_site.is_none() || same_site_invalid => {
+                            same_site = Some(v);
+                            same_site_invalid = true;
+                        }
+                        _ => {}
+                    }
                 }
                 "path" => path = attr_value,
                 "domain" => domain_present = true,
@@ -146,14 +168,19 @@ pub fn audit_cookies(raw_response: &str) -> Vec<CookieFinding> {
                     if let Some(v) = attr_value {
                         // Saturate instead of failing: a huge
                         // Max-Age is long-lived, not unparseable.
-                        max_age_secs = v.parse::<i64>().ok()
+                        // An unparseable duplicate is ignored, it
+                        // does not erase a valid earlier Max-Age.
+                        if let Some(parsed) = v.parse::<i64>().ok()
                             .or_else(|| v.parse::<i128>().ok()
                                 .map(|n| n.clamp(i64::MIN as i128, i64::MAX as i128) as i64))
                             .or_else(|| {
                                 let digits = v.trim_start_matches(['+', '-']);
                                 (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
                                     .then_some(if v.starts_with('-') { i64::MIN } else { i64::MAX })
-                            });
+                            })
+                        {
+                            max_age_secs = Some(parsed);
+                        }
                     }
                 }
                 "expires" => {
@@ -176,6 +203,9 @@ pub fn audit_cookies(raw_response: &str) -> Vec<CookieFinding> {
             issues.push("missing HttpOnly (readable from JavaScript)".into());
         }
         match same_site.as_deref() {
+            Some(_) if same_site_invalid => {
+                issues.push("invalid SameSite value (browsers ignore it)".into())
+            }
             None => issues.push("missing SameSite".into()),
             Some("none") if !secure => {
                 issues.push("SameSite=None without Secure is rejected by browsers".into())
@@ -231,6 +261,21 @@ fn parse_cookie_expires_lifetime(value: &str) -> Option<i64> {
     } else {
         year
     };
+    // Cookie dates carry a four-digit year; an absurd year must be
+    // rejected, not overflow the unix-time multiplication below.
+    if !(1601..=9999).contains(&year) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month_num {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    if day > days_in_month {
+        return None;
+    }
     let (hh, mm, ss) = tokens
         .iter()
         .find(|t| t.contains(':'))
@@ -254,7 +299,8 @@ fn parse_cookie_expires_lifetime(value: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let expires_unix = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    let expires_unix = days.checked_mul(86_400)?
+        .checked_add(hh * 3600 + mm * 60 + ss)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -264,6 +310,7 @@ fn parse_cookie_expires_lifetime(value: &str) -> Option<i64> {
 
 fn header_value(raw: &str, wanted: &str) -> Option<String> {
     for line in final_header_lines(raw) {
+        if line.starts_with([' ', '\t']) { continue; }
         if let Some((name, value)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case(wanted) {
                 return Some(value.trim().to_string());
@@ -284,7 +331,13 @@ pub fn sanitized_headers(raw: &str) -> Vec<(String, String)> {
         if line.starts_with([' ', '\t']) { continue; }
         let Some((name, value)) = line.split_once(':') else { continue };
         let name = name.trim().to_ascii_lowercase();
-        if name.is_empty() { continue; }
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric()
+                || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*'
+                    | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+        {
+            continue;
+        }
         let value = if matches!(name.as_str(), "set-cookie" | "authorization" | "cookie") {
             "<present>".to_string()
         } else {
@@ -299,12 +352,20 @@ pub fn sanitized_headers(raw: &str) -> Vec<(String, String)> {
 pub fn audit_http_response(host: &str, port: u16, raw: &str, latency_ms: u128) -> HttpAudit {
     let header_audit = audit_http_headers(raw);
     let status = header_audit.status;
+    // Interim-only capture (lone 103 Early Hints and friends): no
+    // final response was received, so this is an error with no
+    // status and no grade -- never the interim status graded F.
+    let error = crate::checks::skip_interim_blocks_str(raw)
+        .1
+        .map(|code| {
+            format!("only interim HTTP {code} response received; no final response to audit")
+        });
     HttpAudit {
         host: host.to_string(),
         port,
         status,
         server: header_value(raw, "server"),
-        redirect_location: if matches!(status, Some(300..=399)) {
+        redirect_location: if matches!(status, Some(300 | 301 | 302 | 303 | 307 | 308)) {
             header_value(raw, "location")
         } else {
             None
@@ -314,7 +375,8 @@ pub fn audit_http_response(host: &str, port: u16, raw: &str, latency_ms: u128) -
         headers: sanitized_headers(raw),
         header_audit,
         latency_ms,
-        error: None,
+        latency_us: latency_ms.saturating_mul(1000),
+        error,
         method: HTTP_METHOD,
     }
 }
@@ -337,27 +399,9 @@ pub fn audit_http_with_monitor(
 }
 
 /// True when `buf` holds a complete FINAL response header block
-/// (interim 1xx blocks do not count).
+/// (interim 1xx blocks, except 101, do not count).
 fn final_headers_complete(buf: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(buf);
-    let mut rest: &str = &text;
-    loop {
-        let Some(end) = rest.find("\r\n\r\n").map(|i| i + 4).or_else(|| {
-            rest.find("\n\n").map(|i| i + 2)
-        }) else {
-            return false;
-        };
-        let first = rest.lines().next().unwrap_or("");
-        let status = crate::checks::parse_status_line(first);
-        if matches!(status, Some(100..=199)) && status != Some(101) {
-            if end >= rest.len() {
-                return false;
-            }
-            rest = &rest[end..];
-            continue;
-        }
-        return true;
-    }
+    crate::checks::final_header_block_complete(buf)
 }
 
 pub(crate) fn audit_http_monitored(
@@ -373,11 +417,14 @@ pub(crate) fn audit_http_monitored(
         crate::monitor::record_error(
             monitor, parent_correlation_id, "http_audit", Some(host), &error,
             |ev| {
+                let (latency_ms, latency_us) = crate::latency_pair(started);
                 ev.detail_int("port", port as i64)
                     .detail_int("timeout_ms", timeout.as_millis() as i64)
-                    .detail_int("latency_ms", started.elapsed().as_millis() as i64)
+                    .detail_int("latency_ms", latency_ms as i64)
+                    .detail_int("latency_us", latency_us as i64)
             },
         );
+        let (latency_ms, latency_us) = crate::latency_pair(started);
         HttpAudit {
         host: host.to_string(),
         port,
@@ -385,10 +432,22 @@ pub(crate) fn audit_http_monitored(
         server: None,
         redirect_location: None,
         content_encoding: None,
-        header_audit: audit_http_headers(""),
+        // Wave 21: no response is NOT a grade-F header audit.
+        // Score 0 / grade '-' = not graded; missing/findings stay
+        // empty so nothing downstream can invent header findings
+        // for a port where nothing answered.
+        header_audit: HeaderAudit {
+            status: None,
+            present: Vec::new(),
+            missing: Vec::new(),
+            findings: Vec::new(),
+            score: 0,
+            grade: '-',
+        },
         cookies: Vec::new(),
         headers: Vec::new(),
-        latency_ms: started.elapsed().as_millis(),
+        latency_ms,
+        latency_us,
         error: Some(error),
         method: HTTP_METHOD,
         }
@@ -400,11 +459,36 @@ pub(crate) fn audit_http_monitored(
     // longer reads as "down" when IPv4 works), and a Host header
     // that is valid for IPv6 literals. Hosts with controls/spaces
     // never reach the request line.
+    if crate::is_invalid_ip_literal(host) {
+        return fail(format!(
+            "invalid IP literal {host:?}: dotted numeric address is not a valid IPv4 address"
+        ));
+    }
+    if port == 0 {
+        return fail("invalid port 0: not a connectable port".into());
+    }
     if host.is_empty()
         || host.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return fail(format!("invalid host {host:?}"));
     }
+    // "[::1]" is the URL form of an IPv6 literal: resolve the bare
+    // address (the resolver rejects the bracketed form). A colon in
+    // any other host is not a hostname either.
+    let resolve_host: &str = if let Some(inner) =
+        host.strip_prefix('[').and_then(|h| h.strip_suffix(']'))
+    {
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return fail(format!("invalid host {host:?}"));
+        }
+        inner
+    } else if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err() {
+        return fail(format!("invalid host {host:?}"));
+    } else if host.contains(['[', ']']) {
+        return fail(format!("invalid host {host:?}"));
+    } else {
+        host
+    };
     let deadline = started + timeout;
     let remaining = |deadline: Instant| {
         deadline
@@ -412,7 +496,7 @@ pub(crate) fn audit_http_monitored(
             .filter(|d| !d.is_zero())
     };
     let addrs: Vec<std::net::SocketAddr> =
-        match std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
+        match std::net::ToSocketAddrs::to_socket_addrs(&(resolve_host, port)) {
             Ok(addrs) => addrs.collect(),
             Err(e) => return fail(format!("dns {host}: {e}")),
         };
@@ -491,7 +575,20 @@ pub(crate) fn audit_http_monitored(
             raw.chars().take(32).collect::<String>()
         ));
     }
-    audit_http_response(host, port, &raw, started.elapsed().as_millis())
+    // The read loop above keeps waiting past interim 1xx blocks
+    // for the final response; reaching here with only interim
+    // block(s) means the peer closed / timed out / hit the read
+    // cap before any final response. That is an error, not a
+    // graded 103.
+    if let Some(code) = crate::checks::skip_interim_blocks_str(&raw).1 {
+        return fail(format!(
+            "only interim HTTP {code} response received; no final response to audit"
+        ));
+    }
+    let (latency_ms, latency_us) = crate::latency_pair(started);
+    let mut audit = audit_http_response(host, port, &raw, latency_ms);
+    audit.latency_us = latency_us;
+    audit
 }
 
 #[cfg(test)]
@@ -546,6 +643,15 @@ mod tests {
         let audit = audit_http("127.0.0.1", port, Duration::from_millis(500));
         assert!(audit.error.is_some());
         assert_eq!(audit.status, None);
+        // Wave 21: refused is not-graded, not grade F with a full
+        // missing-header list; latency is measured, not 0.
+        assert_eq!(audit.header_audit.grade, '-');
+        assert!(audit.header_audit.missing.is_empty());
+        assert!(audit.header_audit.findings.is_empty());
+        assert!(audit.latency_us > 0 && audit.latency_ms >= 1);
+        // Invalid IP literal fails validation, not DNS.
+        let bad = audit_http("256.256.256.256", 80, Duration::from_millis(500));
+        assert!(bad.error.as_deref().unwrap().contains("invalid IP literal"), "{:?}", bad.error);
     }
 
     #[test]
@@ -564,7 +670,7 @@ mod tests {
         assert_eq!(e["cause"]["code"], "SCANNER_CONNECTION_REFUSED");
         assert_eq!(e["cause"]["retryable"], false);
         assert_eq!(e["details"]["port"], port);
-        assert_eq!(e["next_step"]["fa"], e["next_step"]["en"], "next step must be English-only");
+        assert!(e["next_step"]["fa"].is_null() || e["next_step"]["fa"] == e["next_step"]["en"], "next step must be English-only");
         assert!(!e["next_step"]["en"].as_str().unwrap().is_empty());
         let _ = std::fs::remove_file(&path);
     }
@@ -654,5 +760,77 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2),
             "small final response held audit for {:?}", started.elapsed());
         assert!(audit.headers.iter().any(|(n, _)| n == "content-security-policy"));
+    }
+
+    #[test]
+    fn interim_only_live_audit_is_not_graded_as_final() {
+        // Server sends only 103 Early Hints, then closes: there is
+        // no final response, so this must be an honest error with
+        // no status and no header grade -- never status 103 / F.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\nContent-Security-Policy: default-src 'none'\r\n\r\n",
+                );
+            }
+        });
+        let audit = audit_http("127.0.0.1", port, Duration::from_secs(2));
+        assert_eq!(audit.status, None, "{audit:?}");
+        assert!(
+            audit.error.as_deref().is_some_and(|e| e.contains("interim") && e.contains("103")),
+            "{audit:?}"
+        );
+        assert_eq!(audit.header_audit.grade, '-');
+        assert_eq!(audit.header_audit.score, 0);
+        assert!(audit.header_audit.missing.is_empty(), "{audit:?}");
+        assert!(audit.headers.is_empty() && audit.cookies.is_empty());
+        // Raw form of the same capture is likewise not graded.
+        let raw = audit_http_response(
+            "127.0.0.1",
+            port,
+            "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n",
+            1,
+        );
+        assert_eq!(raw.status, None, "{raw:?}");
+        assert_eq!(raw.header_audit.grade, '-');
+        assert!(raw.error.is_some(), "{raw:?}");
+        // 101 Switching Protocols IS final and stays graded.
+        let upgraded = audit_http_response(
+            "127.0.0.1",
+            port,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+            1,
+        );
+        assert_eq!(upgraded.status, Some(101));
+        assert!(upgraded.error.is_none(), "{upgraded:?}");
+    }
+
+    #[test]
+    fn interim_then_delayed_final_live_audit_grades_final() {
+        // 103 in one segment, final 200 later: the read loop must
+        // keep waiting for the final response, not stop at 103.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n");
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'self'\r\n\r\n");
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let started = std::time::Instant::now();
+        let audit = audit_http("127.0.0.1", port, Duration::from_secs(5));
+        assert_eq!(audit.status, Some(200), "{audit:?}");
+        assert!(audit.error.is_none(), "{audit:?}");
+        assert!(audit.headers.iter().any(|(n, _)| n == "content-security-policy"));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     }
 }

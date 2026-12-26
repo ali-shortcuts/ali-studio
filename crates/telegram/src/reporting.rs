@@ -85,6 +85,16 @@ impl ReportCase {
         if !self.status.allowed_next().contains(&to) {
             return Err(ReportingError::IllegalTransition { from: self.status, to });
         }
+        // Audit integrity: a transition needs a named human actor, a
+        // plausible non-decreasing timestamp, and bounded free text.
+        if actor.trim().is_empty()
+            || actor.chars().count() > 128
+            || note.chars().count() > 2000
+            || at_unix <= 0
+            || self.history.last().map(|h| at_unix < h.at_unix).unwrap_or(false)
+        {
+            return Err(ReportingError::IllegalTransition { from: self.status, to });
+        }
         // Wave 13: Ready requires the hard completeness checks
         // (evidence present, hash-verified, target named, message
         // located, exact category when Other) — not merely non-empty.
@@ -93,7 +103,7 @@ impl ReportCase {
         }
         if to == CaseStatus::Submitted {
             match official_route {
-                Some(r) if !r.trim().is_empty() => {
+                Some(r) if !r.trim().is_empty() && r.chars().count() <= 200 => {
                     self.submission_route = Some(crate::evidence::redact_tokens(r))
                 }
                 _ => return Err(ReportingError::MissingOfficialRoute),
@@ -136,12 +146,17 @@ impl std::error::Error for ReportingError {}
 pub fn find_duplicates<'a>(existing: &'a [ReportCase], candidate: &EvidenceBundle) -> Vec<&'a str> {
     let cand_keys: std::collections::HashSet<(i64, i64)> =
         candidate.items.iter().map(|i| i.key()).collect();
+    let cand_target = normalize_target(&candidate.target_value);
     existing
         .iter()
         .filter(|c| c.bundle.case_id != candidate.case_id)
         .filter(|c| {
-            normalize_target(&c.bundle.target_value) == candidate.target_value
-                || c.bundle.fingerprint() == candidate.fingerprint()
+            // An empty target or empty evidence set is not an
+            // identity: unrelated drafts must not warn as duplicates.
+            (!cand_target.is_empty()
+                && normalize_target(&c.bundle.target_value) == cand_target)
+                || (!candidate.items.is_empty()
+                    && c.bundle.fingerprint() == candidate.fingerprint())
                 || c.bundle.items.iter().any(|i| cand_keys.contains(&i.key()))
         })
         .map(|c| c.bundle.case_id.as_str())
@@ -163,9 +178,36 @@ pub struct ScamFlag {
 /// Returns flags only — caller stores rule/score/ids, NOT the text.
 pub fn flag_message(text: &str) -> Vec<ScamFlag> {
     let t = text.to_lowercase();
+    // Wave 21: phrase needles also match through the antispam
+    // normalization (separators/zero-width/leetspeak), so the two
+    // scorers cannot disagree on an obfuscated scam phrase.
+    let normalized = crate::antispam::normalize_scam_text(text);
+    let collapsed = crate::antispam::collapse_repeats(&normalized);
     let mut flags = Vec::new();
     let mut add = |rule: &str, score: u32, needles: &[&str]| {
-        if needles.iter().any(|n| t.contains(n)) {
+        if needles.iter().any(|n| {
+            // A single short ASCII word (e.g. "otp") must match as a
+            // whole token: substring matching flags "footprint".
+            // Leet-folded and letter-spaced forms still count.
+            if !n.is_empty()
+                && n.chars().all(|c| c.is_ascii_alphanumeric())
+                && n.chars().count() <= 4
+            {
+                let tokens: Vec<String> = t
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(crate::antispam::normalize_scam_text)
+                    .collect();
+                let joined: String = tokens
+                    .iter()
+                    .filter(|w| w.chars().count() == 1)
+                    .cloned()
+                    .collect();
+                return tokens.iter().any(|w| w == n) || joined.contains(n);
+            }
+            t.contains(n)
+                || crate::antispam::scam_phrase_matches(&normalized, &collapsed, n)
+        }) {
             flags.push(ScamFlag { rule: rule.into(), score });
         }
     };
@@ -183,19 +225,54 @@ pub fn flag_message(text: &str) -> Vec<ScamFlag> {
         "official support", "telegram support team", unified_core::encoded_text::dw("7c1b7d117d0f7e297d0d7d027c237e29857d147d167c207e29857d0f7c217f0a7d147d027c20"), unified_core::encoded_text::dw("7d0f7e297c20857c1b7d117d0f7e297d0d7d027c237e29"),
     ]);
     add("gift_card_payment", 30, &["gift card", unified_core::encoded_text::dw("7f0c7d027d147d0f857c227d0a7e297c22")]);
-    // Suspicious link shapes: shortener / punycode / raw-IP / login lure.
-    let has_link = t.contains("http://") || t.contains("https://") || t.contains("t.me/");
-    if has_link
-        && ["bit.ly", "tinyurl", "xn--", "login", unified_core::encoded_text::dw("7c2d7d147c2d7d0a857d0d7c22857d087d167d027d0d")]
-            .iter()
-            .any(|n| t.contains(n))
+    // Wave 21: common shapes that previously scored 0 here too.
+    add("buy_followers", 30, &["buy followers", "buy subscribers"]);
+    add("crypto_giveaway", 35, &["crypto giveaway", "free crypto"]);
+    add("fast_earnings", 30, &["earn money fast", "guaranteed income", "free money"]);
+    add("prize_lure", 30, &["claim your prize", "you have won"]);
+    // Suspicious link shapes: shortener / punycode / raw-IP / login
+    // lure. A bare shortener host with no scheme is still a link a
+    // reader can tap/copy, and a shortener name glued inside a
+    // longer host (rabbit.ly, bit.ly.evil.example) is not one:
+    // same host-boundary rule as antispam, so the two scorers agree.
+    let shortener = crate::antispam::SHORTENERS
+        .iter()
+        .any(|host| crate::antispam::contains_host_token(&t, host));
+    let has_link = t.contains("http://")
+        || t.contains("https://")
+        || crate::antispam::contains_host_token(&t, "t.me/")
+        || shortener;
+    if shortener
+        || (has_link
+            && ["xn--", "login", unified_core::encoded_text::dw("7c2d7d147c2d7d0a857d0d7c22857d087d167d027d0d")]
+                .iter()
+                .any(|n| t.contains(n)))
     {
         flags.push(ScamFlag { rule: "suspicious_link".into(), score: 30 });
     }
     if has_link && t.split_whitespace().any(|w| {
-        let host = w.trim_start_matches("https://").trim_start_matches("http://");
-        host.split('.').count() == 4
-            && host.split(['.', '/']).take(4).all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        // Authority only: strip scheme, path/query/fragment, userinfo
+        // and port, and surrounding punctuation, then require four
+        // real octets (a version string like 999.999.999.999 is not
+        // an IP link; 185.220.1.9:8443/login. is).
+        let w = w.trim_matches(|c| matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';' | '!' | '?' | '.'));
+        let rest = w
+            .strip_prefix("https://")
+            .or_else(|| w.strip_prefix("http://"))
+            .unwrap_or(w);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let hostport = authority.rsplit('@').next().unwrap_or(authority);
+        let host = match hostport.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => hostport,
+        };
+        let octets: Vec<&str> = host.split('.').collect();
+        octets.len() == 4
+            && octets.iter().all(|p| {
+                !p.is_empty()
+                    && p.chars().all(|c| c.is_ascii_digit())
+                    && p.parse::<u32>().map(|v| v <= 255).unwrap_or(false)
+            })
     }) {
         flags.push(ScamFlag { rule: "raw_ip_link".into(), score: 30 });
     }
@@ -203,7 +280,8 @@ pub fn flag_message(text: &str) -> Vec<ScamFlag> {
 }
 
 pub fn flag_score(flags: &[ScamFlag]) -> u32 {
-    flags.iter().map(|f| f.score).sum::<u32>().min(100)
+    // Saturating: restored/hostile flag scores must not overflow.
+    flags.iter().fold(0u32, |acc, f| acc.saturating_add(f.score)).min(100)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +359,9 @@ impl ReviewQueue {
     /// report draft is a separate explicit step ([`draft_from_review`])
     /// where the human supplies the quote/note. No auto-report path exists.
     pub fn decide(&mut self, chat_id: i64, message_id: i64, confirm: bool, reviewer: &str) -> bool {
+        if reviewer.trim().is_empty() || reviewer.chars().count() > 128 {
+            return false;
+        }
         if let Some(item) = self
             .items
             .iter_mut()
@@ -308,6 +389,11 @@ pub fn draft_from_review(
     human_quote: &str,
     reporter_note: &str,
 ) -> Result<ReportCase, crate::evidence::EvidenceError> {
+    // Only a human-confirmed flag may become a draft case; a pending
+    // or dismissed flag must never be drafted as if confirmed.
+    if item.state != ReviewState::Confirmed {
+        return Err(crate::evidence::EvidenceError::NotConfirmed);
+    }
     let evidence = MessageRef::new(
         item.chat_id,
         item.message_id,
@@ -418,10 +504,56 @@ mod tests {
     }
 
     #[test]
+    fn flagging_word_boundaries_and_raw_ip_shapes() {
+        // "otp" inside another word is not a secret-code ask.
+        assert!(flag_message("the footprint photo is ready").is_empty());
+        assert!(flag_message("send the otp now")
+            .iter()
+            .any(|f| f.rule == "asks_secret_code"));
+        // Raw-IP link with a port and trailing punctuation still flags;
+        // an out-of-range dotted quad is not an IP link.
+        assert!(flag_message("open https://185.220.1.9:8443/login.")
+            .iter()
+            .any(|f| f.rule == "raw_ip_link"));
+        assert!(!flag_message("version 999.999.999.999 notes https://example.com")
+            .iter()
+            .any(|f| f.rule == "raw_ip_link"));
+        // Empty target / empty evidence must not make unrelated
+        // draft cases look like duplicates of each other.
+        let empty = |case: &str| {
+            EvidenceBundle::new(case, ReportCategory::ScamFraud, 1_760_000_100, "",
+                TargetType::User, "", "t", "d", None, vec![]).unwrap()
+        };
+        let existing = vec![ReportCase::new(empty("e1"))];
+        assert!(find_duplicates(&existing, &empty("e2")).is_empty());
+    }
+
+    #[test]
     fn duplicates_by_target_and_overlap() {
         let existing = vec![ReportCase::new(bundle("c1", "https://t.me/Suspect", 1))];
         assert_eq!(find_duplicates(&existing, &bundle("c2", "@SUSPECT", 99)), vec!["c1"]);
         assert_eq!(find_duplicates(&existing, &bundle("c3", "@other", 1)), vec!["c1"], "overlap");
         assert!(find_duplicates(&existing, &bundle("c4", "@other", 55)).is_empty());
+    }
+
+    #[test]
+    fn flagging_resists_keyword_evasion_and_bare_shorteners() {
+        // Look-alike / stretched scam phrases flag here too, so the
+        // reporting scorer cannot disagree with antispam.
+        for text in [
+            "guaranteed pr\u{043e}fit",
+            "guaranteeeed profit",
+            "s\u{20ac}nd me the code",
+        ] {
+            assert!(!flag_message(text).is_empty(), "{text:?} evaded flagging");
+        }
+        // Bare shortener (no scheme) is a suspicious link; a
+        // shortener name inside a longer host is not.
+        assert!(flag_message("open bit.ly/abc now")
+            .iter().any(|f| f.rule == "suspicious_link"));
+        assert!(!flag_message("see https://rabbit.ly/page")
+            .iter().any(|f| f.rule == "suspicious_link"));
+        assert!(!flag_message("see https://bit.ly.evil.example/page")
+            .iter().any(|f| f.rule == "suspicious_link"));
     }
 }

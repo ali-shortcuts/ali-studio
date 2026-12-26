@@ -57,6 +57,40 @@ const ENTRY_OVERHEAD_BYTES: usize = 128;
 const BINARY_MAGIC: &[u8; 4] = b"UVEC";
 const BINARY_VERSION: u8 = 1;
 
+/// On-disk load cap derived from the store byte cap. Serialized
+/// entries are larger than their in-memory estimate (JSON floats,
+/// escaped text), so allow generous headroom — but a corrupt or
+/// hostile multi-GB file must be refused before it is allocated,
+/// not after. The episodic loader already bounds its reads; the
+/// vector loaders used to read whole files unbounded.
+fn load_cap_bytes(config: &VectorStoreConfig) -> u64 {
+    (config.max_bytes as u64)
+        .saturating_mul(8)
+        .saturating_add(16 * 1024 * 1024)
+}
+
+fn read_bounded_file(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file too large ({} bytes, cap {cap})", meta.len()),
+        ));
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file too large ({} bytes, cap {cap})", buf.len()),
+        ));
+    }
+    Ok(buf)
+}
+
 // ---------------------------------------------------------------------------
 // Namespace: one embedding space. Mixing spaces is a hard error.
 // ---------------------------------------------------------------------------
@@ -151,7 +185,17 @@ impl VectorEntry {
         (self.record_id.clone(), self.chunk_index)
     }
     fn est_bytes(&self) -> usize {
-        ENTRY_OVERHEAD_BYTES + self.vector.len() * 4 + self.text.len() + self.record_id.len()
+        // Count every owned string: omitting `source` and the
+        // per-entry namespace strings let a huge source sail under
+        // the byte cap while stats reported a tiny footprint.
+        ENTRY_OVERHEAD_BYTES
+            .saturating_add(self.vector.len().saturating_mul(4))
+            .saturating_add(self.text.len())
+            .saturating_add(self.record_id.len())
+            .saturating_add(self.source.len())
+            .saturating_add(self.namespace.model.len())
+            .saturating_add(self.namespace.pooling.len())
+            .saturating_add(self.namespace.prefix_scheme.len())
     }
 }
 
@@ -207,11 +251,15 @@ impl HybridWeights {
         if parts.iter().any(|w| !w.is_finite() || *w < 0.0) {
             return Err("hybrid weights must be finite and >= 0".into());
         }
-        let sum: f64 = parts.iter().sum();
-        if sum <= 0.0 {
+        // Scale by the max first: 1e308 + 1e308 overflows to inf
+        // and every weight / inf silently became 0.
+        let max = parts.iter().copied().fold(0.0f64, f64::max);
+        if max <= 0.0 {
             return Err("hybrid weights must not all be zero".into());
         }
-        Ok((self.vector / sum, self.keyword / sum, self.recency / sum))
+        let (v, k, r) = (self.vector / max, self.keyword / max, self.recency / max);
+        let sum = v + k + r;
+        Ok((v / sum, k / sum, r / sum))
     }
 }
 
@@ -485,7 +533,7 @@ impl VectorStore {
                 self.config.max_entries
             ));
         }
-        if self.est_bytes + entry.est_bytes() > self.config.max_bytes {
+        if self.est_bytes.saturating_add(entry.est_bytes()) > self.config.max_bytes {
             self.capacity_point("bytes");
             return Err(format!(
                 "vector store byte cap exceeded ({} + {} > {})",
@@ -804,11 +852,13 @@ impl VectorStore {
         namespace: EmbeddingNamespace,
         config: VectorStoreConfig,
     ) -> Result<(Self, usize, bool), String> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let bytes = match read_bounded_file(path, load_cap_bytes(&config)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("read {}: {e}", path.display())),
         };
+        let text = String::from_utf8(bytes)
+            .map_err(|e| format!("read {}: invalid UTF-8: {e}", path.display()))?;
         let mut store = Self::with_config(namespace, config)?;
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         let (mut skipped_foreign, mut torn_tail) = (0usize, false);
@@ -874,7 +924,7 @@ impl VectorStore {
         namespace: EmbeddingNamespace,
         config: VectorStoreConfig,
     ) -> Result<Self, String> {
-        let buf = match std::fs::read(path) {
+        let buf = match read_bounded_file(path, load_cap_bytes(&config)) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Self::with_config(namespace, config);

@@ -412,6 +412,127 @@ pub struct SearchFilter {
     pub executable_only: bool,
 }
 
+/// Curated search synonyms (wave 21): query word -> descriptor
+/// words that mean the same thing to a user. Deliberately narrow:
+/// `db` is not a target (it is decibels in audio ids), `sheet` is
+/// not a target (storyboard sheets), and `data` is not a target
+/// (710 substring hits would bury the table skills). Plural query
+/// forms are singularized before lookup (`databases` -> database).
+pub const SEARCH_SYNONYMS: &[(&str, &[&str])] = &[
+    ("database", &["table", "csv", "records", "inventory", "spreadsheet", "excel", "sql", "sqlite"]),
+    ("db", &["table", "csv", "records", "spreadsheet", "sql", "sqlite"]),
+    ("sql", &["table", "csv", "records"]),
+    ("spreadsheet", &["table", "csv", "excel", "records"]),
+    ("excel", &["table", "csv", "spreadsheet", "records"]),
+    ("movie", &["video", "clip"]),
+    ("film", &["video", "clip"]),
+    ("picture", &["image", "photo"]),
+    ("photo", &["image", "picture"]),
+    ("sound", &["audio"]),
+    ("subtitle", &["caption", "srt", "vtt"]),
+    ("captions", &["caption", "subtitle", "srt", "vtt"]),
+    ("graph", &["chart", "plot"]),
+    ("summarise", &["summarize", "summary"]),
+    ("summarize", &["summary"]),
+    ("translate", &["translation"]),
+    ("email", &["mail"]),
+    ("headlines", &["news"]),
+    ("download", &["fetch"]),
+    ("upload", &["publish"]),
+    ("password", &["secret", "credential"]),
+    ("scan", &["scanner"]),
+    ("website", &["web", "site"]),
+    ("chatbot", &["chat", "agent"]),
+    ("invoice", &["billing", "receipt"]),
+    ("salary", &["payroll", "wage"]),
+    ("attendance", &["presence", "register"]),
+];
+
+/// Synonyms for one query token (singularized, punctuation-trimmed).
+pub fn search_synonyms(token: &str) -> &'static [&'static str] {
+    // Case-insensitive like Registry::search itself: a direct
+    // caller passing "Databases" must get the same expansion.
+    let lowered = token.to_lowercase();
+    let cleaned = lowered.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let singular = if let Some(stem) = cleaned.strip_suffix("ies") {
+        format!("{stem}y")
+    } else if cleaned.len() > 3 {
+        // databases -> database, classes -> class: strip only the
+        // final s (never "ses", which would yield "databa").
+        cleaned.strip_suffix('s').unwrap_or(cleaned).to_string()
+    } else {
+        cleaned.to_string()
+    };
+    let es_stem = cleaned.strip_suffix("es").unwrap_or(cleaned);
+    for key in [cleaned, singular.as_str(), es_stem] {
+        if let Some((_, synonyms)) = SEARCH_SYNONYMS.iter().find(|(k, _)| *k == key) {
+            return synonyms;
+        }
+    }
+    &[]
+}
+
+/// True when `word` starts a word in `haystack` (words split on
+/// non-alphanumerics), so `table` matches `data.table-join` and
+/// `tables` but not `suitable`.
+fn word_prefix_match(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w.starts_with(word))
+}
+
+/// Default / maximum page size for [`Registry::search_page`].
+pub const SEARCH_PAGE_DEFAULT_LIMIT: usize = 100;
+pub const SEARCH_PAGE_MAX_LIMIT: usize = 1000;
+
+/// Registry-wide totals (wave 21), kept separate from any search
+/// page so a UI never presents page-local counts as totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryTotals {
+    pub total: usize,
+    pub native: usize,
+    pub engine_driven: usize,
+    pub executable: usize,
+    pub descriptor_only: usize,
+    pub tested: usize,
+    pub untested: usize,
+}
+
+/// One bounded search page with honest labelling numbers.
+#[derive(Debug, Clone)]
+pub struct SearchPage<'a> {
+    pub query: String,
+    pub offset: usize,
+    /// Effective limit after clamping.
+    pub limit: usize,
+    pub limit_clamped: bool,
+    /// All matches, before paging.
+    pub total_matches: usize,
+    /// Hits in this page (`hits.len()`).
+    pub returned: usize,
+    pub has_more: bool,
+    pub registry_totals: RegistryTotals,
+    pub hits: Vec<&'a SkillDescriptor>,
+}
+
+impl SearchPage<'_> {
+    /// JSON shape for admin/UI callers: page numbers, registry
+    /// totals and hits are separate fields, never conflated.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "query": self.query,
+            "offset": self.offset,
+            "limit": self.limit,
+            "limit_clamped": self.limit_clamped,
+            "total_matches": self.total_matches,
+            "returned": self.returned,
+            "has_more": self.has_more,
+            "registry_totals": self.registry_totals,
+            "hits": self.hits,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CountReport {
     pub total: usize,
@@ -473,6 +594,11 @@ impl CountReport {
 pub struct Registry {
     skills: Vec<Arc<dyn Skill>>,
     index: HashMap<String, usize>,
+    /// Process-unique instance id (never reused, unlike a memory
+    /// address), so derived-index caches can key on identity
+    /// safely. Combined with `len` it also covers later
+    /// registrations on the same instance.
+    instance_id: u64,
 }
 
 impl Default for Registry {
@@ -483,7 +609,19 @@ impl Default for Registry {
 
 impl Registry {
     pub fn new() -> Self {
-        Registry { skills: Vec::new(), index: HashMap::new() }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+        Registry {
+            skills: Vec::new(),
+            index: HashMap::new(),
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// Cache identity for derived indexes: unique per instance and
+    /// changed by every registration (via length).
+    pub(crate) fn cache_key(&self) -> (u64, usize) {
+        (self.instance_id, self.skills.len())
     }
 
     pub fn len(&self) -> usize {
@@ -598,9 +736,16 @@ impl Registry {
     /// Keyword search with the same ranking discipline as the media
     /// catalogue search: every whitespace token must match (AND,
     /// case-insensitive substring over id/name/category/tags/
-    /// description); exact id/name first, then id prefix, then id
-    /// substring, then the rest; registration order breaks ties.
-    /// An empty query returns everything passing the filter.
+    /// description/ports); exact id/name first, then id prefix,
+    /// then id substring, then the rest; registration order breaks
+    /// ties. An empty query returns everything passing the filter.
+    ///
+    /// Wave 21: a token also matches through [`SEARCH_SYNONYMS`]
+    /// (word-boundary/prefix match, so `database` finds the
+    /// `data.table-*` / CSV / records skills even though no
+    /// descriptor uses the word "database", and `movie` finds
+    /// video skills). Synonym-only hits always rank below direct
+    /// hits, so expansion never buries an exact match.
     pub fn search(&self, query: &str, filter: &SearchFilter) -> Vec<&SkillDescriptor> {
         let tokens: Vec<String> =
             query.split_whitespace().map(|t| t.to_lowercase()).collect();
@@ -620,14 +765,56 @@ impl Registry {
                 "{} {} {} {} {}",
                 id,
                 name,
-                d.category,
-                d.tags.join(" "),
+                d.category.to_lowercase(),
+                d.tags.join(" ").to_lowercase(),
                 d.description.to_lowercase()
             );
-            if !tokens.iter().all(|t| haystack.contains(t.as_str())) {
+            // Ports are only consulted when a token misses the main
+            // haystack, so the common search path stays cheap over
+            // a 12k registry.
+            let mut ports_haystack: Option<String> = None;
+            // Every token must match directly or via a synonym.
+            let mut all_direct = true;
+            let mut synonym_in_id = false;
+            let mut matched = true;
+            for token in &tokens {
+                if haystack.contains(token.as_str()) {
+                    continue;
+                }
+                let ports = ports_haystack.get_or_insert_with(|| {
+                    d.inputs
+                        .iter()
+                        .chain(d.outputs.iter())
+                        .map(|p| format!("{} {}", p.name, p.description))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase()
+                });
+                if ports.contains(token.as_str()) {
+                    continue;
+                }
+                all_direct = false;
+                let synonyms = search_synonyms(token);
+                if synonyms
+                    .iter()
+                    .any(|s| word_prefix_match(&haystack, s) || word_prefix_match(ports, s))
+                {
+                    if synonyms.iter().any(|s| word_prefix_match(&id, s)) {
+                        synonym_in_id = true;
+                    }
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+            if !matched {
                 continue;
             }
-            let rank = if tokens.iter().any(|t| *t == id || *t == name) {
+            let rank = if !all_direct {
+                // Synonym-only: below every direct hit; a synonym in
+                // the id (data.table-*) beats one only in prose.
+                if synonym_in_id { 4 } else { 5 }
+            } else if tokens.iter().any(|t| *t == id || *t == name) {
                 0
             } else if tokens.iter().any(|t| id.starts_with(t.as_str())) {
                 1
@@ -640,6 +827,64 @@ impl Registry {
         }
         hits.sort_by_key(|(rank, idx, _)| (*rank, *idx));
         hits.into_iter().map(|(_, _, d)| d).collect()
+    }
+
+    /// Registry-wide totals, independent of any search page. Wave
+    /// 21: UIs must label these as registry totals and never
+    /// present page-local counts (over the loaded hits) as totals.
+    pub fn totals(&self) -> RegistryTotals {
+        let mut totals = RegistryTotals { total: self.skills.len(), ..Default::default() };
+        for skill in &self.skills {
+            let d = skill.descriptor();
+            if d.execution.is_native() {
+                totals.native += 1;
+            } else {
+                totals.engine_driven += 1;
+            }
+            if skill.executable() {
+                totals.executable += 1;
+            } else {
+                totals.descriptor_only += 1;
+            }
+            if d.tested {
+                totals.tested += 1;
+            } else {
+                totals.untested += 1;
+            }
+        }
+        totals
+    }
+
+    /// One bounded page of search hits plus the numbers a caller
+    /// needs to label it honestly: `total_matches` (all hits),
+    /// `returned` (this page), and `registry_totals` (the whole
+    /// registry, not the page). `limit` is clamped to
+    /// [`SEARCH_PAGE_MAX_LIMIT`] and the clamp is reported, never
+    /// silent; `limit == 0` means the default page size.
+    pub fn search_page(
+        &self,
+        query: &str,
+        filter: &SearchFilter,
+        offset: usize,
+        limit: usize,
+    ) -> SearchPage<'_> {
+        let requested = if limit == 0 { SEARCH_PAGE_DEFAULT_LIMIT } else { limit };
+        let effective = requested.min(SEARCH_PAGE_MAX_LIMIT);
+        let all = self.search(query, filter);
+        let total_matches = all.len();
+        let hits: Vec<&SkillDescriptor> =
+            all.into_iter().skip(offset).take(effective).collect();
+        SearchPage {
+            query: query.to_string(),
+            offset,
+            limit: effective,
+            limit_clamped: effective != requested,
+            total_matches,
+            returned: hits.len(),
+            has_more: offset.saturating_add(hits.len()) < total_matches,
+            registry_totals: self.totals(),
+            hits,
+        }
     }
 
     pub fn count_report(&self) -> CountReport {

@@ -151,6 +151,11 @@ impl ScanExport {
             if !(0.0..=1.0).contains(&host.confidence) {
                 return Err(format!("export: host {} confidence out of range", host.input));
             }
+            // NaN/inf would serialize as JSON null and fail decode, so
+            // an export that encodes must also round-trip.
+            if !host.log_odds.is_finite() {
+                return Err(format!("export: host {} log_odds not finite", host.input));
+            }
             if !matches!(
                 host.verdict.as_str(),
                 "CONFIRMED_CANDIDATE" | "CONFIRMED_NOT_VULNERABLE" | "WEAK_SIGNAL_ONLY"
@@ -175,9 +180,19 @@ fn is_private_ip(ip: &str) -> bool {
     match ip.parse::<std::net::IpAddr>() {
         Ok(addr) => match addr {
             std::net::IpAddr::V4(v4) => {
-                v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+                let o = v4.octets();
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT shared space
             }
             std::net::IpAddr::V6(v6) => {
+                // An IPv4-mapped private address is still private.
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return is_private_ip(&v4.to_string());
+                }
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || (v6.segments()[0] & 0xFE00) == 0xFC00 // unique local
@@ -194,7 +209,7 @@ fn scrub_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     loop {
-        let found = ["/home/", "/data/", "/storage/"]
+        let found = ["/home/", "/data/", "/storage/", "/Users/", "/root/"]
             .iter()
             .filter_map(|prefix| rest.find(prefix).map(|i| (i, *prefix)))
             .min_by_key(|(i, _)| *i);
@@ -205,10 +220,31 @@ fn scrub_paths(text: &str) -> String {
         out.push_str(&rest[..idx]);
         out.push_str("<path>");
         let tail = &rest[idx..];
-        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        // Stop at delimiters so a quoted/bracketed path does not eat
+        // the closing quote or following prose punctuation.
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}'))
+            .unwrap_or(tail.len());
         rest = &tail[end..];
     }
     out
+}
+
+/// Recursively scrub a JSON section value for Standard redaction:
+/// local paths inside any string, and whole-string private IPs.
+fn scrub_value(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            *text = if is_private_ip(text.trim()) {
+                "x.x.x.x".to_string()
+            } else {
+                scrub_paths(text)
+            };
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub_value),
+        Value::Object(map) => map.values_mut().for_each(scrub_value),
+        _ => {}
+    }
 }
 
 pub fn redact(export: &ScanExport, level: RedactionLevel) -> ScanExport {
@@ -225,6 +261,20 @@ pub fn redact(export: &ScanExport, level: RedactionLevel) -> ScanExport {
                     .map(|ip| if is_private_ip(ip) { "x.x.x.x".to_string() } else { ip.clone() })
                     .collect();
                 host.plugin_summaries = host.plugin_summaries.iter().map(|s| scrub_paths(s)).collect();
+                // Explanation, signal reasons and the optional typed
+                // sections carry the same paths/private IPs; scrubbing
+                // only the summaries leaked them at Standard level.
+                host.explanation = scrub_paths(&host.explanation);
+                for signal in &mut host.signals {
+                    if let Some(reason) = &mut signal.reason {
+                        *reason = scrub_paths(reason);
+                    }
+                }
+                for section in [&mut host.dns, &mut host.ports, &mut host.tls, &mut host.http] {
+                    if let Some(value) = section {
+                        scrub_value(value);
+                    }
+                }
             }
             RedactionLevel::Strict => {
                 host.input = format!("h:{}", &sha256_hex(host.input.as_bytes())[..12]);
@@ -257,6 +307,20 @@ pub fn decode_json(text: &str) -> Result<ScanExport, String> {
     Ok(export)
 }
 
+/// Text fields are attacker-influenced (scan targets, explanations):
+/// neutralize spreadsheet formula injection (leading =, +, -, @,
+/// tab/CR, optionally after spaces) per OWASP. Numeric columns are
+/// written raw by the caller so negative log-odds stay numeric.
+fn csv_text_field(field: &str) -> String {
+    let trimmed = field.trim_start_matches([' ', '\t']);
+    let dangerous = trimmed.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    if dangerous {
+        csv_field(&format!("'{field}"))
+    } else {
+        csv_field(field)
+    }
+}
+
 fn csv_field(field: &str) -> String {
     if field.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\""))
@@ -272,21 +336,23 @@ pub fn encode_csv(export: &ScanExport, level: RedactionLevel) -> String {
         "host,resolved,verdict,confidence,logOdds,explanation,signals,pluginSummaries\r\n",
     );
     for host in &redacted.hosts {
+        let signals = host
+            .signals
+            .iter()
+            .map(|s| format!("{}:{}:{}", s.plugin_id, s.polarity, s.evidence_class))
+            .collect::<Vec<_>>()
+            .join(";");
         let row = [
-            host.input.clone(),
-            host.resolved.join(";"),
-            host.verdict.clone(),
+            csv_text_field(&host.input),
+            csv_text_field(&host.resolved.join(";")),
+            csv_text_field(&host.verdict),
             host.confidence.to_string(),
             host.log_odds.to_string(),
-            host.explanation.clone(),
-            host.signals
-                .iter()
-                .map(|s| format!("{}:{}:{}", s.plugin_id, s.polarity, s.evidence_class))
-                .collect::<Vec<_>>()
-                .join(";"),
-            host.plugin_summaries.join(";"),
+            csv_text_field(&host.explanation),
+            csv_text_field(&signals),
+            csv_text_field(&host.plugin_summaries.join(";")),
         ];
-        out.push_str(&row.iter().map(|f| csv_field(f)).collect::<Vec<_>>().join(","));
+        out.push_str(&row.join(","));
         out.push_str("\r\n");
     }
     out
@@ -435,6 +501,44 @@ mod tests {
         assert!(strict.hosts[0].resolved.is_empty());
         assert!(strict.hosts[0].signals[0].reason.is_none());
         assert_eq!(strict.hosts[0].explanation, strict.hosts[0].verdict);
+    }
+
+    #[test]
+    fn standard_redaction_covers_all_text_and_sections() {
+        let mut export = sample();
+        export.hosts[0].resolved = vec!["::ffff:192.168.1.5".into(), "100.64.1.2".into()];
+        export.hosts[0].explanation = "see /home/ali/notes.txt".into();
+        export.hosts[0].signals[0].reason = Some("log at \"/Users/ali/scan.log\" done".into());
+        export.hosts[0].dns = Some(serde_json::json!({"server": "192.168.0.1", "note": "in /root/x"}));
+        let standard = redact(&export, RedactionLevel::Standard);
+        assert_eq!(standard.hosts[0].resolved, vec!["x.x.x.x", "x.x.x.x"]);
+        assert_eq!(standard.hosts[0].explanation, "see <path>");
+        // Closing quote and following prose survive the scrub.
+        assert_eq!(
+            standard.hosts[0].signals[0].reason.as_deref(),
+            Some("log at \"<path>\" done")
+        );
+        let dns = standard.hosts[0].dns.as_ref().unwrap();
+        assert_eq!(dns["server"], "x.x.x.x");
+        assert_eq!(dns["note"], "in <path>");
+    }
+
+    #[test]
+    fn csv_formula_injection_and_nonfinite_log_odds() {
+        let mut export = sample();
+        export.hosts[0].input = "=cmd|calc".into();
+        export.hosts[0].explanation = "  @SUM(1+1)".into();
+        export.hosts[0].log_odds = -1.25;
+        let csv = encode_csv(&export, RedactionLevel::None);
+        let line = csv.split("\r\n").nth(1).unwrap();
+        assert!(line.starts_with("'=cmd|calc,"), "{line}");
+        assert!(line.contains(",'  @SUM(1+1),"), "{line}");
+        // Numeric columns stay numeric.
+        assert!(line.contains(",-1.25,"), "{line}");
+
+        export.hosts[0].log_odds = f64::NAN;
+        assert!(export.validate().is_err());
+        assert!(encode_json(&export, RedactionLevel::None).is_err());
     }
 
     #[test]

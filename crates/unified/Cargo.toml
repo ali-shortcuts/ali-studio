@@ -23,3 +23,7 @@ unified-skills = { path = "../skills" }
 unified-engines = { path = "../engines" }
 agent-training = { path = "../agent-training", default-features = false }
 agent-brain = { path = "../agent-brain", default-features = false }
+agent-ext-code = { path = "../agent-ext-code" }
+agent-ext-web = { path = "../agent-ext-web" }
+agent-ext-data = { path = "../agent-ext-data" }
+agent-ext-ops = { path = "../agent-ext-ops" }
