@@ -14,7 +14,8 @@
 //! `{ok:false, error:{code, message}, meta:{...}}` with a matching
 //! HTTP status. List endpoints accept `limit` (1..=200, default 50)
 //! and `offset` (0..=100000, default 0); invalid values are a 400,
-//! never silently clamped. Responses are bounded (page caps, summary
+//! never silently clamped. A query parameter a route does not
+//! declare is likewise a 400 (`INVALID_QUERY`), never ignored. Responses are bounded (page caps, summary
 //! truncation, file-size caps) and no handler fsyncs: monitor writes
 //! keep the core group-commit behaviour, and the news store is cached
 //! by (path, length, mtime) so repeat reads do not reparse the file.
@@ -215,11 +216,17 @@ fn scrub_value(value: &Value) -> Value {
             } else {
                 text.clone()
             };
-            if (text.contains('=') || text.contains(':'))
-                && ["token=", "password=", "passwd=", "secret=", "api_key=",
-                    "apikey=", "authorization:", "set-cookie:"]
-                    .iter()
-                    .any(|k| contains_ascii_ci(text, k))
+            // Gate must name every spaced/colon form too, not only
+            // `key=value`: `Cookie: session=<v>`, `x-api-key: <v>`,
+            // `Bearer <v>` and `"api_key": "<v>"` previously never
+            // reached the redactor and leaked through API responses.
+            if ["token=", "token:", "password=", "password:", "passwd",
+                "secret=", "secret:", "api_key", "api-key", "apikey",
+                "authorization:", "cookie:", "set-cookie:", "bearer ",
+                "access_token", "refresh_token", "client_secret",
+                "private_key", "session="]
+                .iter()
+                .any(|k| contains_ascii_ci(text, k))
             {
                 out = unified_scanner::catalog::redact_evidence(
                     &out,
@@ -339,26 +346,131 @@ struct Page {
 }
 
 fn parse_page(query: &str) -> Result<Page, HttpReply> {
+    // Bug hunt 2026-12-26: a malformed percent-encoding, a duplicate
+    // limit/offset key, or an over-long query used to fall back to
+    // the defaults silently, contradicting the documented
+    // "invalid values are a 400, never silently clamped".
+    let invalid = || {
+        error_reply(
+            400,
+            "INVALID_PAGINATION",
+            "limit must be 1..=200 and offset 0..=100000",
+        )
+    };
+    if query.len() > 4096 {
+        return Err(invalid());
+    }
     let parse = |key: &str, default: usize, max: usize| -> Result<usize, HttpReply> {
-        match param(query, key) {
-            None => Ok(default),
-            Some(v) => v
-                .parse::<usize>()
-                .ok()
+        let mut values = query.split('&').filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == key).then_some(v)
+        });
+        match (values.next(), values.next()) {
+            (None, _) => Ok(default),
+            (Some(_), Some(_)) => Err(invalid()),
+            (Some(raw), None) => pct_decode(raw)
+                .and_then(|v| v.parse::<usize>().ok())
                 .filter(|n| *n <= max && (key != "limit" || *n >= 1))
-                .ok_or_else(|| {
-                    error_reply(
-                        400,
-                        "INVALID_PAGINATION",
-                        "limit must be 1..=200 and offset 0..=100000",
-                    )
-                }),
+                .ok_or_else(invalid),
         }
     };
     Ok(Page {
         limit: parse("limit", 50, 200)?,
         offset: parse("offset", 0, 100_000)?,
     })
+}
+
+/// Query parameters each route declares (the documented contract in
+/// `docs/api-wave11.md` plus the wave-17 news routes' handler
+/// parameters). `None` = not a known route (the router answers 404;
+/// parameter validation must not turn that into a 400). List routes
+/// declare `limit`/`offset`; the wave-17 news routes all run
+/// `parse_page`, so they declare both even where only `limit` pages
+/// the result. Non-list routes declare none.
+fn allowed_query_params(path: &str) -> Option<&'static [&'static str]> {
+    const NONE: &[&str] = &[];
+    const PAGE: &[&str] = &["limit", "offset"];
+    Some(match path {
+        "/api/v1" | "/api/v1/dashboard" | "/api/v1/status"
+        | "/api/v1/usage" | "/api/v1/telegram/status"
+        | "/api/v1/telegram/dashboard" | "/api/v1/scanner/last-report" => NONE,
+        "/api/v1/models" | "/api/v1/providers"
+        | "/api/v1/telegram/review-queue" | "/api/v1/studio/projects"
+        | "/api/v1/studio/queue" | "/api/v1/orchestration/runs"
+        | "/api/v1/news/categories" | "/api/v1/news/provinces"
+        | "/api/v1/news/sources" | "/api/v1/news/dashboard"
+        | "/api/v1/news/reference" => PAGE,
+        "/api/v1/monitor/timeline" => &["limit", "offset", "section"],
+        "/api/v1/monitor/issues" => &["limit", "offset", "status"],
+        "/api/v1/news/headlines" | "/api/v1/news/search" =>
+            &["limit", "offset", "q", "category", "language"],
+        "/api/v1/news/home" =>
+            &["limit", "offset", "language", "topics", "province"],
+        "/api/v1/news/articles" => &["limit", "offset", "breaking",
+            "featured", "has_image", "sort", "q", "category", "province",
+            "source", "language", "cursor"],
+        "/api/v1/news/trending" =>
+            &["limit", "offset", "window_hours", "window"],
+        "/api/v1/news/notifications" => &["limit", "offset", "since_ms"],
+        "/api/v1/news/feeds" => &["limit", "offset", "q", "health",
+            "sourceType", "language", "categoryKey"],
+        "/api/v1/news/activation" => &["limit", "offset", "wave"],
+        "/api/v1/scanner/checks" =>
+            &["limit", "offset", "category", "severity"],
+        "/api/v1/studio/templates" =>
+            &["limit", "offset", "q", "category"],
+        _ if route_matches("/api/v1/news/articles/{id}/related", path) => PAGE,
+        _ if route_matches("/api/v1/news/articles/{id}", path) => PAGE,
+        _ if route_matches("/api/v1/news/provinces/{id}/articles", path) =>
+            &["limit", "offset", "cursor"],
+        _ if route_matches("/api/v1/news/sources/{id}", path) => PAGE,
+        _ if route_matches("/api/v1/news/clusters/{id}", path) => PAGE,
+        _ => return None,
+    })
+}
+
+/// Reject any query parameter the route does not declare (400
+/// `INVALID_QUERY`), including percent-encoded spellings of a
+/// declared name (handlers read raw names, so an encoded key would
+/// otherwise be silently ignored) and bare keys with no `=value`.
+/// The offending key is never echoed; the allowed names are static.
+fn validate_query_params(path: &str, query: &str) -> Result<(), HttpReply> {
+    let Some(allowed) = allowed_query_params(path) else {
+        return Ok(());
+    };
+    if query.len() > 4096 {
+        return Err(error_reply(
+            400, "INVALID_QUERY", "query string is too long"));
+    }
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = match pair.split_once('=') {
+            Some((k, _)) if !k.is_empty() => k,
+            _ => {
+                return Err(error_reply(
+                    400,
+                    "INVALID_QUERY",
+                    "query parameters must be name=value pairs",
+                ))
+            }
+        };
+        if !allowed.contains(&key) {
+            return Err(error_reply(
+                400,
+                "INVALID_QUERY",
+                &format!(
+                    "unknown query parameter for this route (allowed: {})",
+                    if allowed.is_empty() {
+                        "none".to_string()
+                    } else {
+                        allowed.join(", ")
+                    }),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn page_slice<'a, T>(items: &'a [T], page: &Page) -> &'a [T] {
@@ -450,18 +562,18 @@ fn light_status(cfg: &Config, admin: &AdminState) -> Value {
         "bind": "127.0.0.1",
         "port": cfg.port,
         "sections": {
-            "gateway": {"role": "nexaroute", "providers": cfg.providers.len(),
+            "gateway": {"role": "model gateway", "providers": cfg.providers.len(),
                         "providers_enabled": enabled,
                         "models_enabled": cfg.providers.iter().filter(|p| p.enabled)
                             .map(|p| p.models.len()).sum::<usize>(),
                         "tls_enabled": cfg.tls.enabled},
-            "orchestration": {"role": "matrix", "dag": true, "verifier": true, "memory": true},
-            "website": {"role": "maxrouter", "sites": counts.website_sites,
+            "orchestration": {"role": "agent orchestration", "dag": true, "verifier": true, "memory": true},
+            "website": {"role": "website models", "sites": counts.website_sites,
                         "mapped": counts.website_mapped},
-            "media": {"role": "ali-studio", "tools": counts.media_tools,
+            "media": {"role": "media studio", "tools": counts.media_tools,
                       "dispatchable": counts.media_dispatchable},
-            "news": {"role": "afghanistan-news backend", "feeds_configured": cfg.news_feeds.len()},
-            "scanner": {"role": "mr-scanner core",
+            "news": {"role": "news feeds and reader", "feeds_configured": cfg.news_feeds.len()},
+            "scanner": {"role": "host scanner",
                         "checks": counts.scanner_checks,
                         "probes": ["dns", "tcp", "http-banner", "confidence"]},
             "telegram": {"role": "telegram management and automation (Bot API only)",
@@ -681,6 +793,133 @@ fn news_language(query: &str) -> Result<Option<String>, HttpReply> {
 /// send, editorial writes, auth sessions) stay unwired until a
 /// persisted operator pack + user store exist — see
 /// docs/traceability-index.md. Returns None for non-news paths.
+/// Sources payload with stored counts that match the store.
+/// Wave 21 verify: bundled sources read "0 stored" while 146
+/// stories were stored, because older ingests recorded the feed
+/// URL as `source_name` and the registry counted only the
+/// bundled title (and listed the URL as a duplicate source).
+/// Count by title OR feed URL; drop the URL-named duplicates.
+fn news_sources_payload(
+    db: &unified_news::store::NewsDb,
+) -> Value {
+    let pack = unified_news::bundled::bundled_pack();
+    let mut v = unified_news::admin::sources_registry(db, &pack);
+    let feed_urls: Vec<&str> =
+        pack.feeds.iter().map(|f| f.xml_url.as_str()).collect();
+    if let Some(items) = v["items"].as_array_mut() {
+        items.retain(|item| {
+            let name = item["name"].as_str().unwrap_or("");
+            item["feedUrl"].is_string() || !feed_urls.contains(&name)
+        });
+        for item in items.iter_mut() {
+            let name = item["name"].as_str().unwrap_or("").to_string();
+            let feed_url =
+                item["feedUrl"].as_str().unwrap_or("").to_string();
+            let count = db.articles.iter()
+                .filter(|a| a.is_public()
+                    && (a.source_name == name
+                        || (!feed_url.is_empty()
+                            && a.source_name == feed_url)))
+                .count();
+            item["articleCount"] = json!(count);
+            item["stored_count"] = json!(count);
+        }
+    }
+    v["stored_total"] = json!(db.articles.iter()
+        .filter(|a| a.is_public()).count());
+    v["source_pack"] =
+        json!("bundled vetted pack (operator pack persistence not wired yet)");
+    v
+}
+
+fn reader_escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;")
+        .replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Reader search page, wired in the unified binary. Wave 21
+/// verify: `/reader/search?q=Kabul` rendered "No stories yet"
+/// for a stored English story because the news crate's render
+/// filtered by the reader settings language (default fa), and
+/// its form had no action/method so submitting dropped `q`.
+/// An explicit search is not language-filtered here.
+fn reader_search_html(
+    db: &unified_news::store::NewsDb,
+    query: &str,
+) -> String {
+    let mut body = format!(
+        "<h2>Search</h2><form method=\"get\" action=\"/reader/search\">\
+         <label>Search <input name=\"q\" value=\"{}\"></label>\
+         <button type=\"submit\">Search</button></form>",
+        reader_escape(query));
+    if query.trim().chars().count() >= 2 {
+        match unified_news::api::search_articles_ranked(
+            db, query, None, None, 30)
+        {
+            Ok(results) => {
+                let items = results["items"].as_array()
+                    .cloned().unwrap_or_default();
+                if items.is_empty() {
+                    body.push_str(&format!(
+                        "<p class=\"muted\">No stories match \
+                         &ldquo;{}&rdquo; in the local store yet. \
+                         Fetch a feed from the News panel, then \
+                         search again.</p>",
+                        reader_escape(query)));
+                } else {
+                    body.push_str(&format!(
+                        "<p class=\"muted\">{} result(s) for \
+                         &ldquo;{}&rdquo;</p>",
+                        items.len(), reader_escape(query)));
+                    for item in &items {
+                        let id = item["id"].as_str().unwrap_or("");
+                        let title =
+                            item["title"].as_str().unwrap_or("Untitled");
+                        let source = item["source"]["name"]
+                            .as_str().unwrap_or("");
+                        let summary =
+                            item["summary"].as_str().unwrap_or("");
+                        body.push_str(&format!(
+                            "<article class=\"card\">\
+                             <h3><a href=\"/reader/article/{}\">{}</a></h3>",
+                            reader_escape(id), reader_escape(title)));
+                        if !summary.is_empty() {
+                            body.push_str(&format!(
+                                "<p>{}</p>", reader_escape(summary)));
+                        }
+                        if !source.is_empty() {
+                            body.push_str(&format!(
+                                "<p class=\"muted\">{}</p>",
+                                reader_escape(source)));
+                        }
+                        body.push_str("</article>");
+                    }
+                }
+            }
+            Err(e) => {
+                body.push_str(&format!(
+                    "<p class=\"muted\">Search failed: {}</p>",
+                    reader_escape(&e.message)));
+            }
+        }
+    } else if !query.trim().is_empty() {
+        body.push_str(
+            "<p class=\"muted\">Type at least 2 characters to \
+             search the stored stories.</p>");
+    }
+    format!(
+        "<!DOCTYPE html><html lang=\"en\" dir=\"ltr\"><head>\
+         <meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, \
+         initial-scale=1\"><title>Search — News reader</title>\
+         </head><body><nav><a href=\"/reader/\">Home</a> \
+         <a href=\"/reader/search\">Search</a> \
+         <a href=\"/reader/saved\">Saved</a> \
+         <a href=\"/reader/settings\">Settings</a></nav>\
+         <main>{body}</main></body></html>")
+}
+
+
 fn news_route(
     path: &str,
     query: &str,
@@ -778,11 +1017,7 @@ fn news_route(
             ))
         }
         "/api/v1/news/provinces" => ok(news_api::provinces(&db)),
-        "/api/v1/news/sources" => {
-            let mut v = news_admin::sources_registry(&db, &bundled::bundled_pack());
-            v["source_pack"] = json!("bundled vetted pack (operator pack persistence not wired yet)");
-            ok(v)
-        }
+        "/api/v1/news/sources" => ok(news_sources_payload(&db)),
         "/api/v1/news/trending" => {
             let window = match param(query, "window_hours")
                 .or_else(|| param(query, "window"))
@@ -1075,6 +1310,9 @@ fn route_inner(
             "METHOD_NOT_ALLOWED",
             "screen APIs are read-only; use GET",
         );
+    }
+    if let Err(r) = validate_query_params(path, query) {
+        return r;
     }
     let page = |query: &str| parse_page(query);
     match path {
@@ -1634,6 +1872,153 @@ fn save_webpush(admin: &AdminState,
             "web-push store replace failed"))
 }
 
+
+/// POST /reader/settings: strict JSON patch over persisted reader
+/// settings, validated by the news crate (normalize + validate in
+/// `update_persisted`); unknown/wrong-typed fields are 400s.
+fn reader_settings_update(path: &std::path::Path, body: &Value) -> HttpReply {
+    let Some(obj) = body.as_object() else {
+        return error_reply(400, "INVALID_BODY",
+            "reader settings body must be a JSON object");
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "language" | "theme" | "textScale"
+            | "text_scale" | "dataSaver" | "data_saver"
+            | "cacheBudgetMb" | "cache_budget_mb" | "serverUrl"
+            | "server_url" | "topics" | "followedProvince"
+            | "followed_province")
+        {
+            return error_reply(400, "INVALID_BODY",
+                "unknown reader settings field");
+        }
+    }
+    let get_str = |keys: &[&str]| -> Result<Option<Option<String>>, HttpReply> {
+        for key in keys {
+            if let Some(v) = obj.get(*key) {
+                return match v {
+                    Value::Null => Ok(Some(None)),
+                    Value::String(t) if t.chars().count() <= 2048 =>
+                        Ok(Some(Some(t.clone()))),
+                    _ => Err(error_reply(400, "INVALID_BODY",
+                        "reader settings string field is invalid")),
+                };
+            }
+        }
+        Ok(None)
+    };
+    let language = match get_str(&["language"]) { Ok(v) => v, Err(r) => return r };
+    let theme = match get_str(&["theme"]) { Ok(v) => v, Err(r) => return r };
+    let server_url = match get_str(&["serverUrl", "server_url"]) {
+        Ok(v) => v, Err(r) => return r };
+    let province = match get_str(&["followedProvince", "followed_province"]) {
+        Ok(v) => v, Err(r) => return r };
+    let text_scale = match obj.get("textScale").or_else(|| obj.get("text_scale")) {
+        None => None,
+        Some(v) => match v.as_f64().filter(|n| (0.8..=1.6).contains(n)) {
+            Some(n) => Some(n),
+            None => return error_reply(400, "INVALID_BODY",
+                "textScale must be a number 0.8..=1.6"),
+        },
+    };
+    let data_saver = match obj.get("dataSaver").or_else(|| obj.get("data_saver")) {
+        None => None,
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => return error_reply(400, "INVALID_BODY",
+                "dataSaver must be a boolean"),
+        },
+    };
+    let cache_mb = match obj.get("cacheBudgetMb")
+        .or_else(|| obj.get("cache_budget_mb"))
+    {
+        None => None,
+        Some(v) => match v.as_u64().filter(|n| *n <= 1024) {
+            Some(n) => Some(n),
+            None => return error_reply(400, "INVALID_BODY",
+                "cacheBudgetMb must be an integer 0..=1024"),
+        },
+    };
+    let topics = match obj.get("topics") {
+        None => None,
+        Some(Value::Array(items)) if items.len() <= 32 => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str().filter(|t| t.chars().count() <= 64) {
+                    Some(t) => out.push(t.to_string()),
+                    None => return error_reply(400, "INVALID_BODY",
+                        "topics must be strings of at most 64 characters"),
+                }
+            }
+            Some(out)
+        }
+        Some(_) => return error_reply(400, "INVALID_BODY",
+            "topics must be an array of at most 32 strings"),
+    };
+    let updated = unified_news::console::ReaderState::update_persisted(
+        path, |state| {
+            if let Some(Some(v)) = &language { state.settings.language = v.clone(); }
+            if let Some(Some(v)) = &theme { state.settings.theme = v.clone(); }
+            if let Some(v) = &server_url { state.settings.server_url = v.clone(); }
+            if let Some(v) = &province {
+                state.settings.followed_province = v.clone();
+            }
+            if let Some(n) = text_scale { state.settings.text_scale = n; }
+            if let Some(b) = data_saver { state.settings.data_saver = b; }
+            if let Some(n) = cache_mb {
+                state.settings.cache_budget_bytes = n * 1024 * 1024;
+            }
+            if let Some(t) = &topics { state.settings.topics = t.clone(); }
+            state.onboarded = true;
+            Ok(())
+        });
+    match updated {
+        Ok((state, ())) => ok(json!({
+            "settings": {
+                "language": state.settings.language,
+                "theme": state.settings.theme,
+                "textScale": state.settings.text_scale,
+                "dataSaver": state.settings.data_saver,
+                "cacheBudgetMb": state.settings.cache_budget_bytes / (1024 * 1024),
+                "serverUrl": state.settings.server_url,
+                "topics": state.settings.topics,
+                "followedProvince": state.settings.followed_province,
+            },
+            "persisted": true,
+        })),
+        Err(e) => error_reply(422, "READER_SETTINGS_INVALID", &e),
+    }
+}
+
+/// POST /reader/saved {article_id}: toggle a saved story in the
+/// persisted reader state.
+fn reader_saved_toggle(path: &std::path::Path, body: &Value) -> HttpReply {
+    let Some(obj) = body.as_object() else {
+        return error_reply(400, "INVALID_BODY",
+            "saved body must be a JSON object");
+    };
+    if obj.keys().any(|k| k != "article_id" && k != "articleId") {
+        return error_reply(400, "INVALID_BODY", "unknown saved field");
+    }
+    let Some(id) = obj.get("article_id").or_else(|| obj.get("articleId"))
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty() && t.chars().count() <= 200)
+    else {
+        return error_reply(400, "INVALID_BODY",
+            "article_id is required (at most 200 characters)");
+    };
+    let id = id.to_string();
+    match unified_news::console::ReaderState::update_persisted(
+        path, |state| Ok(state.toggle_saved(&id)))
+    {
+        Ok((state, saved)) => ok(json!({
+            "article_id": id, "saved": saved,
+            "saved_count": state.saved_ids.len(), "persisted": true,
+        })),
+        Err(_) => error_reply(503, "READER_STATE_UNAVAILABLE",
+            "persisted reader state is corrupt or unreadable"),
+    }
+}
+
 pub(crate) fn news_public_route(
     method: &str,
     path: &str,
@@ -1663,9 +2048,23 @@ pub(crate) fn news_public_route(
         Err(r) => return Some(r),
     };
     if path == "/reader" || path.starts_with("/reader/") {
+        // Wave 21 reader settings wiring: persisted ReaderState
+        // (data_dir/news-reader.json) instead of a fresh default on
+        // every render, so language/theme/saved stories survive.
+        let reader_path = data_path(admin, &["news-reader.json"]);
+        if method == "POST"
+            && matches!(path, "/reader/settings" | "/reader/settings/")
+        {
+            return Some(reader_settings_update(&reader_path, body));
+        }
+        if method == "POST"
+            && matches!(path, "/reader/saved" | "/reader/saved/")
+        {
+            return Some(reader_saved_toggle(&reader_path, body));
+        }
         if method != "GET" {
             return Some(error_reply(405, "METHOD_NOT_ALLOWED",
-                "reader pages are read-only"));
+                "reader pages are read-only (POST /reader/settings and /reader/saved update local reader state)"));
         }
         let raw = if query.is_empty() {
             path.to_string()
@@ -1677,7 +2076,25 @@ pub(crate) fn news_public_route(
             Err(e) => return Some(error_reply(e.status, e.code, &e.message)),
         };
         let pack = unified_news::bundled::bundled_pack();
-        let state = unified_news::console::ReaderState::new();
+        let state = match unified_news::console::ReaderState::load_from_path(
+            &reader_path)
+        {
+            Ok(state) => state,
+            Err(_) => return Some(error_reply(
+                503, "READER_STATE_UNAVAILABLE",
+                "persisted reader state is corrupt or unreadable; it is never silently reset")),
+        };
+        // Search is wired here (unfiltered by settings language,
+        // working GET form); other sections render in the news
+        // crate as before.
+        if let unified_news::console::ReaderRoute::Search(q) = &route {
+            return Some((200, "text/html; charset=utf-8".to_string(),
+                vec![
+                    ("Cache-Control".into(), "no-store".into()),
+                    ("X-Content-Type-Options".into(), "nosniff".into()),
+                    ("Referrer-Policy".into(), "no-referrer".into()),
+                ], reader_search_html(&db, q)));
+        }
         return Some(match unified_news::console::render_reader_html(
             &db, &pack, &state, &route, unified_core::now_ms()) {
             Ok(html) => (200, "text/html; charset=utf-8".to_string(), vec![
@@ -1775,6 +2192,13 @@ mod tests {
         assert!(parse_page("limit=201").is_err());
         assert!(parse_page("limit=abc").is_err());
         assert!(parse_page("offset=-1").is_err());
+        // Bug hunt 2026-12-26: malformed percent-encoding, duplicate
+        // keys, and over-long queries used to fall back to the
+        // defaults silently instead of the documented 400.
+        assert!(parse_page("limit=%zz").is_err());
+        assert!(parse_page("limit=1&limit=2").is_err());
+        assert!(parse_page("offset=1&offset=2").is_err());
+        assert!(parse_page(&format!("limit=1&pad={}", "x".repeat(5000))).is_err());
         let page = parse_page("limit=2&offset=1").unwrap();
         assert_eq!((page.limit, page.offset), (2, 1));
         assert_eq!(param("q=hello%20world+x", "q").as_deref(), Some("hello world x"));
@@ -1785,6 +2209,81 @@ mod tests {
         assert_eq!(v["ok"], false);
         assert_eq!(v["error"]["code"], "INVALID_QUERY");
         assert_eq!(v["meta"]["version"], "v0.1");
+    }
+
+    #[test]
+    fn wave21_reader_search_and_source_stored_counts() {
+        // English story, default reader language fa: search must
+        // still find it (explicit q is not language-filtered),
+        // and the form must submit q via GET.
+        let dir = std::env::temp_dir().join(format!(
+            "unified-reader-search-{}-{}", std::process::id(),
+            unified_core::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("news.jsonl");
+        let pack = unified_news::bundled::bundled_pack();
+        let feed = &pack.feeds[0];
+        // Legacy shape: source_name is the feed URL, not the
+        // bundled title (the "0 stored" verify defect).
+        let meta = unified_news::store::FeedMeta {
+            source_name: feed.xml_url.clone(),
+            feed_url: feed.xml_url.clone(),
+            ..Default::default()
+        };
+        let xml = "<rss version=\"2.0\"><channel><title>T</title>            <item><title>Kabul bakery opens in Shar-e Naw</title>            <link>https://example.com/bakery</link>            <description>Fresh bread</description></item>            </channel></rss>";
+        unified_news::pipeline::ingest_xml_to_store_path(
+            &store, xml, &meta).unwrap();
+        let db = unified_news::store::NewsDb::open(&store).unwrap();
+        let html = reader_search_html(&db, "Kabul");
+        assert!(html.contains("Kabul bakery opens"), "{html}");
+        assert!(html.contains(
+            "method=\"get\" action=\"/reader/search\""));
+        assert!(html.contains("name=\"q\" value=\"Kabul\""));
+        assert!(!html.contains("No stories yet"), "{html}");
+        let empty = reader_search_html(&db, "zzzznope");
+        assert!(empty.contains("No stories match"), "{empty}");
+        // Stored count for the bundled source counts the legacy
+        // URL-named story; no duplicate URL source row.
+        let v = news_sources_payload(&db);
+        assert_eq!(v["stored_total"], json!(1));
+        let items = v["items"].as_array().unwrap();
+        let bundled = items.iter()
+            .find(|i| i["name"] == json!(feed.title)).unwrap();
+        assert_eq!(bundled["articleCount"], json!(1), "{v}");
+        assert_eq!(bundled["stored_count"], json!(1));
+        assert!(!items.iter().any(
+            |i| i["name"] == json!(feed.xml_url)), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave21_reader_settings_persist_and_validate() {
+        let dir = std::env::temp_dir().join(format!(
+            "unified-reader-test-{}-{}", std::process::id(),
+            unified_core::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("news-reader.json");
+        let (code, _, _, body) = reader_settings_update(&path, &json!({
+            "language": "en", "theme": "dark", "textScale": 1.2,
+            "dataSaver": true, "cacheBudgetMb": 25 }));
+        assert_eq!(code, 200, "{body}");
+        let state = unified_news::console::ReaderState::load_from_path(&path)
+            .unwrap();
+        assert_eq!(state.settings.language, "en");
+        assert_eq!(state.settings.theme, "dark");
+        assert!(state.settings.data_saver);
+        // Strict: unknown field and bad values are 400s, file intact.
+        assert_eq!(reader_settings_update(&path,
+            &json!({"bogus": 1})).0, 400);
+        assert_eq!(reader_settings_update(&path,
+            &json!({"textScale": 9})).0, 400);
+        assert_eq!(reader_settings_update(&path,
+            &json!({"language": "xx"})).0, 422);
+        let (code, _, _, body) = reader_saved_toggle(&path,
+            &json!({"article_id": "a1"}));
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("\"saved\":true"), "{body}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1802,6 +2301,18 @@ mod tests {
         assert_eq!(v["plain"], "Kabul bakery");
         assert!(!v["note"].as_str().unwrap().contains("abc123"));
         assert!(!v["link"].as_str().unwrap().contains("pass"));
+        // Spaced/colon secret forms must reach the redactor too.
+        for note in [
+            "Authorization: Bearer hunter2value",
+            "Cookie: session=hunter2value; theme=dark",
+            "x-api-key: hunter2value",
+            "\"api_key\": \"hunter2value\"",
+            "password: hunter2value",
+        ] {
+            let v = scrub_value(&json!({ "note": note }));
+            assert!(!v["note"].as_str().unwrap().contains("hunter2value"),
+                "leaked: {note} -> {v}");
+        }
         // Static counts are stable across calls (cached once).
         assert_eq!(static_counts().scanner_checks, static_counts().scanner_checks);
         assert!(static_counts().scanner_checks > 0);
@@ -1837,5 +2348,49 @@ mod tests {
         ops.dedup();
         assert_eq!(ops.len(), ROUTES.len());
         assert_eq!(ROUTES.len(), 35);
+    }
+
+    #[test]
+    fn lane_d_api_unknown_query_params_rejected() {
+        // Every declared route has an allowlist (templates included).
+        for (template, _, _) in ROUTES {
+            let sample = template.replace("{id}", "abc");
+            assert!(allowed_query_params(&sample).is_some(),
+                "no query allowlist for {template}");
+        }
+        // Unknown parameters are a 400, on list and non-list routes.
+        for (path, query) in [
+            ("/api/v1/status", "bogus=1"),
+            ("/api/v1/status", "limit=1"),
+            ("/api/v1/models", "limit=1&bogus=2"),
+            ("/api/v1/news/search", "q=kabul&bogus=1"),
+            ("/api/v1/news/articles/abc", "bogus=1"),
+            ("/api/v1/scanner/checks", "category=headers&bogus=1"),
+            // Percent-encoded spelling of a declared name: handlers
+            // read raw names, so this must not be silently ignored.
+            ("/api/v1/models", "%6cimit=1"),
+            // Bare key with no value.
+            ("/api/v1/models", "limit"),
+            ("/api/v1/models", "=1"),
+        ] {
+            let err = validate_query_params(path, query).unwrap_err();
+            assert_eq!(err.0, 400, "{path}?{query}");
+            assert!(err.3.contains("INVALID_QUERY"), "{}", err.3);
+            assert!(!err.3.contains("bogus"), "key echoed: {}", err.3);
+        }
+        // Declared parameters still pass, empty query passes, and an
+        // unknown route is left to the router's 404.
+        for (path, query) in [
+            ("/api/v1/status", ""),
+            ("/api/v1/models", "limit=1&offset=0"),
+            ("/api/v1/news/search", "q=kabul&category=x&language=en"),
+            ("/api/v1/news/articles", "sort=newest&breaking=1&cursor=abc"),
+            ("/api/v1/news/feeds", "q=x&sourceType=rss&categoryKey=y"),
+            ("/api/v1/monitor/timeline", "section=news&limit=5"),
+            ("/api/v1/nope", "bogus=1"),
+        ] {
+            assert!(validate_query_params(path, query).is_ok(),
+                "{path}?{query}");
+        }
     }
 }

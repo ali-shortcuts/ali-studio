@@ -10,7 +10,8 @@
 #   mingw-w64 (x86_64-w64-mingw32-gcc on PATH) - needed to link and to
 #     compile C dependencies such as ring
 #   NSIS (makensis on PATH)
-# The NSIS setup also installs LICENSE-MIT, LICENSE-APACHE,
+# The NSIS setup also installs webchat\ (English web-chat assets),
+# LICENSE-MIT, LICENSE-APACHE,
 # THIRD-PARTY-NOTICES.md and OFL.txt (bundled Liberation Sans licence);
 # this script verifies those inputs exist before running makensis.
 # Outputs (all in dist\windows\): unified.exe,
@@ -90,7 +91,9 @@ Copy-Item $Exe (Join-Path $WinDistDir "unified.exe") -Force
 Write-Host "Binary:    $WinDistDir\unified.exe"
 
 foreach ($LicenceFile in @("LICENSE-MIT", "LICENSE-APACHE",
-        "THIRD-PARTY-NOTICES.md", "crates\ali-studio\assets\OFL.txt")) {
+        "THIRD-PARTY-NOTICES.md", "crates\ali-studio\assets\OFL.txt",
+        "webchat\index.html", "webchat\style.css", "webchat\logic.js",
+        "webchat\app.js", "webchat\README.md")) {
     if (-not (Test-Path (Join-Path $RepoDir $LicenceFile))) {
         Write-Error "Licence/notice file not found: $LicenceFile"
         exit 1
