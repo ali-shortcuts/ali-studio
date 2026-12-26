@@ -204,27 +204,50 @@ impl Usage {
     }
 
     /// Parse an OpenAI usage object (cache details included).
+    /// Both sides must be reported (or derivable from a reported
+    /// `total_tokens`): a missing side is unknown, not zero —
+    /// returning `Some(usage)` with a fabricated 0 suppressed the
+    /// caller's estimate and under-billed quota/ledger.
     pub fn from_openai_json(v: &Value) -> Option<Self> {
         let cached =
             v["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0) as usize;
+        let total = v["total_tokens"].as_u64().map(|n| n as usize);
+        let prompt = match (v["prompt_tokens"].as_u64(), total, v["completion_tokens"].as_u64()) {
+            (Some(p), _, _) => p as usize,
+            (None, Some(t), Some(c)) => t.saturating_sub(c as usize),
+            _ => return None,
+        };
+        let completion = match (v["completion_tokens"].as_u64(), total) {
+            (Some(c), _) => c as usize,
+            (None, Some(t)) => t.saturating_sub(prompt),
+            _ => return None,
+        };
         // prompt_tokens already includes cached tokens; an upstream
         // reporting cached > prompt is inconsistent — clamp the
         // total up so the subset invariant always holds.
-        let prompt = (v["prompt_tokens"].as_u64()? as usize).max(cached);
-        Some(
-            Self::new(
-                prompt,
-                v["completion_tokens"].as_u64().unwrap_or(0) as usize,
-            )
-            .with_cache(cached, 0),
-        )
+        Some(Self::new(prompt.max(cached), completion).with_cache(cached, 0))
     }
 
     /// Parse an Anthropic usage object (cache fields included).
+    /// `None` when input or output was not reported at all (an
+    /// empty/absent usage object is unknown usage, never 0/0).
+    /// Prompt-side Anthropic usage from a `message_start` event,
+    /// where output tokens are not final yet. Completion is left
+    /// 0 for the caller to fill from `message_delta`; this is a
+    /// partial merge input, never a complete reported usage.
+    pub fn from_anthropic_prompt_json(v: &Value) -> Self {
+        Self::from_anthropic_parts(
+            v["input_tokens"].as_u64().unwrap_or(0) as usize,
+            0,
+            v["cache_read_input_tokens"].as_u64().unwrap_or(0) as usize,
+            v["cache_creation_input_tokens"].as_u64().unwrap_or(0) as usize,
+        )
+    }
+
     pub fn from_anthropic_json(v: &Value) -> Option<Self> {
         Some(Self::from_anthropic_parts(
-            v["input_tokens"].as_u64().unwrap_or(0) as usize,
-            v["output_tokens"].as_u64().unwrap_or(0) as usize,
+            v["input_tokens"].as_u64()? as usize,
+            v["output_tokens"].as_u64()? as usize,
             v["cache_read_input_tokens"].as_u64().unwrap_or(0) as usize,
             v["cache_creation_input_tokens"].as_u64().unwrap_or(0) as usize,
         ))
@@ -1522,7 +1545,7 @@ impl AnthropicToOpenAiStream {
             }
             "message_start" => {
                 let u = &v["message"]["usage"];
-                let parsed = Usage::from_anthropic_json(u).unwrap_or_default();
+                let parsed = Usage::from_anthropic_prompt_json(u);
                 self.usage.prompt_tokens = parsed.prompt_tokens;
                 self.usage.cache_read_tokens = parsed.cache_read_tokens;
                 self.usage.cache_creation_tokens = parsed.cache_creation_tokens;
@@ -2284,7 +2307,7 @@ impl Pump {
                     "message_start" => {
                         let u = &v["message"]["usage"];
                         let mut usage = self.reported.unwrap_or_default();
-                        let parsed = Usage::from_anthropic_json(u).unwrap_or_default();
+                        let parsed = Usage::from_anthropic_prompt_json(u);
                         usage.prompt_tokens = parsed.prompt_tokens;
                         usage.cache_read_tokens = parsed.cache_read_tokens;
                         usage.cache_creation_tokens = parsed.cache_creation_tokens;
@@ -3521,7 +3544,7 @@ fn finish_plain_stream(
             .ok_or_else(|| {
                 format!(
                     "malformed HTTP response from {host}:{port}: {}",
-                    &status_line[..status_line.len().min(120)]
+                    status_line.chars().take(120).collect::<String>()
                 )
             })?;
         if (100..200).contains(&status) && status != 101 {

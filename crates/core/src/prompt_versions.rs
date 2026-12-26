@@ -9,7 +9,8 @@
 //!   change under it. Versions are numbered monotonically per name.
 //! - A *label* (`production`, `staging`, …) is a movable pointer to a
 //!   version hash. Promote = move the label; rollback = move it back
-//!   along the recorded label history (every move is kept, hash-only).
+//!   along the recorded label history (hash-only, bounded by
+//!   [`MAX_LABEL_HISTORY`]; the flooding label trims itself).
 //! - Monitor link is **hash-only**: [`PromptVersion::monitor_link`] /
 //!   [`PromptVersion::apply_to_event`] attach `promptname`,
 //!   `promptversion`, `promptversion_hash`, `promptchars` to a bug
@@ -24,7 +25,10 @@
 //! hand-edited/tampered version is rejected loudly, not served.
 //!
 //! Caps (honest errors, no silent truncation): [`MAX_PROMPT_BYTES`]
-//! per prompt, [`MAX_VERSIONS_PER_NAME`], [`MAX_NAMES`].
+//! per prompt, [`MAX_VERSIONS_PER_NAME`], [`MAX_NAMES`]. The one
+//! evicting cap is [`MAX_LABEL_HISTORY`]: label moves are an audit
+//! trail, so the oldest are dropped past the cap instead of
+//! refusing a promote/rollback when it is needed most.
 //!
 //! # Integration note (gateway / orchestration lane)
 //! ```ignore
@@ -52,6 +56,10 @@ pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 pub const MAX_VERSIONS_PER_NAME: usize = 1_000;
 /// Hard cap on distinct prompt names in one registry.
 pub const MAX_NAMES: usize = 256;
+/// Hard cap on retained label moves. Past it moves are evicted
+/// (see `push_label_history`): rollback depth is bounded, label
+/// pointers themselves are never evicted.
+pub const MAX_LABEL_HISTORY: usize = 4_096;
 /// The label production traffic resolves by default.
 pub const PRODUCTION_LABEL: &str = "production";
 
@@ -131,8 +139,20 @@ pub struct PromptRegistry {
 fn label_key(name: &str, label: &str) -> String { format!("{name}\u{1}{label}") }
 
 fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 128
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    // Segment-wise: ".", "..", "a//b", "a/./b", "-x" and "x."
+    // passed the old charset check; a prompt/label name is an
+    // identifier, and path-like spellings alias/confuse lookups.
+    !name.is_empty()
+        && name.len() <= 128
+        && name.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+                })
+                && segment.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+                && segment.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+                && !segment.contains("..")
+        })
 }
 
 /// Group a hex hash in 8-char dash-separated chunks for monitor
@@ -191,7 +211,9 @@ impl PromptRegistry {
                 "version cap reached for {name} ({MAX_VERSIONS_PER_NAME})"));
         }
         let version = self.versions.iter().filter(|v| v.name == name)
-            .map(|v| v.version).max().unwrap_or(0) + 1;
+            .map(|v| v.version).max().unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| format!("version counter exhausted for {name}"))?;
         let v = PromptVersion {
             name: name.to_string(),
             version,
@@ -249,7 +271,7 @@ impl PromptRegistry {
             from_hash: from, to_hash: hash.into(),
             at_ms: now_ms, rollback: false,
         };
-        self.label_history.push(mv.clone());
+        self.push_label_history(mv.clone());
         Ok(mv)
     }
 
@@ -285,6 +307,13 @@ impl PromptRegistry {
                 stack.push(m.to_hash.clone());
             }
         }
+        if stack.is_empty() {
+            // The label pointer survives history eviction; with no
+            // retained moves there is simply nothing to roll back
+            // to (not a disagreement).
+            return Err(format!(
+                "nothing to roll back to for {name:?} label {label:?}"));
+        }
         if stack.last() != Some(&current) {
             return Err(format!(
                 "label {label:?} for {name:?} disagrees with its history"));
@@ -300,11 +329,45 @@ impl PromptRegistry {
             from_hash: Some(current), to_hash: previous,
             at_ms: now_ms, rollback: true,
         };
-        self.label_history.push(mv.clone());
+        self.push_label_history(mv.clone());
         Ok(mv)
     }
 
     pub fn label_history(&self) -> &[LabelMove] { &self.label_history }
+
+    /// Append a move, evicting past [`MAX_LABEL_HISTORY`].
+    /// Eviction trims the oldest move of whichever label holds
+    /// the most retained history, so one flooding label trims
+    /// itself instead of wiping a quiet label's rollback depth;
+    /// a label's most recent move is evicted only when every
+    /// retained move is some label's most recent (more distinct
+    /// labels than the cap), oldest first. Keeping the latest
+    /// move keeps the pointer consistent with its retained
+    /// history. Evicted depth is simply no longer roll-backable;
+    /// pointers and versions are never evicted.
+    fn push_label_history(&mut self, mv: LabelMove) {
+        self.label_history.push(mv);
+        while self.label_history.len() > MAX_LABEL_HISTORY {
+            // Retained count and oldest index per (name, label).
+            let mut per_label: std::collections::HashMap<(&str, &str), (usize, usize)> =
+                std::collections::HashMap::new();
+            for (i, m) in self.label_history.iter().enumerate() {
+                let entry = per_label
+                    .entry((m.name.as_str(), m.label.as_str()))
+                    .or_insert((0, i));
+                entry.0 += 1;
+            }
+            // Largest holder with depth to spare; ties go to the
+            // holder whose oldest move is oldest.
+            let victim = per_label
+                .values()
+                .filter(|(count, _)| *count > 1)
+                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+                .map(|(_, oldest)| *oldest)
+                .unwrap_or(0);
+            self.label_history.remove(victim);
+        }
+    }
 
     /// Verify every stored version still hashes to its id and labels
     /// point at real versions of the right prompt. Run on load.
@@ -322,8 +385,12 @@ impl PromptRegistry {
             if !valid_name(&v.name) {
                 return Err(format!("invalid prompt name: {:?}", v.name));
             }
-            if v.version == 0 {
-                return Err(format!("prompt {:?} has version 0", v.name));
+            if v.version == 0 || v.version > MAX_VERSIONS_PER_NAME as u64 {
+                // Versions are monotonic from 1 under the per-name
+                // cap, so anything larger is hand-edited; left in,
+                // the next register() overflowed the counter.
+                return Err(format!(
+                    "prompt {:?} has impossible version {}", v.name, v.version));
             }
             if !seen_versions.insert((v.name.clone(), v.version)) {
                 return Err(format!(
@@ -362,6 +429,12 @@ impl PromptRegistry {
                 Some(v) if v.name == name => {}
                 _ => return Err(format!("label {key:?} points at unknown/foreign hash")),
             }
+        }
+        if self.label_history.len() > MAX_LABEL_HISTORY {
+            // Same cap push_label_history enforces in memory: a
+            // hand-edited file must not smuggle an unbounded
+            // history past load.
+            return Err("label history exceeds cap".into());
         }
         for m in &self.label_history {
             if !valid_name(&m.name) || !valid_name(&m.label)
@@ -439,7 +512,15 @@ impl PromptRegistry {
     /// file is an error, never silently reset (that would lose the
     /// production pointer).
     pub fn load_or_empty(path: &Path) -> Result<Self, String> {
-        if path.is_file() { Self::load(path) } else { Ok(Self::new()) }
+        // Only a truly absent path is a first run. A directory or
+        // broken symlink is present-but-broken: returning an empty
+        // registry would silently drop the production pointer and
+        // the next save would replace the link.
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Self::load(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
+            Err(e) => Err(format!("stat {}: {e}", path.display())),
+        }
     }
 }
 
@@ -491,6 +572,59 @@ mod tests {
         assert!(reg.set_label("system", "production", &other.hash, 10).is_err());
         assert!(reg.set_label("system", "production", "deadbeef", 10).is_err());
         assert_eq!(reg.production("system").unwrap().version, 1);
+    }
+
+    #[test]
+    fn label_history_is_capped_and_flooding_label_trims_itself() {
+        let mut reg = PromptRegistry::new();
+        let v1 = reg.register("system", "v1 text", 1).unwrap();
+        let v2 = reg.register("system", "v2 text", 2).unwrap();
+        // Alternate the label far past the cap.
+        for i in 0..(MAX_LABEL_HISTORY + 500) {
+            let hash = if i % 2 == 0 { &v1.hash } else { &v2.hash };
+            reg.set_label("system", "production", hash, i as u64).unwrap();
+            assert!(reg.label_history().len() <= MAX_LABEL_HISTORY);
+        }
+        assert_eq!(reg.label_history().len(), MAX_LABEL_HISTORY);
+        // Oldest moves evicted, newest retained; pointer intact
+        // and consistent with the retained history.
+        assert_eq!(reg.label_history().last().unwrap().at_ms, (MAX_LABEL_HISTORY + 499) as u64);
+        assert_eq!(reg.production("system").unwrap().hash, reg.label_history().last().unwrap().to_hash);
+        reg.verify().unwrap();
+        // Rollback still works within retained depth, and the
+        // rollback move itself stays under the cap.
+        let before = reg.production("system").unwrap().version;
+        reg.rollback_label("system", "production", 999_999).unwrap();
+        assert_ne!(reg.production("system").unwrap().version, before);
+        assert!(reg.label_history().len() <= MAX_LABEL_HISTORY);
+        // A quiet label keeps its latest move (and its rollback)
+        // while another label floods the history.
+        let mut reg = PromptRegistry::new();
+        let a1 = reg.register("alpha", "a1", 1).unwrap();
+        let a2 = reg.register("alpha", "a2", 2).unwrap();
+        let b1 = reg.register("beta", "b1", 3).unwrap();
+        let b2 = reg.register("beta", "b2", 4).unwrap();
+        reg.set_label("alpha", "production", &a1.hash, 5).unwrap();
+        reg.set_label("alpha", "production", &a2.hash, 6).unwrap();
+        for i in 0..(MAX_LABEL_HISTORY + 100) {
+            let hash = if i % 2 == 0 { &b1.hash } else { &b2.hash };
+            reg.set_label("beta", "production", hash, 100 + i as u64).unwrap();
+        }
+        assert!(reg.label_history().len() <= MAX_LABEL_HISTORY);
+        assert_eq!(reg.production("alpha").unwrap().version, 2);
+        // Beta trimmed itself: alpha's whole (small) history
+        // survived, so its rollback still reaches v1.
+        reg.rollback_label("alpha", "production", 999_999).unwrap();
+        assert_eq!(reg.production("alpha").unwrap().version, 1);
+        // An over-cap history in a file is refused on load, like
+        // every other cap.
+        let mut reg = PromptRegistry::new();
+        let v1 = reg.register("system", "v1 text", 1).unwrap();
+        reg.set_label("system", "production", &v1.hash, 2).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&reg.to_json().unwrap()).unwrap();
+        let entry = value["label_history"][0].clone();
+        value["label_history"] = serde_json::Value::Array(vec![entry; MAX_LABEL_HISTORY + 1]);
+        assert!(PromptRegistry::from_json(&value.to_string()).is_err());
     }
 
     #[test]

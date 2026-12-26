@@ -478,14 +478,18 @@ pub fn parse_bedrock_response(v: &Value) -> Result<NormalizedResponse, GatewayEr
             }
         }
     }
-    let usage = v.get("usage").map(|u| {
-        let prompt = u["inputTokens"].as_u64().unwrap_or(0) as usize
+    // Input and output must both be reported; a partial/empty
+    // usage object is unknown usage, not fabricated zeros.
+    let usage = v.get("usage").and_then(|u| {
+        let output = u["outputTokens"].as_u64()? as usize;
+        let input = u["inputTokens"].as_u64()?;
+        let prompt = input as usize
             + u["cacheReadInputTokens"].as_u64().unwrap_or(0) as usize
             + u["cacheWriteInputTokens"].as_u64().unwrap_or(0) as usize;
-        Usage::new(prompt, u["outputTokens"].as_u64().unwrap_or(0) as usize).with_cache(
+        Some(Usage::new(prompt, output).with_cache(
             u["cacheReadInputTokens"].as_u64().unwrap_or(0) as usize,
             u["cacheWriteInputTokens"].as_u64().unwrap_or(0) as usize,
-        )
+        ))
     });
     Ok(NormalizedResponse {
         id: v["ResponseMetadata"]["RequestId"]
@@ -730,11 +734,10 @@ pub fn reassemble_bedrock_stream(bytes: &[u8]) -> Result<NormalizedResponse, Gat
             }
             "metadata" => {
                 let u = &frame.payload["usage"];
-                if u.is_object() {
-                    usage = Some(Usage::new(
-                        u["inputTokens"].as_u64().unwrap_or(0) as usize,
-                        u["outputTokens"].as_u64().unwrap_or(0) as usize,
-                    ));
+                if let (Some(input), Some(output)) =
+                    (u["inputTokens"].as_u64(), u["outputTokens"].as_u64())
+                {
+                    usage = Some(Usage::new(input as usize, output as usize));
                 }
             }
             _ => {}

@@ -852,14 +852,25 @@ pub fn parse_responses_response(v: &Value) -> Result<NormalizedResponse, Gateway
     } else {
         StopReason::EndTurn
     };
-    let usage = v.get("usage").filter(|u| !u.is_null()).map(|u| {
-        Usage::new(
-            u["input_tokens"].as_u64().unwrap_or(0) as usize,
-            u["output_tokens"].as_u64().unwrap_or(0) as usize,
-        )
-        .with_cache(
-            u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0) as usize,
-            0,
+    // Both sides must be reported (or derivable from total):
+    // an empty/partial usage object is unknown, not 0/0.
+    let usage = v.get("usage").filter(|u| !u.is_null()).and_then(|u| {
+        let total = u["total_tokens"].as_u64().map(|n| n as usize);
+        let input = match (u["input_tokens"].as_u64(), total, u["output_tokens"].as_u64()) {
+            (Some(i), _, _) => i as usize,
+            (None, Some(t), Some(o)) => t.saturating_sub(o as usize),
+            _ => return None,
+        };
+        let output = match (u["output_tokens"].as_u64(), total) {
+            (Some(o), _) => o as usize,
+            (None, Some(t)) => t.saturating_sub(input),
+            _ => return None,
+        };
+        Some(
+            Usage::new(input, output).with_cache(
+                u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0) as usize,
+                0,
+            ),
         )
     });
     Ok(NormalizedResponse {
@@ -1685,11 +1696,21 @@ pub fn reassemble_ollama_stream(payload: &str) -> Result<NormalizedResponse, Gat
 
 fn gemini_usage(v: &Value) -> Option<Usage> {
     let meta = &v["usageMetadata"];
-    let prompt = meta["promptTokenCount"].as_u64()?;
-    let completion = meta["candidatesTokenCount"].as_u64().unwrap_or(0)
-        + meta["thoughtsTokenCount"].as_u64().unwrap_or(0);
+    let prompt = meta["promptTokenCount"].as_u64()? as usize;
+    // Completion must be reported or derivable from the total;
+    // prompt-only metadata is partial, not completion=0.
+    let completion = match (
+        meta["candidatesTokenCount"].as_u64(),
+        meta["thoughtsTokenCount"].as_u64(),
+        meta["totalTokenCount"].as_u64(),
+    ) {
+        (Some(c), thoughts, _) => c as usize + thoughts.unwrap_or(0) as usize,
+        (None, Some(t), _) => t as usize,
+        (None, None, Some(total)) => (total as usize).saturating_sub(prompt),
+        _ => return None,
+    };
     let cached = meta["cachedContentTokenCount"].as_u64().unwrap_or(0) as usize;
-    Some(Usage::new(prompt as usize, completion as usize).with_cache(cached, 0))
+    Some(Usage::new(prompt, completion).with_cache(cached, 0))
 }
 
 fn gemini_stop(finish: Option<&str>, has_tools: bool) -> StopReason {
@@ -2351,11 +2372,10 @@ impl<R: Read> TranslatedStreamReader<R> {
             }
             "metadata" => {
                 let u = &frame.payload["usage"];
-                if u.is_object() {
-                    self.usage = Some(Usage::new(
-                        u["inputTokens"].as_u64().unwrap_or(0) as usize,
-                        u["outputTokens"].as_u64().unwrap_or(0) as usize,
-                    ));
+                if let (Some(input), Some(output)) =
+                    (u["inputTokens"].as_u64(), u["outputTokens"].as_u64())
+                {
+                    self.usage = Some(Usage::new(input as usize, output as usize));
                 }
             }
             _ => {}

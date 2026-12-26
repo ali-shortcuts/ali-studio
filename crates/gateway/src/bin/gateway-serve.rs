@@ -23,6 +23,19 @@
 //!   in the config file) enables hedged execution on the buffered
 //!   and streaming paths (default off; see the gateway crate docs)
 //!
+//! Hardening (wave 21): bounded connection threads
+//! (`GATEWAY_MAX_CONNECTIONS`, default 128; excess gets 503 +
+//! `Retry-After`), per-socket read/write idle timeouts
+//! (`GATEWAY_READ_TIMEOUT_SECS` 30 / `GATEWAY_WRITE_TIMEOUT_SECS`
+//! 60), Host validation (loopback binds only accept loopback
+//! Hosts — DNS-rebinding defence; override with
+//! `GATEWAY_ALLOWED_HOSTS=host[,host:port...]` or `*`), Origin /
+//! `Sec-Fetch-Site` checks on cross-origin browser requests
+//! (allow-list via `GATEWAY_ALLOWED_ORIGINS=origin[,...]`), and
+//! `/metrics` restricted to loopback peers unless admin auth is
+//! configured (then the admin token/session is required by the
+//! library on every peer).
+//!
 //! Routes: everything `Gateway::handle_http` serves (health/healthz/
 //! readyz/metrics, models + retrieve, chat, messages, count_tokens,
 //! responses, embeddings, Gemini generateContent, virtual-key and
@@ -30,7 +43,8 @@
 //! `x-api-key: ..`. Request bodies over the gateway limit get 413.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use unified_core::Config;
 use unified_gateway::ratelimit::{BucketConfig, Quota};
@@ -90,10 +104,36 @@ fn main() {
         .unwrap_or_else(|| "127.0.0.1".into());
     let listener = TcpListener::bind((bind.as_str(), port)).expect("bind gateway port");
     println!("gateway-serve listening on http://{bind}:{port}");
+    let cfg = Arc::new(ServeConfig::from_env(&bind));
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
+        // Thread cap: a connection flood must not spawn unbounded
+        // threads (slowloris / fd exhaustion). Excess connections
+        // get an immediate 503 + Retry-After, never a hang.
+        if active.fetch_add(1, Ordering::SeqCst) >= cfg.max_connections {
+            active.fetch_sub(1, Ordering::SeqCst);
+            let _ = stream.set_write_timeout(Some(cfg.write_timeout));
+            let err = unified_gateway::errors::GatewayError::overloaded(
+                "gateway connection limit reached; retry shortly", 1);
+            let (status, v) = err.render("openai");
+            write_buffered(&mut stream, status, "application/json",
+                           &err.headers(), &v.to_string());
+            continue;
+        }
+        let _ = stream.set_read_timeout(Some(cfg.read_timeout));
+        let _ = stream.set_write_timeout(Some(cfg.write_timeout));
+        let peer_loopback = stream
+            .peer_addr()
+            .map(|a| ip_is_loopback(a.ip()))
+            .unwrap_or(false);
         let gw = Arc::clone(&gw);
-        std::thread::spawn(move || handle_conn(&mut stream, &gw));
+        let cfg = Arc::clone(&cfg);
+        let active = Arc::clone(&active);
+        std::thread::spawn(move || {
+            let _guard = ConnGuard(active);
+            handle_conn(&mut stream, &gw, &cfg, peer_loopback)
+        });
     }
 }
 
@@ -132,7 +172,12 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn handle_conn(stream: &mut std::net::TcpStream, gw: &Gateway) {
+fn handle_conn(
+    stream: &mut std::net::TcpStream,
+    gw: &Gateway,
+    cfg: &ServeConfig,
+    peer_loopback: bool,
+) {
     let max_body = gw.limits.max_body_bytes;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
@@ -182,6 +227,13 @@ fn handle_conn(stream: &mut std::net::TcpStream, gw: &Gateway) {
                         }
                     }
                 }
+                if header_end.is_none() && buf.len() > 65_536 {
+                    bad_framing = Some("request headers too large");
+                    break;
+                }
+                if content_len > 32 * 1024 * 1024 {
+                    break; // answered 413 below without reading it all
+                }
                 if buf.len() > 32 * 1024 * 1024 + 65_536 {
                     break; // hard cap; answered 413 below
                 }
@@ -216,12 +268,48 @@ fn handle_conn(stream: &mut std::net::TcpStream, gw: &Gateway) {
     let mut it = head.split_whitespace();
     let method = it.next().unwrap_or("").to_string();
     let target = it.next().unwrap_or("").to_string();
+    let version = it.next().unwrap_or("").to_string();
+    if method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
+        || !target.starts_with('/')
+        || !matches!(version.as_str(), "HTTP/1.0" | "HTTP/1.1")
+    {
+        let err = unified_gateway::errors::GatewayError::invalid(
+            "request_line", "malformed HTTP request line");
+        let (status, v) = err.render("openai");
+        write_buffered(stream, status, "application/json", &[], &v.to_string());
+        return;
+    }
     let path = target.split('?').next().unwrap_or("").to_string();
     let api_key = extract_api_key(&head);
     let headers: Vec<(String, String)> = head.lines().skip(1).filter_map(|line| {
         let (n, v) = line.split_once(':')?;
         Some((n.trim().to_ascii_lowercase(), v.trim().to_string()))
     }).collect();
+
+    // Host / Origin / metrics-peer gate before any dispatch:
+    // DNS-rebinding and cross-origin browser abuse are refused
+    // here, where bind + peer facts exist.
+    if let Err((status, message)) = validate_request(
+        cfg, &method, &path, &headers, peer_loopback,
+    ) {
+        let err = if status == 401 {
+            unified_gateway::errors::GatewayError::authentication(message)
+        } else if status == 403 {
+            unified_gateway::errors::GatewayError::permission(message)
+        } else {
+            unified_gateway::errors::GatewayError::invalid("host", message)
+        };
+        let protocol = if path.ends_with("/messages")
+            || path.ends_with("/messages/count_tokens") {
+            "anthropic"
+        } else {
+            "openai"
+        };
+        let (status, v) = err.render(protocol);
+        write_buffered(stream, status, "application/json", &[], &v.to_string());
+        return;
+    }
 
     // Incremental streaming: stream:true chat is pumped through
     // handle_streaming; head + frames write+flush as produced, no
@@ -421,6 +509,243 @@ fn extract_api_key(head: &str) -> Option<String> {
     None
 }
 
+
+/// Standalone-server hardening configuration (wave 21).
+struct ServeConfig {
+    bind_loopback: bool,
+    max_connections: usize,
+    read_timeout: std::time::Duration,
+    write_timeout: std::time::Duration,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    /// Admin auth configured in this process (token or OIDC):
+    /// remote `/metrics` may then present credentials for the
+    /// library to verify; without it remote metrics are refused
+    /// outright (a presented header alone proves nothing).
+    admin_configured: bool,
+}
+
+impl ServeConfig {
+    fn from_env(bind: &str) -> Self {
+        let env_list = |name: &str| -> Vec<String> {
+            std::env::var(name)
+                .unwrap_or_default()
+                .split(',')
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .collect()
+        };
+        let env_usize = |name: &str, default: usize| -> usize {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(default)
+        };
+        Self {
+            bind_loopback: bind.trim().eq_ignore_ascii_case("localhost")
+                || bind
+                    .trim()
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .map(ip_is_loopback)
+                    .unwrap_or(false),
+            max_connections: env_usize("GATEWAY_MAX_CONNECTIONS", 128),
+            read_timeout: std::time::Duration::from_secs(
+                env_usize("GATEWAY_READ_TIMEOUT_SECS", 30) as u64,
+            ),
+            write_timeout: std::time::Duration::from_secs(
+                env_usize("GATEWAY_WRITE_TIMEOUT_SECS", 60) as u64,
+            ),
+            allowed_hosts: env_list("GATEWAY_ALLOWED_HOSTS"),
+            allowed_origins: env_list("GATEWAY_ALLOWED_ORIGINS"),
+            admin_configured: ["UNIFIED_GATEWAY_ADMIN_TOKEN", "UNIFIED_ADMIN_TOKEN"]
+                .iter()
+                .any(|name| {
+                    std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
+                })
+                || std::env::var("UNIFIED_GATEWAY_OIDC_ISSUER")
+                    .is_ok_and(|v| !v.trim().is_empty()),
+        }
+    }
+}
+
+/// Decrements the active-connection count when a handler thread
+/// ends, however it ends.
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Loopback including IPv4-mapped IPv6 (`::ffff:127.0.0.1`).
+fn ip_is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_loopback(),
+            None => v6.is_loopback(),
+        },
+        IpAddr::V4(v4) => v4.is_loopback(),
+    }
+}
+
+/// Split an authority (`host`, `host:port`, `[v6]`, `[v6]:port`)
+/// into (hostname lowercase without brackets, valid?). Userinfo,
+/// whitespace, controls and non-numeric ports are invalid.
+fn authority_host(authority: &str) -> Option<String> {
+    let authority = authority.trim();
+    if authority.is_empty()
+        || authority.chars().any(|c| c.is_whitespace() || c.is_control())
+        || authority.contains('@')
+        || authority.contains('/')
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if !tail.is_empty() {
+            let port = tail.strip_prefix(':')?;
+            port.parse::<u16>().ok()?;
+        }
+        let ip: IpAddr = host.parse().ok()?;
+        return Some(match ip {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(|v4| v4.to_string())
+                .unwrap_or_else(|| v6.to_string()),
+            IpAddr::V4(v4) => v4.to_string(),
+        });
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            port.parse::<u16>().ok()?;
+            host
+        }
+        _ => authority,
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
+        return None;
+    }
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+fn host_is_loopback_name(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<IpAddr>()
+            .map(ip_is_loopback)
+            .unwrap_or(false)
+}
+
+/// Host / Origin / metrics-peer validation. Returns
+/// `(status, message)` on refusal.
+fn validate_request(
+    cfg: &ServeConfig,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    peer_loopback: bool,
+) -> Result<(), (u16, &'static str)> {
+    let values = |name: &str| -> Vec<&str> {
+        headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+            .collect()
+    };
+    // Exactly one well-formed Host (HTTP/1.1 requires it; a
+    // duplicate is a smuggling/rebinding shape).
+    let hosts = values("host");
+    if hosts.len() != 1 {
+        return Err((400, "exactly one Host header is required"));
+    }
+    let authority = hosts[0].to_ascii_lowercase();
+    let host = authority_host(&authority)
+        .ok_or((400, "invalid Host header"))?;
+    if cfg.allowed_hosts.iter().any(|h| h == "*") {
+        // Operator explicitly disabled the Host allow-list.
+    } else if !cfg.allowed_hosts.is_empty() {
+        let allowed = cfg
+            .allowed_hosts
+            .iter()
+            .any(|entry| entry == &authority || entry == &host);
+        if !allowed {
+            return Err((403, "Host header is not in GATEWAY_ALLOWED_HOSTS"));
+        }
+    } else if cfg.bind_loopback && !host_is_loopback_name(&host) {
+        // A loopback bind reached under a public name is the
+        // DNS-rebinding shape: the browser thinks it is talking
+        // to the attacker's origin.
+        return Err((
+            403,
+            "Host header does not name this loopback gateway; \
+             set GATEWAY_ALLOWED_HOSTS if this name is intended",
+        ));
+    }
+    // Origin: same-origin, loopback-to-loopback, or allow-listed.
+    let origins = values("origin");
+    if origins.len() > 1 {
+        return Err((400, "duplicate Origin headers"));
+    }
+    let mut origin_allowed = false;
+    if let Some(origin) = origins.first() {
+        let origin_l = origin.to_ascii_lowercase();
+        if cfg
+            .allowed_origins
+            .iter()
+            .any(|o| o == "*" || o == &origin_l)
+        {
+            origin_allowed = true;
+        } else if *origin == "null" {
+            return Err((403, "Origin: null is not accepted"));
+        } else {
+            let origin_authority = origin_l
+                .strip_prefix("http://")
+                .or_else(|| origin_l.strip_prefix("https://"))
+                .filter(|rest| !rest.contains('/'))
+                .ok_or((400, "invalid Origin header"))?;
+            let origin_host = authority_host(origin_authority)
+                .ok_or((400, "invalid Origin header"))?;
+            origin_allowed = origin_authority == authority
+                || (cfg.bind_loopback && host_is_loopback_name(&origin_host));
+            if !origin_allowed {
+                return Err((
+                    403,
+                    "cross-origin browser requests are not accepted; \
+                     set GATEWAY_ALLOWED_ORIGINS if this origin is intended",
+                ));
+            }
+        }
+    }
+    // Browser form posts may carry no Origin on some paths but
+    // always carry Sec-Fetch-Site in modern browsers.
+    let mutating = !matches!(method, "GET" | "HEAD" | "OPTIONS");
+    if mutating
+        && !origin_allowed
+        && values("sec-fetch-site")
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case("cross-site"))
+    {
+        return Err((403, "cross-site browser requests are not accepted"));
+    }
+    // Metrics: loopback peers, or remote peers only when admin
+    // auth is configured for the library to verify.
+    if path == "/metrics" && !peer_loopback && !cfg.admin_configured {
+        return Err((
+            401,
+            "metrics require a loopback peer or configured admin auth",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +766,129 @@ mod tests {
         assert!(!safe_header("x-bad", "a\r\nInjected: 1"));
         assert!(!safe_header("x bad", "v"));
         assert!(!safe_header("", "v"));
+    }
+
+    fn test_cfg(bind_loopback: bool) -> ServeConfig {
+        ServeConfig {
+            bind_loopback,
+            max_connections: 2,
+            read_timeout: std::time::Duration::from_secs(1),
+            write_timeout: std::time::Duration::from_secs(1),
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            admin_configured: false,
+        }
+    }
+
+    fn hdrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn host_origin_and_metrics_gate() {
+        let cfg = test_cfg(true);
+        // Loopback bind: loopback Host ok, public Host (rebinding)
+        // refused, missing/duplicate Host refused.
+        assert!(validate_request(
+            &cfg, "GET", "/healthz", &hdrs(&[("host", "127.0.0.1:18787")]), true,
+        )
+        .is_ok());
+        assert!(validate_request(
+            &cfg, "GET", "/healthz", &hdrs(&[("host", "[::ffff:127.0.0.1]:18787")]), true,
+        )
+        .is_ok());
+        assert_eq!(
+            validate_request(
+                &cfg, "POST", "/v1/chat/completions",
+                &hdrs(&[("host", "evil.example")]), true,
+            )
+            .unwrap_err()
+            .0,
+            403
+        );
+        assert_eq!(
+            validate_request(&cfg, "GET", "/healthz", &hdrs(&[]), true)
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            validate_request(
+                &cfg, "GET", "/healthz",
+                &hdrs(&[("host", "127.0.0.1"), ("host", "127.0.0.1")]), true,
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+        // Cross-origin browser POST refused; same-origin and
+        // loopback origins accepted; allow-list overrides.
+        assert_eq!(
+            validate_request(
+                &cfg, "POST", "/v1/chat/completions",
+                &hdrs(&[
+                    ("host", "127.0.0.1:18787"),
+                    ("origin", "https://evil.example"),
+                ]),
+                true,
+            )
+            .unwrap_err()
+            .0,
+            403
+        );
+        assert!(validate_request(
+            &cfg, "POST", "/v1/chat/completions",
+            &hdrs(&[
+                ("host", "127.0.0.1:18787"),
+                ("origin", "http://localhost:3000"),
+            ]),
+            true,
+        )
+        .is_ok());
+        assert_eq!(
+            validate_request(
+                &cfg, "POST", "/admin/api/x",
+                &hdrs(&[
+                    ("host", "127.0.0.1"),
+                    ("sec-fetch-site", "cross-site"),
+                ]),
+                true,
+            )
+            .unwrap_err()
+            .0,
+            403
+        );
+        // Metrics: remote peer refused without admin auth,
+        // loopback peer accepted.
+        assert_eq!(
+            validate_request(
+                &cfg, "GET", "/metrics", &hdrs(&[("host", "127.0.0.1")]), false,
+            )
+            .unwrap_err()
+            .0,
+            401
+        );
+        assert!(validate_request(
+            &cfg, "GET", "/metrics", &hdrs(&[("host", "127.0.0.1")]), true,
+        )
+        .is_ok());
+        // Public bind accepts public Hosts; allow-list narrows.
+        let mut public = test_cfg(false);
+        assert!(validate_request(
+            &public, "GET", "/healthz", &hdrs(&[("host", "gw.example:443")]), false,
+        )
+        .is_ok());
+        public.allowed_hosts = vec!["gw.example".into()];
+        assert_eq!(
+            validate_request(
+                &public, "GET", "/healthz", &hdrs(&[("host", "other.example")]), false,
+            )
+            .unwrap_err()
+            .0,
+            403
+        );
     }
 }

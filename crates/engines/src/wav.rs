@@ -42,6 +42,16 @@ fn err(message: impl Into<String>) -> EngineError {
     EngineError::input(message)
 }
 
+/// Keep the documented [-1.0, 1.0] sample invariant: NaN (which
+/// clamp() passes through) becomes silence, infinities clamp.
+fn clean_sample(s: f32) -> f32 {
+    if s.is_nan() {
+        0.0
+    } else {
+        s.clamp(-1.0, 1.0)
+    }
+}
+
 /// Parse a RIFF/WAVE file holding PCM (8/16/24/32-bit integer) or
 /// IEEE float (32/64-bit) samples, including WAVE_FORMAT_EXTENSIBLE
 /// wrappers around those. Compressed WAV codecs are refused with a
@@ -57,25 +67,58 @@ pub fn parse_wav(bytes: &[u8]) -> EResult<Wav> {
         let id = &bytes[pos..pos + 4];
         let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let start = pos + 8;
-        let end = start.saturating_add(size).min(bytes.len());
+        // A chunk declaring more bytes than the file holds is
+        // truncated/corrupt, not silently shortened audio. The one
+        // exception is the 0xFFFFFFFF data-size placeholder some
+        // recorders leave in streaming WAVs: that means "to EOF".
+        let placeholder = id == b"data" && size == u32::MAX as usize;
+        if !placeholder && start.saturating_add(size) > bytes.len() {
+            return Err(err(format!(
+                "WAV chunk {:?} is truncated (declares {size} bytes, file ends early)",
+                String::from_utf8_lossy(id)
+            )));
+        }
+        let end = if placeholder { bytes.len() } else { start + size };
         match id {
-            b"fmt " if end - start >= 16 => {
+            b"fmt " => {
+                if format.is_some() {
+                    return Err(err("WAV file has more than one fmt chunk"));
+                }
+                if end - start < 16 {
+                    return Err(err("WAV fmt chunk is too short"));
+                }
                 let mut codec = u16::from_le_bytes(bytes[start..start + 2].try_into().unwrap());
                 let channels =
                     u16::from_le_bytes(bytes[start + 2..start + 4].try_into().unwrap());
                 let rate = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().unwrap());
                 let bits = u16::from_le_bytes(bytes[start + 14..start + 16].try_into().unwrap());
                 // WAVE_FORMAT_EXTENSIBLE: real codec is the first
-                // two bytes of the SubFormat GUID at offset 24.
-                if codec == 0xFFFE && end - start >= 40 {
+                // two bytes of the SubFormat GUID at offset 24; the
+                // rest of the GUID must be the standard tail.
+                if codec == 0xFFFE {
+                    // {xxxxxxxx-0000-0010-8000-00AA00389B71} little-endian.
+                    const GUID_TAIL: [u8; 14] =
+                        [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
+                    if end - start < 40 || bytes[start + 26..start + 40] != GUID_TAIL {
+
+                        return Err(err("WAV extensible fmt chunk has a bad SubFormat GUID"));
+                    }
                     codec = u16::from_le_bytes(
                         bytes[start + 24..start + 26].try_into().unwrap(),
                     );
                 }
                 format = Some((codec, channels, rate, bits));
             }
-            b"data" => data = Some(&bytes[start..end]),
+            b"data" => {
+                if data.is_some() {
+                    return Err(err("WAV file has more than one data chunk"));
+                }
+                data = Some(&bytes[start..end]);
+            }
             _ => {}
+        }
+        if placeholder {
+            break;
         }
         pos = start + size + (size % 2); // chunks are word-aligned
     }
@@ -116,12 +159,14 @@ pub fn parse_wav(bytes: &[u8]) -> EResult<Wav> {
         }
         (3, 32) => {
             for c in data.chunks_exact(4) {
-                samples.push(f32::from_le_bytes(c.try_into().unwrap()).clamp(-1.0, 1.0));
+                samples.push(clean_sample(f32::from_le_bytes(c.try_into().unwrap())));
             }
         }
         (3, 64) => {
             for c in data.chunks_exact(8) {
-                samples.push(f64::from_le_bytes(c.try_into().unwrap()).clamp(-1.0, 1.0) as f32);
+                samples.push(clean_sample(
+                    f64::from_le_bytes(c.try_into().unwrap()) as f32,
+                ));
             }
         }
         _ => {
@@ -134,6 +179,9 @@ pub fn parse_wav(bytes: &[u8]) -> EResult<Wav> {
     // Drop a trailing partial frame rather than inventing samples.
     let frame = channels as usize;
     samples.truncate(samples.len() / frame * frame);
+    if samples.is_empty() {
+        return Err(err("WAV data chunk holds less than one whole frame"));
+    }
     Ok(Wav { sample_rate: rate, channels, samples })
 }
 
@@ -199,10 +247,11 @@ pub fn analyze(wav: &Wav, buckets: usize, silence_threshold_db: f64, min_silence
     let mut sum = 0f64;
     let mut clipped = 0usize;
     for &s in &wav.samples {
-        let a = (s as f64).abs();
+        let s = clean_sample(s) as f64;
+        let a = s.abs();
         peak = peak.max(a);
-        sum_sq += (s as f64) * (s as f64);
-        sum += s as f64;
+        sum_sq += s * s;
+        sum += s;
         if a >= 0.999 {
             clipped += 1;
         }
@@ -211,12 +260,23 @@ pub fn analyze(wav: &Wav, buckets: usize, silence_threshold_db: f64, min_silence
     let rms = (sum_sq / n).sqrt();
 
     // Silence: frame is silent when every channel is under threshold.
-    let threshold = 10f64.powf(silence_threshold_db / 20.0);
+    // Non-finite parameters or a zero sample rate mean "no silence
+    // segments", never NaN/inf segment times in the report.
+    let silence_ok = wav.sample_rate > 0
+        && silence_threshold_db.is_finite()
+        && min_silence_s.is_finite();
+    let threshold = if silence_ok {
+        10f64.powf(silence_threshold_db / 20.0)
+    } else {
+        -1.0
+    };
     let mut silence = Vec::new();
     let mut run_start: Option<usize> = None;
     for f in 0..=frames {
-        let silent = f < frames
-            && (0..channels).all(|c| (wav.samples[f * channels + c] as f64).abs() <= threshold);
+        let silent = silence_ok
+            && f < frames
+            && (0..channels)
+                .all(|c| (clean_sample(wav.samples[f * channels + c]) as f64).abs() <= threshold);
         match (silent, run_start) {
             (true, None) => run_start = Some(f),
             (false, Some(start)) => {
@@ -239,7 +299,7 @@ pub fn analyze(wav: &Wav, buckets: usize, silence_threshold_db: f64, min_silence
         for f in 0..frames {
             let bucket = (f * buckets / frames).min(buckets - 1);
             for c in 0..channels {
-                let a = (wav.samples[f * channels + c] as f64).abs();
+                let a = (clean_sample(wav.samples[f * channels + c]) as f64).abs();
                 if a > peaks[bucket] {
                     peaks[bucket] = a;
                 }
@@ -268,7 +328,9 @@ fn round3(x: f64) -> f64 {
 
 /// Trim to [start_s, end_s). Out-of-range ends clamp to the file.
 pub fn trim(wav: &Wav, start_s: f64, end_s: f64) -> EResult<Wav> {
-    if start_s < 0.0 || end_s <= start_s {
+    // NaN comparisons are all false, so check it explicitly or a
+    // NaN start silently trims from 0.
+    if start_s.is_nan() || end_s.is_nan() || start_s < 0.0 || end_s <= start_s {
         return Err(err("trim needs 0 <= start_s < end_s"));
     }
     let channels = wav.channels as usize;
@@ -284,21 +346,31 @@ pub fn trim(wav: &Wav, start_s: f64, end_s: f64) -> EResult<Wav> {
     })
 }
 
+fn db_factor(db: f64) -> f32 {
+    // NaN gain is a no-op (1.0), never NaN audio; +/-inf keeps its
+    // meaning (full-scale clamp / silence).
+    if db.is_nan() {
+        1.0
+    } else {
+        10f64.powf(db / 20.0) as f32
+    }
+}
+
 /// Apply gain in dB, hard-clamping at full scale. Returns the new
 /// audio and how many samples were clamped, so clipping is never
-/// silent.
+/// silent. A NaN gain is a no-op.
 pub fn gain_db(wav: &Wav, db: f64) -> (Wav, usize) {
-    let factor = 10f64.powf(db / 20.0) as f32;
+    let factor = db_factor(db);
     let mut clamped = 0usize;
     let samples = wav
         .samples
         .iter()
         .map(|s| {
-            let v = s * factor;
+            let v = clean_sample(*s) * factor;
             if v.abs() > 1.0 {
                 clamped += 1;
             }
-            v.clamp(-1.0, 1.0)
+            clean_sample(v)
         })
         .collect();
     (Wav { sample_rate: wav.sample_rate, channels: wav.channels, samples }, clamped)
@@ -306,7 +378,7 @@ pub fn gain_db(wav: &Wav, db: f64) -> (Wav, usize) {
 
 /// Linear fade-in and fade-out.
 pub fn fade(wav: &Wav, fade_in_s: f64, fade_out_s: f64) -> EResult<Wav> {
-    if fade_in_s < 0.0 || fade_out_s < 0.0 || fade_in_s + fade_out_s > wav.duration_s() {
+    if !fade_in_s.is_finite() || !fade_out_s.is_finite() || fade_in_s < 0.0 || fade_out_s < 0.0 || fade_in_s + fade_out_s > wav.duration_s() {
         return Err(err("fades must be non-negative and fit inside the clip"));
     }
     let channels = wav.channels as usize;
@@ -333,10 +405,10 @@ pub fn fade(wav: &Wav, fade_in_s: f64, fade_out_s: f64) -> EResult<Wav> {
 /// normalization only; LUFS loudness normalization remains the
 /// ffmpeg loudnorm engine path.
 pub fn normalize_peak(wav: &Wav, target_db: f64) -> EResult<(Wav, f64)> {
-    if target_db > 0.0 {
-        return Err(err("peak target must be at most 0 dBFS"));
+    if !target_db.is_finite() || target_db > 0.0 {
+        return Err(err("peak target must be finite and at most 0 dBFS"));
     }
-    let peak = wav.samples.iter().fold(0f32, |m, s| m.max(s.abs())) as f64;
+    let peak = wav.samples.iter().fold(0f32, |m, s| m.max(clean_sample(*s).abs())) as f64;
     if peak <= 0.0 {
         return Err(err("cannot peak-normalize silence"));
     }
@@ -368,18 +440,18 @@ pub fn mix(a: &Wav, b: &Wav, gain_a_db: f64, gain_b_db: f64) -> EResult<(Wav, us
     if a.sample_rate != b.sample_rate || a.channels != b.channels {
         return Err(err("mix needs matching sample rate and channels"));
     }
-    let fa = 10f64.powf(gain_a_db / 20.0) as f32;
-    let fb = 10f64.powf(gain_b_db / 20.0) as f32;
+    let fa = db_factor(gain_a_db);
+    let fb = db_factor(gain_b_db);
     let len = a.samples.len().max(b.samples.len());
     let mut clamped = 0usize;
     let samples = (0..len)
         .map(|i| {
-            let v = a.samples.get(i).copied().unwrap_or(0.0) * fa
-                + b.samples.get(i).copied().unwrap_or(0.0) * fb;
+            let v = clean_sample(a.samples.get(i).copied().unwrap_or(0.0)) * fa
+                + clean_sample(b.samples.get(i).copied().unwrap_or(0.0)) * fb;
             if v.abs() > 1.0 {
                 clamped += 1;
             }
-            v.clamp(-1.0, 1.0)
+            clean_sample(v)
         })
         .collect();
     Ok((Wav { sample_rate: a.sample_rate, channels: a.channels, samples }, clamped))
@@ -390,7 +462,8 @@ pub fn to_mono(wav: &Wav) -> Wav {
     let channels = wav.channels.max(1) as usize;
     let samples = (0..wav.frames())
         .map(|f| {
-            (0..channels).map(|c| wav.samples[f * channels + c]).sum::<f32>() / channels as f32
+            (0..channels).map(|c| clean_sample(wav.samples[f * channels + c])).sum::<f32>()
+                / channels as f32
         })
         .collect();
     Wav { sample_rate: wav.sample_rate, channels: 1, samples }
@@ -400,8 +473,8 @@ pub fn to_mono(wav: &Wav) -> Wav {
 /// voice-rate conversion; for mastering quality use the ffmpeg
 /// engine (aresample) -- that limit is stated, not hidden.
 pub fn resample_linear(wav: &Wav, target_rate: u32) -> EResult<Wav> {
-    if target_rate == 0 {
-        return Err(err("target sample rate must be positive"));
+    if target_rate == 0 || wav.sample_rate == 0 || wav.channels == 0 {
+        return Err(err("sample rates and channels must be positive"));
     }
     if target_rate == wav.sample_rate {
         return Ok(wav.clone());
@@ -411,8 +484,14 @@ pub fn resample_linear(wav: &Wav, target_rate: u32) -> EResult<Wav> {
     if in_frames == 0 {
         return Err(err("cannot resample an empty clip"));
     }
-    let out_frames =
-        ((in_frames as f64 * target_rate as f64 / wav.sample_rate as f64).round() as usize).max(1);
+    // Cap the expansion before allocating: an absurd rate ratio
+    // must be an error, not a capacity-overflow panic / OOM.
+    const MAX_OUT_SAMPLES: f64 = 268_435_456.0; // 2^28 samples
+    let out_frames_f = (in_frames as f64 * target_rate as f64 / wav.sample_rate as f64).round();
+    if !out_frames_f.is_finite() || out_frames_f * channels as f64 > MAX_OUT_SAMPLES {
+        return Err(err("resample output would be unreasonably large"));
+    }
+    let out_frames = (out_frames_f as usize).max(1);
     let mut samples = Vec::with_capacity(out_frames * channels);
     for f in 0..out_frames {
         let pos = f as f64 * wav.sample_rate as f64 / target_rate as f64;
@@ -447,7 +526,17 @@ pub fn synthesize_tone(
     if !(0.0..=1.0).contains(&amplitude) || amplitude == 0.0 {
         return Err(err("amplitude must be within (0, 1]"));
     }
+    if !matches!(waveform, "sine" | "square" | "triangle" | "sawtooth") {
+        return Err(err(&format!(
+            "unknown waveform '{waveform}' (sine|square|triangle|sawtooth)")));
+    }
+    if frequency_hz >= sample_rate as f64 / 2.0 {
+        return Err(err("frequency_hz must be below the Nyquist limit (sample_rate / 2)"));
+    }
     let frames = (duration_s * sample_rate as f64).round() as usize;
+    if frames == 0 {
+        return Err(err("duration_s at this sample_rate rounds to zero frames"));
+    }
     let fade = ((0.005 * sample_rate as f64) as usize).min(frames / 2).max(1);
     let mut samples = Vec::with_capacity(frames);
     for i in 0..frames {
@@ -477,6 +566,9 @@ pub fn synthesize_tone(
 /// relative to the strongest peak) sorted by magnitude, at most
 /// `limit` local maxima above 5% of the strongest.
 pub fn spectrum_peaks(wav: &Wav, limit: usize) -> Vec<(f64, f64)> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mono = to_mono(wav);
     let n = mono.samples.len().min(16384);
     if n < 64 || mono.sample_rate == 0 {
@@ -508,7 +600,7 @@ pub fn spectrum_peaks(wav: &Wav, limit: usize) -> Vec<(f64, f64)> {
         .map(|b| (b as f64 * mono.sample_rate as f64 / n as f64, mags[b] / strongest))
         .collect();
     peaks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    peaks.truncate(limit.max(1));
+    peaks.truncate(limit);
     peaks
 }
 

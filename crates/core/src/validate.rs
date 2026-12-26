@@ -201,6 +201,15 @@ fn validate_tls(config: &Config, problems: &mut Vec<ValidationProblem>) {
                     None,
                     format!("{field} is empty"),
                 ));
+            } else if v.trim() != v {
+                // A padded path opens a different (missing) file
+                // than the one the user sees in the config.
+                problems.push(ValidationProblem::new(
+                    "TLS_PADDED_PATH",
+                    field.to_string(),
+                    None,
+                    format!("{field} has leading or trailing whitespace"),
+                ));
             }
         }
     }
@@ -244,6 +253,13 @@ fn validate_tls(config: &Config, problems: &mut Vec<ValidationProblem>) {
                 None,
                 "tls.client_ca_path is empty",
             ));
+        } else if v.trim() != v {
+            problems.push(ValidationProblem::new(
+                "TLS_PADDED_PATH",
+                "tls.client_ca_path".to_string(),
+                None,
+                "tls.client_ca_path has leading or trailing whitespace",
+            ));
         }
     }
     // Self-signed + a real cert pair is ambiguous: which identity
@@ -285,7 +301,8 @@ fn validate_tls(config: &Config, problems: &mut Vec<ValidationProblem>) {
                     format!("tls host {:?} must be a bare hostname or IP, not a URL",
                         crate::bug_monitor::redact_text(h)),
                 ));
-            } else if !seen_hosts.insert(h.to_ascii_lowercase()) {
+            } else if !seen_hosts
+                .insert(h.trim_end_matches('.').to_ascii_lowercase()) {
                 problems.push(ValidationProblem::new(
                     "TLS_DUPLICATE_HOST", field, None,
                     format!("tls host {:?} is listed more than once",
@@ -324,18 +341,14 @@ pub fn validate_provider(
             None,
             "provider id is empty",
         ));
-    } else if provider.id != id
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
+    } else if provider.id != id || !is_valid_provider_id(id) {
         problems.push(ValidationProblem::new(
             "INVALID_PROVIDER_ID",
             format!("{prefix}.id"),
             owner,
             format!(
                 "provider id {:?} may only contain letters, digits, '-', '_' and '.' \
-                 with no surrounding whitespace",
+                 in alphanumeric segments, with no surrounding whitespace",
                 crate::bug_monitor::redact_text(&provider.id)
             ),
         ));
@@ -396,13 +409,15 @@ pub fn validate_provider(
             ));
             continue;
         }
-        if model.trim() != model || model.chars().any(char::is_control) {
+        if model.trim() != model || model.chars().any(char::is_control)
+            || model.chars().count() > 512 {
             problems.push(ValidationProblem::new(
                 "INVALID_MODEL_NAME",
                 field.clone(),
                 owner,
                 format!(
-                    "model name {:?} has surrounding whitespace or control characters",
+                    "model name {:?} has surrounding whitespace, control characters, \
+                     or over 512 characters",
                     crate::bug_monitor::redact_text(model)
                 ),
             ));
@@ -461,7 +476,26 @@ pub fn ensure_valid_config(config: &Config) -> Result<(), Vec<ValidationProblem>
     }
 }
 
+fn is_valid_provider_id(id: &str) -> bool {
+    // Punctuation-only / edge-punctuation ids (".", "-", "-._",
+    // "a..b") passed the old charset check and then acted as
+    // routing keys nobody can type or distinguish.
+    !id.is_empty()
+        && id.len() <= 128
+        && id.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+                })
+                && segment.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                && segment.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+}
+
 fn is_valid_env_name(name: &str) -> bool {
+    if name.len() > 128 {
+        return false;
+    }
     let mut chars = name.chars();
     match chars.next() {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
@@ -500,6 +534,30 @@ pub fn validate_http_url(url: &str) -> Result<(), String> {
     }
     if url.contains('\\') {
         return Err("URL contains a backslash; use '/'".to_string());
+    }
+    // Characters that must be percent-encoded in a URL: a raw
+    // HTTP client would otherwise write them verbatim into the
+    // request line / headers built from this config value.
+    if url.chars().any(|c| matches!(c, '"' | '<' | '>' | '`' | '^' | '{' | '|' | '}')) {
+        return Err(
+            "URL contains characters that must be percent-encoded".to_string());
+    }
+    // Every '%' must introduce two hex digits ("%zz" / "%2" are
+    // not encodings; fetchers disagree on what they mean).
+    let bytes = url.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let ok = i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit();
+            if !ok {
+                return Err("URL contains an invalid percent-encoding".to_string());
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
     }
 
     let (scheme, rest) = url

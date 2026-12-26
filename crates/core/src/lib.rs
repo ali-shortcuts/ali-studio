@@ -6,8 +6,10 @@ use std::net::TcpStream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod alerts;
+pub mod archive_safety;
 pub mod bug_monitor;
 pub mod computer_use;
+pub mod egress;
 pub mod encoded_text;
 pub mod monitor_faults;
 pub mod monitor_issues;
@@ -447,26 +449,11 @@ fn valid_header_name(name: &str) -> bool {
 /// the local gateway and LAN webhooks are first-class callers, and
 /// their URLs come from the user's own config, not from a request.
 fn blocked_dial_addr(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_link_local() || v4.is_multicast()
-                || v4.octets()[0] == 0
-                // Alibaba Cloud metadata (inside CGNAT space).
-                || v4.octets() == [100, 100, 100, 200]
-        }
-        IpAddr::V6(v6) => {
-            // Unwrap v4-mapped/compatible forms: ::ffff:169.254.169.254
-            // is the metadata address wearing a v6 coat.
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return blocked_dial_addr(IpAddr::V4(v4));
-            }
-            v6.is_unspecified() || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10
-                // AWS IMDS over IPv6.
-                || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254]
-        }
-    }
+    // Wave 21: classification unwraps every IPv4-in-IPv6 spelling
+    // (mapped, compatible, NAT64, 6to4, Teredo) — the old body
+    // unwrapped only ::ffff: forms, so ::169.254.169.254 and
+    // 64:ff9b::a9fe:a9fe dialed the metadata address.
+    crate::egress::is_blocked_dial_ip(ip)
 }
 
 /// Minimal HTTP/1.1 client (http:// only). HTTPS lives in the gateway crate
@@ -543,33 +530,44 @@ pub fn http_request(method: &str, url: &str, headers: &[(String, String)], body:
             return Err("HTTP headers too large".to_string());
         }
     }
-    // Resolve once, dial the checked address. A bare host gets the
-    // default port (previously `http://example.com` simply failed).
-    let dial_target = if authority.starts_with('[') {
-        if authority.ends_with(']') {
-            format!("{authority}:80")
-        } else {
-            authority.to_string()
+    // Resolve once, pin, dial only the pinned addresses (wave 21:
+    // an owned PinnedAddrs, no process-global pin map for a
+    // concurrent caller to overwrite, and a mixed public+blocked
+    // answer set is refused whole instead of filtered). A bare
+    // host gets the default port.
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, "")) => (host, 80),
+            Some((host, tail)) => (
+                host,
+                tail.strip_prefix(':')
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .ok_or_else(|| "invalid URL: bad port".to_string())?,
+            ),
+            None => return Err("invalid URL: unterminated IPv6 host".to_string()),
         }
-    } else if authority.contains(':') {
-        authority.to_string()
+    } else if let Some((host, tail)) = authority.rsplit_once(':') {
+        (
+            host,
+            tail.parse::<u16>()
+                .map_err(|_| "invalid URL: bad port".to_string())?,
+        )
     } else {
-        format!("{authority}:80")
+        (authority, 80)
     };
-    use std::net::ToSocketAddrs;
-    let addrs: Vec<std::net::SocketAddr> = dial_target.to_socket_addrs()
-        .map_err(|e| format!("resolve host: {e}"))?.collect();
-    if addrs.is_empty() {
-        return Err("resolve host: no addresses".to_string());
-    }
+    let pinned = crate::egress::resolve_pinned(host, port, |ip| !blocked_dial_addr(ip))
+        .map_err(|e| {
+            if e.starts_with("refused:") {
+                "refused: metadata/link-local address".to_string()
+            } else {
+                e
+            }
+        })?;
+    let addrs = &pinned.addrs;
     let deadline = std::time::Instant::now() + timeout;
     let mut stream = None;
     let mut last_err = String::new();
-    for addr in &addrs {
-        if blocked_dial_addr(addr.ip()) {
-            last_err = "refused: metadata/link-local address".to_string();
-            continue;
-        }
+    for addr in addrs {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             last_err = "connect timed out".to_string();

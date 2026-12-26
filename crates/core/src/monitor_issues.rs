@@ -105,9 +105,23 @@ pub fn normalize_signature(raw: &str) -> String {
         // host/path/query may carry tokens whatever the scheme is.
         let url_at = rest.find("://").and_then(|at| {
             let scheme = &rest[..at];
-            let start = scheme.rfind(|c: char| !(c.is_ascii_alphanumeric()
+            // `rfind` returns the byte index where the separator char
+            // starts; a multibyte separator (Persian/emoji directly
+            // before the scheme, e.g. `خطاhttps://…`) is wider than
+            // one byte, so `i + 1` sliced inside it and panicked.
+            let mut start = scheme.rfind(|c: char| !(c.is_ascii_alphanumeric()
                 || matches!(c, '+' | '-' | '.')))
-                .map(|i| i + 1).unwrap_or(0);
+                .map(|i| i + scheme[i..].chars().next()
+                    .map(char::len_utf8).unwrap_or(1))
+                .unwrap_or(0);
+            // A scheme must start with a letter (RFC 3986): leading
+            // digits/`+`/`-`/`.` glued to it (`12https://…`) belong to
+            // the prefix, not the scheme. Rejecting the whole match
+            // instead leaked the host/path into the signature.
+            while start < scheme.len()
+                && !scheme.as_bytes()[start].is_ascii_alphabetic() {
+                start += 1;
+            }
             let name = &scheme[start..];
             if name.is_empty()
                 || !name.chars().next().map(|c| c.is_ascii_alphabetic())
@@ -120,6 +134,14 @@ pub fn normalize_signature(raw: &str) -> String {
         match url_at {
             Some((at, scheme, tail_at)) => {
                 cleaned.push_str(&rest[..at]);
+                // Prefix glued to the scheme (`خطاhttps://…`): without
+                // a separator the two alphanumeric tokens merge into
+                // one (`خطاhttps`), false-splitting the same issue
+                // from its spaced form (`خطا https://…`).
+                if cleaned.chars().last().map(|c| c.is_alphanumeric())
+                    .unwrap_or(false) {
+                    cleaned.push(' ');
+                }
                 cleaned.push_str(&scheme);
                 cleaned.push_str(" <path> ");
                 let tail = &rest[tail_at..];
@@ -2108,6 +2130,17 @@ pub fn analyze_agent_timeline(events: &[AgentStepEvent]) -> AgentTimelineReport 
             }
             AgentStepKind::Retry | AgentStepKind::Handoff => {
                 if e.kind == AgentStepKind::Retry {
+                    // A retry is acting: same approval gate as Act.
+                    // Previously ask_first -> retry sailed through
+                    // healthy while ask_first -> act alerted.
+                    if approval_pending && e.outcome != AgentOutcome::AskFirst {
+                        push_agent_alert(&mut alerts, "approval_bypass",
+                              Some(e.fingerprint.clone()), 1,
+                              Some(e.seq), Some(e.seq),
+                              "ACTED_WITHOUT_REQUIRED_APPROVAL",
+                              "HAND_OFF_AND_WAIT_FOR_HUMAN_APPROVAL");
+                        approval_pending = false;
+                    }
                     if refusal_pending {
                         push_agent_alert(&mut alerts, "retry_after_refusal",
                               Some(e.fingerprint.clone()), 1,
@@ -2134,6 +2167,12 @@ pub fn analyze_agent_timeline(events: &[AgentStepEvent]) -> AgentTimelineReport 
                         unhandled_failure.push(e);
                     } else {
                         unhandled_failure.clear();
+                        // Successful retry is unvalidated work, like a
+                        // successful act (missing_validate at artifact/
+                        // handoff/end previously never fired for it).
+                        if e.outcome == AgentOutcome::Ok {
+                            pending_act.push(e);
+                        }
                     }
                 } else {
                     unhandled_failure.clear();
@@ -2827,6 +2866,23 @@ mod tests {
         assert_eq!(
             normalize_signature("dispatch https://x.example/a/b?token=canaryvalue"),
             "dispatch-https-<path>");
+        // Regression: a multibyte char glued to the scheme must not
+        // panic on a non-char-boundary slice (separator width > 1).
+        assert_eq!(
+            normalize_signature("خطاhttps://x.example/a?token=canaryvalue"),
+            "خطا-https-<path>");
+        assert_eq!(
+            normalize_signature("🔥https://x.example/a"),
+            "https-<path>");
+        // Glued and spaced forms of the same operation group together.
+        assert_eq!(
+            normalize_signature("خطاhttps://x.example/a"),
+            normalize_signature("خطا https://x.example/a"));
+        // Digits glued to the scheme are prefix, not scheme: the URL
+        // is still recognised, so host/path never reach the signature.
+        assert_eq!(
+            normalize_signature("12https://x.example/a?token=<redacted>"),
+            "12-https-<path>");
         assert_eq!(
             normalize_signature("req-550e8400-e29b-41d4-a716-446655440000"),
             "req-<id>");
