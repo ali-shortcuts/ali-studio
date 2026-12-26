@@ -18,6 +18,14 @@
 //! extension must match preset kind. Audio preset on silent source
 //! refuses `input`. Verified only when ffprobe measures the preset
 //! frame and duration within 0.15s (gif 0.5s) of input.
+//!
+//! Overwrite policy (wave 21 B8): `overwrite:false` (the schema
+//! default) refuses when the output already exists — including a
+//! dangling symlink — and never touches it. Rendering always goes
+//! to a fresh temp sibling first and is verified there; only a
+//! verified render is published (atomic rename for overwrite:true,
+//! atomic no-clobber link/create for overwrite:false), so a failed
+//! or unverified export cannot destroy the previous file either.
 
 use crate::driver_common::{
     check_input_output, ffprobe_duration, json_string, run_with_timeout, DriverError,
@@ -100,6 +108,10 @@ pub struct ExportRequest {
     pub preset: String,
     pub fit: String,
     pub allow_long: bool,
+    /// False = refuse if the output already exists (schema
+    /// default); true = replace it, but only with a verified
+    /// render (the old file survives any failure).
+    pub overwrite: bool,
     pub timeout_secs: u64,
     /// Kept for API compatibility; native export does not use it.
     pub ffmpeg_skill_dir: PathBuf,
@@ -184,6 +196,84 @@ fn has_stream(path: &Path, selector: &str, timeout_secs: u64) -> bool {
     .unwrap_or(false)
 }
 
+/// Fresh temp sibling of `output` with the same extension (ffmpeg
+/// picks the muxer from it), pre-created with `create_new` so a
+/// planted file/symlink at that name is never followed.
+fn temp_output_path(output: &Path, extension: &str) -> Result<PathBuf, DriverError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = output.parent().filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let stem = output.file_stem().map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "export".into());
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos()).unwrap_or(0);
+        let cand = parent.join(format!(
+            ".{stem}.ali-export-{}-{n}-{nanos}.{extension}", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(_) => return Ok(cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(DriverError::Input(format!(
+                "cannot create temporary export file in {}: {e}", parent.display()))),
+        }
+    }
+    Err(DriverError::Input("could not create a unique temporary export file".into()))
+}
+
+/// Publish a verified temp render onto `output`.
+/// overwrite:true — atomic rename (replaces a file or the symlink
+/// itself, never a symlink's target).
+/// overwrite:false — atomic no-clobber: hard-link, falling back to
+/// an O_EXCL copy on filesystems without hard links; if the output
+/// appeared meanwhile this refuses and leaves it untouched.
+fn publish_export(temp: &Path, output: &Path, overwrite: bool) -> Result<(), DriverError> {
+    if overwrite {
+        return std::fs::rename(temp, output).map_err(|e| DriverError::Input(format!(
+            "cannot publish export to {}: {e}", output.display())));
+    }
+    match std::fs::hard_link(temp, output) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(temp);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(DriverError::Input(format!(
+            "output already exists (set overwrite:true to replace): {}", output.display()))),
+        Err(_) => {
+            // No hard links here (e.g. FAT): O_EXCL copy is still
+            // atomic no-clobber; a partial copy we created is removed.
+            let mut dst = std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(output).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        DriverError::Input(format!(
+                            "output already exists (set overwrite:true to replace): {}",
+                            output.display()))
+                    } else {
+                        DriverError::Input(format!("cannot create {}: {e}", output.display()))
+                    }
+                })?;
+            let copied = std::fs::File::open(temp)
+                .and_then(|mut src| std::io::copy(&mut src, &mut dst))
+                .and_then(|_| dst.sync_all());
+            match copied {
+                Ok(()) => {
+                    drop(dst);
+                    let _ = std::fs::remove_file(temp);
+                    Ok(())
+                }
+                Err(e) => {
+                    drop(dst);
+                    let _ = std::fs::remove_file(output);
+                    Err(DriverError::Input(format!(
+                        "cannot publish export to {}: {e}", output.display())))
+                }
+            }
+        }
+    }
+}
+
 pub fn run_export(req: &ExportRequest) -> Result<ExportResult, DriverError> {
     let preset = lookup_preset(&req.preset)?;
     if req.fit != "pad" && req.fit != "crop" {
@@ -199,6 +289,21 @@ pub fn run_export(req: &ExportRequest) -> Result<ExportResult, DriverError> {
             "export preset {} writes .{} files; output {:?} has extension {:?} — rename the output, a mislabelled file is never written",
             preset.name, preset.extension, req.output.display(), ext
         )));
+    }
+    // overwrite:false is honoured before anything is probed or
+    // rendered (wave 21 B8: it used to be ignored and ffmpeg -y
+    // replaced the existing file). symlink_metadata also catches
+    // a dangling symlink, which exists() would miss.
+    if std::fs::symlink_metadata(&req.output).is_ok() {
+        if req.output.is_dir() {
+            return Err(DriverError::Input(format!(
+                "export output is a directory: {}", req.output.display())));
+        }
+        if !req.overwrite {
+            return Err(DriverError::Input(format!(
+                "output already exists (set overwrite:true to replace): {}",
+                req.output.display())));
+        }
     }
     let in_dur = ffprobe_duration(&req.input, 30)?;
     let capped = in_dur <= preset.duration_cap_s;
@@ -281,7 +386,20 @@ pub fn run_export(req: &ExportRequest) -> Result<ExportResult, DriverError> {
             "-movflags".into(), "+faststart".into(),
         ]);
     }
-    args.push(req.output.to_string_lossy().into_owned());
+    // Render into a fresh temp sibling; the real output is only
+    // replaced by a verified render (publish_export below), so a
+    // failed export leaves any previous file byte-identical.
+    let temp_output = temp_output_path(&req.output, preset.extension)?;
+    struct TempGuard(Option<PathBuf>);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            if let Some(p) = &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let mut temp_guard = TempGuard(Some(temp_output.clone()));
+    args.push(temp_output.to_string_lossy().into_owned());
     let (code, _, stderr) = run_with_timeout("ffmpeg", &args, None, req.timeout_secs, None)?;
     if code != 0 {
         let tail: String = stderr.chars().rev().take(1200).collect::<String>().chars().rev().collect();
@@ -292,7 +410,7 @@ pub fn run_export(req: &ExportRequest) -> Result<ExportResult, DriverError> {
     // Animated WebP: ffprobe cannot decode it (measured: width=0,
     // ANIM chunks skipped) — verify by RIFF container parse.
     let (out_dur, w, h) = if preset.is_webp() {
-        let bytes = std::fs::read(&req.output).map_err(|e| {
+        let bytes = std::fs::read(&temp_output).map_err(|e| {
             DriverError::NotMeasured(format!("cannot read webp output {}: {e}", req.output.display()))
         })?;
         let info = parse_webp_animation(&bytes).ok_or_else(|| {
@@ -303,8 +421,8 @@ pub fn run_export(req: &ExportRequest) -> Result<ExportResult, DriverError> {
         })?;
         (info.duration_ms as f64 / 1000.0, info.width, info.height)
     } else {
-        let d = ffprobe_duration(&req.output, 30)?;
-        let (w, h) = if preset.is_audio() { (0, 0) } else { probe_frame(&req.output, 30)? };
+        let d = ffprobe_duration(&temp_output, 30)?;
+        let (w, h) = if preset.is_audio() { (0, 0) } else { probe_frame(&temp_output, 30)? };
         (d, w, h)
     };
     let tol = if preset.is_gif() || preset.is_webp() { 0.5 } else { 0.15 };
@@ -316,6 +434,8 @@ pub fn run_export(req: &ExportRequest) -> Result<ExportResult, DriverError> {
             preset.frame_label()
         )));
     }
+    publish_export(&temp_output, &req.output, req.overwrite)?;
+    temp_guard.0 = None; // published; nothing left to clean up
     Ok(ExportResult {
         output: req.output.clone(), preset, output_duration_s: out_dur,
         width: w, height: h, capped, verified, encoder: encoder_label,
@@ -433,10 +553,93 @@ mod tests {
         assert_eq!(lookup_preset("prores").unwrap_err().mcp_kind(), "unsupported");
     }
     #[test]
+    fn overwrite_false_refuses_and_preserves_existing_output() {
+        // Wave 21 B8 sentinel: existing output + overwrite:false
+        // must refuse before rendering and leave the bytes intact.
+        // The input is deliberately not media: refusal must come
+        // from the overwrite check, not a probe failure.
+        let dir = std::env::temp_dir().join(format!(
+            "ali-export-overwrite-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.mp4");
+        let output = dir.join("sentinel.gif");
+        std::fs::write(&input, b"not media").unwrap();
+        std::fs::write(&output, b"SENTINEL-DO-NOT-OVERWRITE").unwrap();
+        let req = ExportRequest {
+            input: input.clone(), output: output.clone(),
+            preset: "gif".into(), fit: "pad".into(), allow_long: false,
+            overwrite: false, timeout_secs: 30,
+            ffmpeg_skill_dir: PathBuf::from("/nonexistent"),
+        };
+        let e = run_export(&req).unwrap_err();
+        assert_eq!(e.mcp_kind(), "input", "{e}");
+        assert!(e.to_string().contains("overwrite:true"), "{e}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"SENTINEL-DO-NOT-OVERWRITE");
+        // No temp render left behind either.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap()
+            .filter_map(|en| en.ok())
+            .filter(|en| en.file_name().to_string_lossy().contains("ali-export"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_export_no_clobber_and_replace() {
+        let dir = std::env::temp_dir().join(format!(
+            "ali-export-publish-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let temp = dir.join(".tmp.gif");
+        let output = dir.join("out.gif");
+        std::fs::write(&output, b"old").unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        // overwrite:false onto an existing file: refuse, both intact.
+        assert!(publish_export(&temp, &output, false).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"new");
+        // overwrite:true: atomic replace.
+        publish_export(&temp, &output, true).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+        assert!(!temp.exists());
+        // overwrite:false onto a fresh path: publishes.
+        let temp2 = dir.join(".tmp2.gif");
+        let output2 = dir.join("out2.gif");
+        std::fs::write(&temp2, b"fresh").unwrap();
+        publish_export(&temp2, &output2, false).unwrap();
+        assert_eq!(std::fs::read(&output2).unwrap(), b"fresh");
+        assert!(!temp2.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_export_symlink_semantics() {
+        let dir = std::env::temp_dir().join(format!(
+            "ali-export-symlink-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.gif");
+        let output = dir.join("link.gif");
+        let temp = dir.join(".tmp.gif");
+        std::fs::write(&target, b"target-bytes").unwrap();
+        std::os::unix::fs::symlink(&target, &output).unwrap();
+        std::fs::write(&temp, b"rendered").unwrap();
+        // overwrite:false refuses (the link exists); target intact.
+        assert!(publish_export(&temp, &output, false).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"target-bytes");
+        // overwrite:true replaces the link itself, not its target.
+        publish_export(&temp, &output, true).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"target-bytes");
+        assert_eq!(std::fs::read(&output).unwrap(), b"rendered");
+        assert!(!output.symlink_metadata().unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn bad_fit_is_input_error() {
         let req = ExportRequest {
             input: PathBuf::from("nope.mp4"), output: PathBuf::from("out.mp4"),
             preset: "reels".into(), fit: "stretch".into(), allow_long: false,
+            overwrite: false,
             timeout_secs: 30, ffmpeg_skill_dir: PathBuf::from("/nonexistent"),
         };
         assert_eq!(run_export(&req).unwrap_err().mcp_kind(), "input");

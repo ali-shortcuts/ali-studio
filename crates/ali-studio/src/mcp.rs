@@ -2718,6 +2718,9 @@ async fn dispatch(
                     preset,
                     fit: arg_str(args, "fit").unwrap_or("pad").to_string(),
                     allow_long: arg_bool(args, "allow_long", false),
+                    // Schema default false: an existing output is
+                    // refused, never silently replaced (wave 21 B8).
+                    overwrite: arg_bool(args, "overwrite", false),
                     timeout_secs: timeout_secs(args, 300),
                     ffmpeg_skill_dir: ffmpeg_skill_dir(),
                 })

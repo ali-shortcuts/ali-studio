@@ -119,6 +119,7 @@ fn main() {
         preset: "reels".into(),
         fit: "pad".into(),
         allow_long: false,
+        overwrite: true,
         timeout_secs: 300,
         ffmpeg_skill_dir: skill,
     })

@@ -7,11 +7,28 @@ use std::collections::BTreeSet;
 
 const STOP: &[&str] = &["the","a","an","for","of","to","in","on","and","or","with","this","that","my","me","is","are","it","about","from","into","please","show","give","make","check","not","no","do","only","whole","new"];
 
+/// Light plural stemming. Words whose final 's' is not a plural
+/// marker must survive intact: "news" (a section name) stemmed to
+/// "new" was unrecognisable as the section, and "status" ->
+/// "statu" never matched the lexicon's "status" output. The
+/// -ss/-us/-is endings (business, status, analysis) are likewise
+/// not plurals.
+fn stem(tok: &str) -> String {
+    if tok == "news" || tok.ends_with("ss") || tok.ends_with("us") || tok.ends_with("is") {
+        tok.to_string()
+    } else if tok.len() > 3 && tok.ends_with("ies") {
+        // retries -> retry, stories -> story (not "retrie").
+        format!("{}y", &tok[..tok.len() - 3])
+    } else {
+        tok.trim_end_matches('s').to_string()
+    }
+}
+
 pub fn tokens(text: &str) -> BTreeSet<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() > 2 && !STOP.contains(t))
-        .map(|t| t.trim_end_matches('s').to_string())
+        .map(stem)
         .collect()
 }
 
@@ -20,13 +37,14 @@ fn synonyms(tok: &str) -> &[&str] {
     match tok {
         "film" | "clip" | "promo" | "trailer" | "tutorial" | "explainer" | "documentary" | "footage" | "render" | "storyboard" | "localise" | "localize" | "cut" | "title" | "scene" => &["video"],
         "patch" | "parser" | "panic" | "module" | "benchmark" | "regression" | "validation" | "helper" | "port" => &["code", "test"],
-        "digest" | "headline" | "wire" | "briefing" | "stale" | "freshness" | "feed" => &["news", "feeds"],
+        "digest" | "headline" | "wire" | "briefing" | "stale" | "freshness" | "feed" => &["news", "feed"],
         "leaked" | "exposed" | "credential" | "audit" | "finding" | "remediation" | "misconfiguration" | "secret" => &["scanner", "scan"],
         "channel" | "fraud" | "scammer" | "moderation" | "join" | "group" => &["telegram"],
         "cheapest" | "token" | "ceiling" | "summarisation" | "summarization" => &["gateway", "budget", "model"],
         "transcript" | "lecture" | "recording" | "subtitle" | "dubbed" | "dub" | "silence" | "podcast" | "loudness" | "duck" => &["media", "caption"],
-        "browser" | "tab" | "snapshot" | "site" | "refuses" | "refusal" => &["website"],
-        "migration" | "dependent" | "checkpoint" | "deleting" | "approval" | "retries" | "escalate" | "evidence" => &["orchestration", "verify"],
+        // Key is the stemmed form: tokens("refuses") == "refuse".
+        "browser" | "tab" | "snapshot" | "site" | "refuse" | "refusal" => &["website"],
+        "migration" | "dependent" | "checkpoint" | "deleting" | "approval" | "retry" | "escalate" | "evidence" => &["orchestration", "verify"],
         "health" | "section" | "monitor" | "diagnose" | "overview" => &["core", "status", "monitor"],
         // Persian request-data lexicon -> canonical training vocabulary.
         // (Data only; product strings stay English-only.)
@@ -35,7 +53,9 @@ fn synonyms(tok: &str) -> &[&str] {
         #[cfg(feature = "fa-training-data")]
         "برنامه" | "کد" | "خطای" | "خطا" => &["code"],
         #[cfg(feature = "fa-training-data")]
-        "خبر" | "خبرهای" | "منبع" | "منابع" => &["news", "feeds"],
+        // "feed", not "feeds": tokens() stems example text to
+        // "feed", so a "feeds" synonym could never match.
+        "خبر" | "خبرهای" | "منبع" | "منابع" => &["news", "feed"],
         #[cfg(feature = "fa-training-data")]
         "رمز" | "کلید" | "افشاشده" | "امنیتی" => &["scanner", "scan"],
         #[cfg(feature = "fa-training-data")]
@@ -83,7 +103,11 @@ fn score(query: &BTreeSet<String>, negated: &BTreeSet<&str>, e: &RoutingExample)
     // Wave-12 mode weight: hard / error-driven exemplars are the
     // boundary teachers, so they win ties against plain positives.
     if s > 0 {
-        s += ((e.weight - 1.0) * 3.0).round() as i64;
+        // Clamp to the validated weight range (routing::
+        // validate_examples): an unvalidated +inf weight overflowed
+        // the i64 score, and NaN must stay neutral, not propagate.
+        let weight = if e.weight.is_nan() { 1.0 } else { e.weight.clamp(0.1, 3.0) };
+        s += ((weight - 1.0) * 3.0).round() as i64;
     }
     // Negated rival section: strong penalty, never route there on
     // vocabulary alone.
@@ -130,24 +154,66 @@ fn is_negation_word(tok: &str) -> bool {
 pub fn negated_sections(request: &str) -> BTreeSet<&'static str> {
     fn keyword_section(tok: &str) -> Option<&'static str> {
         Some(match tok {
-            "video" | "film" | "movie" | "clip" => "video",
-            "code" | "program" | "application" => "code",
+            // Plural rival names negate too ("no videos, ..."):
+            // raw tokens reach here unstemmed.
+            "video" | "videos" | "film" | "films" | "movie" | "movies"
+            | "clip" | "clips" => "video",
+            "code" | "program" | "programs" | "application" | "applications" => "code",
             "news" | "reporting" | "stories" => "news",
-            "scanner" | "security" | "scan" => "scanner",
-            "telegram" | "channel" => "telegram",
-            "gateway" | "provider" => "gateway",
-            "media" | "caption" | "audio" => "media",
-            "website" | "site" | "browser" => "website",
-            "orchestration" | "workflow" => "orchestration",
-            "status" | "core" | "monitor" => "core",
+            "scanner" | "scanners" | "security" | "scan" | "scans" => "scanner",
+            "telegram" | "channel" | "channels" => "telegram",
+            "gateway" | "gateways" | "provider" | "providers" => "gateway",
+            "media" | "caption" | "captions" | "audio" => "media",
+            "website" | "websites" | "site" | "sites" | "browser" | "browsers" => "website",
+            "orchestration" | "workflow" | "workflows" => "orchestration",
+            "status" | "core" | "monitor" | "monitors" => "core",
+            // Persian rival keywords (request DATA only), matching
+            // the fa negation words in is_negation_word; without
+            // these a fa hard negative negated nothing.
+            #[cfg(feature = "fa-training-data")]
+            "ویدیو" | "فیلم" => "video",
+            #[cfg(feature = "fa-training-data")]
+            "کد" | "برنامه" => "code",
+            #[cfg(feature = "fa-training-data")]
+            "خبر" | "خبرها" | "خبرهای" => "news",
+            #[cfg(feature = "fa-training-data")]
+            "رمز" | "کلید" => "scanner",
+            #[cfg(feature = "fa-training-data")]
+            "تلگرام" | "کانال" => "telegram",
+            #[cfg(feature = "fa-training-data")]
+            "مدل" => "gateway",
+            #[cfg(feature = "fa-training-data")]
+            "زیرنویس" | "صدا" => "media",
+            #[cfg(feature = "fa-training-data")]
+            "سایت" | "مرورگر" => "website",
+            #[cfg(feature = "fa-training-data")]
+            "وضعیت" | "سیستم" => "core",
             _ => return None,
         })
     }
-    let toks: Vec<String> = request.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_string())
-        .collect();
+    // Clause punctuation stays as a sentinel token: "no scanner,
+    // telegram analytics" negates only the scanner, and "not a
+    // problem, show telegram" negates nothing -- dropping the
+    // comma made the positive clause look like part of the
+    // negated noun phrase.
+    const BOUNDARY: &str = "\u{0}";
+    let mut toks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for c in request.to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            current.push(c);
+        } else {
+            if !current.is_empty() {
+                toks.push(std::mem::take(&mut current));
+            }
+            if matches!(c, ',' | ';' | ':' | '.' | '!' | '?' | '(' | ')' | '\n') {
+                toks.push(BOUNDARY.to_string());
+            }
+        }
+    }
+    if !current.is_empty() {
+        toks.push(current);
+    }
     let mut out = BTreeSet::new();
     for (i, tok) in toks.iter().enumerate() {
         // "do not <verb> ..." is an imperative about the true task,
@@ -166,9 +232,30 @@ pub fn negated_sections(request: &str) -> BTreeSet<&'static str> {
             && is_negation_word(tok)
             && (article_shape || immediate)
         {
+            // Only the negated noun phrase: the first rival
+            // keyword, plus rivals conjoined with or/and ("not
+            // video or audio"). A second unconjoined keyword, or
+            // anything past a clause boundary, is the positive
+            // task that follows ("no scanner, telegram analytics"
+            // negated both before).
+            let mut found = false;
+            let mut conjoined = false;
             for next in toks.iter().skip(i + 1).take(4) {
-                if let Some(section) = keyword_section(next) {
-                    out.insert(section);
+                if next == BOUNDARY {
+                    break;
+                }
+                match keyword_section(next) {
+                    Some(section) if !found || conjoined => {
+                        out.insert(section);
+                        found = true;
+                        conjoined = false;
+                    }
+                    Some(_) => break,
+                    None if found && ["or", "and"].contains(&next.as_str()) => {
+                        conjoined = true;
+                    }
+                    None if found => break,
+                    None => {}
                 }
             }
         }

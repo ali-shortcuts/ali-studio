@@ -53,13 +53,105 @@ pub fn timecode(frame: i64, fps: i32) -> String {
     let frame = frame.max(0);
     let total_s = frame / fps;
     let ff = frame % fps;
+    // Frame field is as wide as the fps needs (120fps -> 3 digits),
+    // at least the classic two.
+    let width = ((fps - 1).to_string().len()).max(2);
     format!(
-        "{:02}:{:02}:{:02}:{:02}",
+        "{:02}:{:02}:{:02}:{:0width$}",
         total_s / 3600,
         (total_s / 60) % 60,
         total_s % 60,
-        ff
+        ff,
+        width = width
     )
+}
+
+pub const MAX_COMMENTS: usize = 100_000;
+pub const MAX_REPLIES_PER_COMMENT: usize = 10_000;
+
+fn text_field_ok(s: &str, cap: usize, allow_newlines: bool) -> bool {
+    s.chars().count() <= cap
+        && !s.chars().any(|c| {
+            c.is_control() && !(allow_newlines && matches!(c, '\n' | '\t'))
+        })
+}
+
+fn check_author_text_at(author: &str, text: &str, at: &str) -> Result<(), VideoError> {
+    if author.trim().is_empty() || text.trim().is_empty() {
+        return Err(VideoError::InvalidInput(
+            "comment author and text must be non-empty".into(),
+        ));
+    }
+    if !text_field_ok(author, 200, false)
+        || !text_field_ok(text, 10_000, true)
+        || !text_field_ok(at, 100, false)
+    {
+        return Err(VideoError::InvalidInput(
+            "comment author (cap 200), text (cap 10000) or timestamp (cap 100)              is over cap or carries control characters"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate comments as loaded from a project file: ids unique and
+/// clean, frames sane, status known, every text field bounded.
+/// Without this a crafted `.aliproject` smuggled duplicate ids
+/// (edit-one/delete-all), negative frames and unbounded text past
+/// the loader even though the add paths refuse them.
+pub fn validate_comments(comments: &[ReviewComment]) -> Result<(), VideoError> {
+    if comments.len() > MAX_COMMENTS {
+        return Err(VideoError::InvalidInput(format!(
+            "{} review comments, cap is {MAX_COMMENTS}", comments.len())));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for c in comments {
+        if c.id.trim().is_empty()
+            || c.id != c.id.trim()
+            || !text_field_ok(&c.id, 100, false)
+            || !seen.insert(c.id.as_str())
+        {
+            return Err(VideoError::InvalidInput(format!(
+                "review comment id {:?} is empty, padded, over cap, or duplicated", c.id)));
+        }
+        if c.frame < 0 {
+            return Err(VideoError::InvalidInput(format!(
+                "review comment {:?} frame {} must be >= 0", c.id, c.frame)));
+        }
+        if let Some(end) = c.end_frame {
+            if end <= c.frame {
+                return Err(VideoError::InvalidInput(format!(
+                    "review comment {:?} end_frame {end} must be after frame {}",
+                    c.id, c.frame)));
+            }
+        }
+        if !matches!(c.status.as_str(), "open" | "resolved") {
+            return Err(VideoError::InvalidInput(format!(
+                "review comment {:?} status {:?} (open|resolved)", c.id, c.status)));
+        }
+        check_author_text_at(&c.author, &c.text, &c.at)?;
+        if c.replies.len() > MAX_REPLIES_PER_COMMENT {
+            return Err(VideoError::InvalidInput(format!(
+                "review comment {:?} has {} replies, cap is {MAX_REPLIES_PER_COMMENT}",
+                c.id, c.replies.len())));
+        }
+        for r in &c.replies {
+            check_author_text_at(&r.author, &r.text, &r.at)?;
+        }
+    }
+    Ok(())
+}
+
+/// Numeric-aware id order so c2 sorts before c10 at the same frame.
+fn id_sort_key(id: &str) -> (u64, String) {
+    let digits: String = id.chars().skip_while(|c| !c.is_ascii_digit()).collect();
+    (digits.parse::<u64>().unwrap_or(u64::MAX), id.to_string())
+}
+
+fn sort_comments(comments: &mut [ReviewComment]) {
+    comments.sort_by(|a, b| {
+        (a.frame, id_sort_key(&a.id)).cmp(&(b.frame, id_sort_key(&b.id)))
+    });
 }
 
 fn next_id(comments: &[ReviewComment]) -> String {
@@ -95,10 +187,10 @@ pub fn add_comment(
             )));
         }
     }
-    if author.trim().is_empty() || text.trim().is_empty() {
-        return Err(VideoError::InvalidInput(
-            "comment author and text must be non-empty".into(),
-        ));
+    check_author_text_at(author, text, at)?;
+    if project.comments.len() >= MAX_COMMENTS {
+        return Err(VideoError::InvalidInput(format!(
+            "project already holds {MAX_COMMENTS} review comments (cap)")));
     }
     let id = next_id(&project.comments);
     project.comments.push(ReviewComment {
@@ -111,7 +203,7 @@ pub fn add_comment(
         at: at.to_string(),
         replies: Vec::new(),
     });
-    project.comments.sort_by_key(|c| (c.frame, c.id.clone()));
+    sort_comments(&mut project.comments);
     Ok(id)
 }
 
@@ -119,6 +211,7 @@ fn find_mut<'a>(
     project: &'a mut AliProject,
     id: &str,
 ) -> Result<&'a mut ReviewComment, VideoError> {
+    let id = id.trim();
     project
         .comments
         .iter_mut()
@@ -127,12 +220,13 @@ fn find_mut<'a>(
 }
 
 pub fn set_status(project: &mut AliProject, id: &str, status: &str) -> Result<(), VideoError> {
-    if !matches!(status, "open" | "resolved") {
+    let status = status.trim().to_ascii_lowercase();
+    if !matches!(status.as_str(), "open" | "resolved") {
         return Err(VideoError::InvalidInput(format!(
             "comment status {status:?} (open|resolved)"
         )));
     }
-    find_mut(project, id)?.status = status.to_string();
+    find_mut(project, id)?.status = status;
     Ok(())
 }
 
@@ -143,12 +237,13 @@ pub fn add_reply(
     text: &str,
     at: &str,
 ) -> Result<(), VideoError> {
-    if author.trim().is_empty() || text.trim().is_empty() {
-        return Err(VideoError::InvalidInput(
-            "reply author and text must be non-empty".into(),
-        ));
+    check_author_text_at(author, text, at)?;
+    let comment = find_mut(project, id)?;
+    if comment.replies.len() >= MAX_REPLIES_PER_COMMENT {
+        return Err(VideoError::InvalidInput(format!(
+            "comment already holds {MAX_REPLIES_PER_COMMENT} replies (cap)")));
     }
-    find_mut(project, id)?.replies.push(ReviewReply {
+    comment.replies.push(ReviewReply {
         author: author.trim().to_string(),
         text: text.trim().to_string(),
         at: at.to_string(),
@@ -157,6 +252,7 @@ pub fn add_reply(
 }
 
 pub fn delete_comment(project: &mut AliProject, id: &str) -> Result<(), VideoError> {
+    let id = id.trim();
     let before = project.comments.len();
     project.comments.retain(|c| c.id != id);
     if project.comments.len() == before {
@@ -189,7 +285,9 @@ pub fn review_sheet_html(project: &AliProject) -> String {
     let fps = project.project.timeline.fps;
     let mut rows = String::new();
     let mut sorted: Vec<&ReviewComment> = project.comments.iter().collect();
-    sorted.sort_by_key(|c| (c.frame, c.id.clone()));
+    sorted.sort_by(|a, b| {
+        (a.frame, id_sort_key(&a.id)).cmp(&(b.frame, id_sort_key(&b.id)))
+    });
     for c in sorted {
         let tc = match c.end_frame {
             Some(end) => format!("{} – {}", timecode(c.frame, fps), timecode(end, fps)),
@@ -207,13 +305,18 @@ pub fn review_sheet_html(project: &AliProject) -> String {
         rows.push_str(&format!(
             "<tr class=\"{status}\"><td class=\"tc\">{tc}</td>\
              <td><b>{author}</b> <span class=\"at\">{at}</span>\
-             <div>{text}</div>{replies}</td>\
-             <td><span class=\"badge {status}\">{status}</span></td></tr>\n",
-            status = escape_html(&c.status),
+             <div class=\"comment-text\" dir=\"auto\">{text}</div>{replies}</td>\
+             <td><span class=\"badge {status}\">{status_label}</span></td></tr>\n",
+            status = if matches!(c.status.as_str(), "open" | "resolved") {
+                c.status.as_str()
+            } else {
+                "open"
+            },
             tc = tc,
             author = escape_html(&c.author),
             at = escape_html(&c.at),
             text = escape_html(&c.text),
+            status_label = escape_html(&c.status),
             replies = replies,
         ));
     }
@@ -229,7 +332,7 @@ pub fn review_sheet_html(project: &AliProject) -> String {
          :root{{--bg:#0b0e17;--surface:#141a2e;--surface-2:#1b233c;--border:#3d4a78;--text:#edf0fa;--muted:#9aa6c7;--tc:#ffb454}}\
          @media (prefers-color-scheme:light){{:root{{--bg:#eef1f9;--surface:#fff;--surface-2:#f0f3fb;--border:#a8b4d4;--text:#18203a;--muted:#46537c;--tc:#8a5208}}}}\
          *{{box-sizing:border-box}}body{{font-family:Inter,'Segoe UI',system-ui,-apple-system,Roboto,Arial,sans-serif;margin:0;padding:28px;background:var(--bg);color:var(--text);line-height:1.6;font-variant-numeric:tabular-nums}}\
-         h1{{letter-spacing:-.02em}}.sub{{color:var(--muted)}}         .table-wrap{{overflow-x:auto;border:1px solid var(--border);border-radius:14px;background:var(--surface)}}         table{{border-collapse:collapse;width:100%;min-width:560px}}         td,th{{border-bottom:1px solid var(--border);padding:.7rem .8rem;vertical-align:top;text-align:left;overflow-wrap:anywhere}}         th{{background:var(--surface-2);font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}}         tr:last-child td{{border-bottom:0}}         .tc{{font-family:ui-monospace,'Cascadia Code',Consolas,monospace;white-space:nowrap;color:var(--tc);font-weight:700}}         .at{{color:var(--muted);font-size:.85em}}         .badge{{border-radius:999px;padding:.15em .75em;font-size:.85em;font-weight:700;white-space:nowrap}}         .badge.open{{background:#7a4a00;color:#ffd9a0}}         .badge.resolved{{background:#14532d;color:#bbf7d0}}         .reply{{margin:.4rem 0 .4rem 1rem;padding-left:.6rem;border-left:2px solid var(--border)}}         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}         </style></head><body>\
+         h1{{letter-spacing:-.02em}}.sub{{color:var(--muted)}}         .table-wrap{{overflow-x:auto;border:1px solid var(--border);border-radius:14px;background:var(--surface)}}         table{{border-collapse:collapse;width:100%;min-width:560px}}         td,th{{border-bottom:1px solid var(--border);padding:.7rem .8rem;vertical-align:top;text-align:left;overflow-wrap:anywhere}}         th{{background:var(--surface-2);font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}}         tr:last-child td{{border-bottom:0}}         .tc{{font-family:ui-monospace,'Cascadia Code',Consolas,monospace;white-space:nowrap;color:var(--tc);font-weight:700}}         .at{{color:var(--muted);font-size:.85em}}         .badge{{border-radius:999px;padding:.15em .75em;font-size:.85em;font-weight:700;white-space:nowrap}}         .badge.open{{background:#7a4a00;color:#ffd9a0}}         .badge.resolved{{background:#14532d;color:#bbf7d0}}         .reply{{margin:.4rem 0 .4rem 1rem;padding-left:.6rem;border-left:2px solid var(--border);white-space:pre-wrap;overflow-wrap:anywhere}}.comment-text{{white-space:pre-wrap;overflow-wrap:anywhere}}         @media (prefers-reduced-motion:reduce){{*{{transition:none!important;animation:none!important}}}}         </style></head><body>\
          <h1>Review sheet — {name}</h1>\
          <p class=\"sub\">{total} comment(s), {open} open · fps {fps}</p>\
          <div class=\"table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Review comments\"><table><thead><tr><th scope=\"col\">Timecode</th><th scope=\"col\">Comment</th><th scope=\"col\">Status</th></tr></thead><tbody>\n{rows}</tbody></table></div>\

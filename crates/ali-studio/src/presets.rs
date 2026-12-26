@@ -21,6 +21,7 @@ pub const PRESETS_FORMAT: &str = "ali-studio-presets";
 pub const PRESETS_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UserPreset {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,8 +39,27 @@ pub struct UserPreset {
 
 impl UserPreset {
     pub fn validate(&self) -> Result<()> {
-        if self.name.trim().is_empty() {
-            return Err(DriverError::Input("preset name must not be empty".into()));
+        // Names are lookup keys: no padding (a padded name would
+        // never match a trimmed query and could duplicate another
+        // preset), no control characters (log/terminal injection),
+        // bounded length. Notes are bounded free text.
+        if self.name.trim().is_empty()
+            || self.name != self.name.trim()
+            || self.name.chars().count() > 200
+            || self.name.chars().any(|c| c.is_control())
+        {
+            return Err(DriverError::Input(
+                "preset name must be 1..=200 chars, unpadded, no control characters".into()));
+        }
+        if self.note.chars().count() > 2000
+            || self.note.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+        {
+            return Err(DriverError::Input(
+                "preset note must be at most 2000 chars without control characters".into()));
+        }
+        if self.effects.len() > 256 {
+            return Err(DriverError::Input(format!(
+                "preset {:?}: {} effects, cap is 256", self.name, self.effects.len())));
         }
         if let Some(p) = &self.export_preset {
             crate::tools::export::lookup_preset(p)?;
@@ -63,8 +83,23 @@ impl UserPreset {
                 return Err(DriverError::Input(format!(
                     "preset {:?}: decorate must be a JSON object", self.name)));
             }
-            // Parse as a DecorateSpec so typos refuse at save time;
-            // source/output are filled at apply/render time.
+            // Unknown decorate keys are typos that would otherwise
+            // be silently dropped by serde.
+            const DECORATE_KEYS: &[&str] = &[
+                "source_path", "output_path", "work_dir", "titles",
+                "watermark", "subtitles", "stabilize", "speed_ramp", "loudnorm",
+            ];
+            if let Some(o) = d.as_object() {
+                for key in o.keys() {
+                    if !DECORATE_KEYS.contains(&key.as_str()) {
+                        return Err(DriverError::Input(format!(
+                            "preset {:?}: unknown decorate key {key:?} (expected one of {})",
+                            self.name, DECORATE_KEYS.join("|"))));
+                    }
+                }
+            }
+            // Parse as a DecorateSpec so bad shapes refuse at save
+            // time; source/output are filled at apply/render time.
             let mut probe = d.clone();
             if let Some(o) = probe.as_object_mut() {
                 o.entry("source_path").or_insert_with(|| serde_json::json!(""));
@@ -106,6 +141,7 @@ impl UserPreset {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PresetStore {
     pub format: String,
     pub version: u32,
@@ -131,6 +167,10 @@ impl PresetStore {
                 "preset file version {} not readable by this build (1..={PRESETS_VERSION})",
                 self.version)));
         }
+        if self.presets.len() > 10_000 {
+            return Err(DriverError::Input(format!(
+                "preset file holds {} presets, cap is 10000", self.presets.len())));
+        }
         let mut seen = std::collections::BTreeSet::new();
         for p in &self.presets {
             if !seen.insert(p.name.to_ascii_lowercase()) {
@@ -148,31 +188,73 @@ impl PresetStore {
             crate::driver_common::CAP_SPEC_JSON,
             "presets",
         )?;
-        let store: PresetStore = serde_json::from_str(&text).map_err(|e| {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let mut store: PresetStore = serde_json::from_str(text).map_err(|e| {
             DriverError::Input(format!("invalid preset file {}: {e}", path.display()))
         })?;
+        // Older files may carry padded names; normalise before
+        // validation so duplicates are judged on the real key.
+        for preset in &mut store.presets {
+            preset.name = preset.name.trim().to_string();
+        }
         store.validate()?;
         Ok(store)
     }
 
     pub fn load_or_new(path: &Path) -> Result<Self> {
-        if path.is_file() { Self::load(path) } else { Ok(Self::default()) }
+        // Only a genuinely absent path means "new store". A
+        // directory, broken symlink or device at the path is an
+        // error, never a silent empty store that a later save
+        // would clobber.
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => Self::load(path),
+            Ok(_) => Err(DriverError::Input(format!(
+                "preset path {} exists but is not a file", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(DriverError::Input(format!(
+                "preset path {}: {e}", path.display()))),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| DriverError::Input(format!("preset serialise: {e}")))?;
+        // Never write a file our own loader would refuse as over-cap.
+        if text.len() as u64 > crate::driver_common::CAP_SPEC_JSON {
+            return Err(DriverError::Input(format!(
+                "preset file would be {} bytes, over the {} MiB load cap — refusing to save",
+                text.len(),
+                crate::driver_common::CAP_SPEC_JSON / (1024 * 1024))));
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| DriverError::Input(format!("preset dir: {e}")))?;
             }
         }
-        let tmp = PathBuf::from(format!("{}.tmp-{}",
-            path.to_string_lossy(), std::process::id()));
-        std::fs::write(&tmp, text)
-            .map_err(|e| DriverError::Input(format!("preset write: {e}")))?;
+        // Unique create_new temp: a predictable tmp name could be
+        // a planted symlink (writing through it truncates the
+        // target) and concurrent saves in one process collided.
+        use std::io::Write;
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = PathBuf::from(format!("{}.tmp-{}-{nanos}-{}",
+            path.to_string_lossy(),
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let write_result = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(text.as_bytes()));
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(DriverError::Input(format!("preset write: {e}")));
+        }
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             DriverError::Input(format!("preset rename: {e}"))
@@ -180,6 +262,7 @@ impl PresetStore {
     }
 
     pub fn get(&self, name: &str) -> Result<&UserPreset> {
+        let name = name.trim();
         self.presets.iter()
             .find(|p| p.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| DriverError::Input(format!(
@@ -190,7 +273,8 @@ impl PresetStore {
 
     /// Insert or replace by name (explicit upsert; the CLI/GUI
     /// tell the owner when a name is replaced).
-    pub fn upsert(&mut self, preset: UserPreset) -> Result<bool> {
+    pub fn upsert(&mut self, mut preset: UserPreset) -> Result<bool> {
+        preset.name = preset.name.trim().to_string();
         preset.validate()?;
         if let Some(existing) = self.presets.iter_mut()
             .find(|p| p.name.eq_ignore_ascii_case(&preset.name))
@@ -204,6 +288,7 @@ impl PresetStore {
     }
 
     pub fn delete(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
         let before = self.presets.len();
         self.presets.retain(|p| !p.name.eq_ignore_ascii_case(name));
         if self.presets.len() == before {

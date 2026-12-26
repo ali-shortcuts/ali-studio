@@ -1,0 +1,11 @@
+[package]
+name = "agent-ext-code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room native Rust coding-agent tools: repo map, symbol/text search, patch apply/rollback, test-output parsing, diff review. Std-only, no external crates."
+
+[dependencies]
+# Intentionally empty: pure std. No tree-sitter/ripgrep crates are
+# linked; their *patterns* (ignore-aware walk, symbol tags, ranked
+# map) are reimplemented clean-room. See docs/research-wave21/code-tools.md.

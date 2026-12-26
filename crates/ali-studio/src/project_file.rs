@@ -135,17 +135,56 @@ impl AliProject {
                 self.version
             )));
         }
-        if self.project.timeline.fps <= 0 {
-            return Err(VideoError::InvalidInput(format!(
-                "project timeline fps {} must be > 0",
-                self.project.timeline.fps
-            )));
+        let text_ok = |s: &str, cap: usize| {
+            s.chars().count() <= cap && !s.chars().any(|c| c.is_control())
+        };
+        if !text_ok(&self.name, 500) {
+            return Err(VideoError::InvalidInput(
+                "project name: cap 500 chars, no control characters".into(),
+            ));
+        }
+        // Every timeline (main + nested sequences) is validated
+        // and counted: a crafted sequence must not smuggle
+        // invalid clips or unbounded work past the caps.
+        let timelines: Vec<(&str, &crate::Timeline)> = std::iter::once(("<main>", &self.project.timeline))
+            .chain(self.project.sequences.iter().map(|(n, t)| (n.as_str(), t)))
+            .collect();
+        let mut total_tracks = 0usize;
+        let mut total_clips = 0usize;
+        for (label, tl) in &timelines {
+            if !(1..=1000).contains(&tl.fps) {
+                return Err(VideoError::InvalidInput(format!(
+                    "timeline {label:?} fps {} outside 1..=1000",
+                    tl.fps
+                )));
+            }
+            total_tracks += tl.tracks.len();
+            total_clips += tl.clip_count();
+            for track in &tl.tracks {
+                for item in &track.items {
+                    if let crate::TimelineItem::Clip(c) = item {
+                        for t in [c.source_range.start, c.source_range.duration] {
+                            if !(1..=1000).contains(&t.rate) || t.value.abs() > 1_000_000_000_000 {
+                                return Err(VideoError::InvalidInput(format!(
+                                    "clip {:?} has invalid time value={} rate={} (rate 1..=1000)",
+                                    c.name, t.value, t.rate
+                                )));
+                            }
+                        }
+                        if !c.speed.is_finite() || c.speed <= 0.0 {
+                            return Err(VideoError::InvalidInput(format!(
+                                "clip {:?} speed {} invalid",
+                                c.name, c.speed
+                            )));
+                        }
+                    }
+                }
+            }
         }
         // Parser caps: a crafted project must not force unbounded
         // allocation/render work (500-clip stress uses far less).
-        let clips = self.project.timeline.clip_count();
-        if self.project.timeline.tracks.len() > 256
-            || clips > 100_000
+        if total_tracks > 256
+            || total_clips > 100_000
             || self.media.len() > 100_000
             || self.comments.len() > 100_000
             || self.shape_specs.len() > 10_000
@@ -154,38 +193,73 @@ impl AliProject {
             || self.node_graph.wires.len() > crate::node_graph::MAX_WIRES
         {
             return Err(VideoError::InvalidInput(format!(
-                "project over parser caps (tracks {}, clips {clips}, media {}, comments {}, specs {}, sequences {})",
-                self.project.timeline.tracks.len(),
+                "project over parser caps (tracks {total_tracks}, clips {total_clips}, media {}, comments {}, specs {}, sequences {})",
                 self.media.len(),
                 self.comments.len(),
                 self.shape_specs.len(),
                 self.project.sequences.len()
             )));
         }
-        for track in &self.project.timeline.tracks {
-            for item in &track.items {
-                if let crate::TimelineItem::Clip(c) = item {
-                    for t in [c.source_range.start, c.source_range.duration] {
-                        if !(1..=1000).contains(&t.rate) || t.value.abs() > 1_000_000_000_000 {
-                            return Err(VideoError::InvalidInput(format!(
-                                "clip {:?} has invalid time value={} rate={} (rate 1..=1000)",
-                                c.name, t.value, t.rate
-                            )));
-                        }
-                    }
-                    if !c.speed.is_finite() || c.speed <= 0.0 {
-                        return Err(VideoError::InvalidInput(format!(
-                            "clip {:?} speed {} invalid",
-                            c.name, c.speed
-                        )));
-                    }
-                }
-            }
-        }
+        crate::review::validate_comments(&self.comments)?;
         for (name, spec) in &self.shape_specs {
+            if name.trim().is_empty() || !text_ok(name, 200) {
+                return Err(VideoError::InvalidInput(format!(
+                    "shape spec name {name:?} is empty or unusable"
+                )));
+            }
             if !spec.is_object() {
                 return Err(VideoError::InvalidInput(format!(
                     "shape spec {name:?} must be a JSON object"
+                )));
+            }
+        }
+        for (i, m) in self.media.iter().enumerate() {
+            if m.path.trim().is_empty() || !text_ok(&m.path, 4096)
+                || !text_ok(&m.kind, 64) || !text_ok(&m.detail, 1000)
+            {
+                return Err(VideoError::InvalidInput(format!(
+                    "media[{i}] path/kind/detail is empty, over cap, or has control characters"
+                )));
+            }
+        }
+        // UI snapshot: same catalogues as the settings file, a
+        // real playhead, and selections that exist.
+        if self.ui.playhead_frame < 0 {
+            return Err(VideoError::InvalidInput(format!(
+                "ui playhead_frame {} is negative",
+                self.ui.playhead_frame
+            )));
+        }
+        for (field, value, allowed) in [
+            ("language", &self.ui.language, &crate::settings::LANGUAGES[..]),
+            ("theme", &self.ui.theme, &crate::settings::THEMES[..]),
+            ("accent", &self.ui.accent, &crate::settings::ACCENTS[..]),
+        ] {
+            if let Some(v) = value {
+                if !allowed.contains(&v.as_str()) {
+                    return Err(VideoError::InvalidInput(format!(
+                        "ui {field} {v:?} not one of {}",
+                        allowed.join("|")
+                    )));
+                }
+            }
+        }
+        let selection_ok = |(track, item): (usize, usize)| {
+            self.project.timeline.tracks.get(track)
+                .map(|t| item < t.items.len())
+                .unwrap_or(false)
+        };
+        if let Some(sel) = self.ui.selected_clip {
+            if !selection_ok(sel) {
+                return Err(VideoError::InvalidInput(format!(
+                    "ui selected_clip {sel:?} does not exist on the timeline"
+                )));
+            }
+        }
+        for (i, sel) in self.ui.selected_clips.iter().enumerate() {
+            if !selection_ok(*sel) || self.ui.selected_clips[..i].contains(sel) {
+                return Err(VideoError::InvalidInput(format!(
+                    "ui selected_clips[{i}] {sel:?} does not exist or is duplicated"
                 )));
             }
         }
@@ -199,6 +273,7 @@ impl AliProject {
     }
 
     pub fn from_json(text: &str) -> Result<Self, VideoError> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         // Peek at format/version first so a wrong file gets a named
         // refusal instead of a raw serde error.
         let v: serde_json::Value = serde_json::from_str(text)
@@ -223,12 +298,26 @@ impl AliProject {
                 std::fs::create_dir_all(parent)?;
             }
         }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let tmp = PathBuf::from(format!(
-            "{}.tmp-{}",
+            "{}.tmp-{}-{nanos}",
             path.to_string_lossy(),
             std::process::id()
         ));
-        std::fs::write(&tmp, text)?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(text.as_bytes()).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                VideoError::Io(e)
+            })?;
+        }
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             VideoError::Io(e)
@@ -249,9 +338,10 @@ impl AliProject {
 
     /// One-line summary for CLI/GUI logs.
     pub fn summary(&self) -> String {
+        let one_line = |s: &str| s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
         format!(
             "{} (v{}): {} track(s), {} clip(s), {} media, {} shape spec(s), {} comment(s) ({} open), preset={}, playhead={}f",
-            self.name,
+            one_line(&self.name),
             self.version,
             self.project.timeline.tracks.len(),
             self.project.timeline.clip_count(),
@@ -259,7 +349,7 @@ impl AliProject {
             self.shape_specs.len(),
             self.comments.len(),
             crate::review::open_count(self),
-            if self.pipeline.preset.is_empty() { "-" } else { &self.pipeline.preset },
+            if self.pipeline.preset.is_empty() { "-".to_string() } else { one_line(&self.pipeline.preset) },
             self.ui.playhead_frame
         )
     }

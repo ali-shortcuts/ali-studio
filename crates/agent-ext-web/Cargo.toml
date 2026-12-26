@@ -1,0 +1,10 @@
+[package]
+name = "agent-ext-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room native Rust web-research tools: robots.txt, sitemaps, readability extraction, HTML-to-Markdown, citation ledger, dedupe. No network, no bypass."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

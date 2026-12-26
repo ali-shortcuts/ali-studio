@@ -29,7 +29,7 @@ fn clip(path: &Path, cast: bool, secs: u32) {
     ffmpeg(&[
         "-y", "-v", "error",
         "-f", "lavfi", "-i",
-        &format!("gradients=s=640x360:r=30:d={secs}:c0=0x404040:c1=0xC0C0C0:c2=0x808080:c3=0x606060"),
+        &format!("gradients=s=640x360:r=30:d={secs}:seed=42:c0=0x404040:c1=0xC0C0C0:c2=0x808080:c3=0x606060"),
         "-f", "lavfi", "-i", &format!("sine=frequency=440:duration={secs}"),
         "-vf", vf,
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
