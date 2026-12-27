@@ -23,6 +23,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 SRC="$WORK/src"; mkdir -p "$SRC/webchat"
 cp "$REPO_DIR/installer/install.sh" "$REPO_DIR/installer/uninstall.sh" \
    "$REPO_DIR/installer/README.md" "$SRC/"
+# Snapshot/upload routes may drop the executable bit; the tarball layout
+# this simulates always ships both scripts executable.
+chmod 755 "$SRC/install.sh" "$SRC/uninstall.sh"
 cp "$REPO_DIR/LICENSE-MIT" "$REPO_DIR/LICENSE-APACHE" \
    "$REPO_DIR/THIRD-PARTY-NOTICES.md" "$SRC/"
 cp "$REPO_DIR/crates/ali-studio/assets/OFL.txt" "$SRC/"

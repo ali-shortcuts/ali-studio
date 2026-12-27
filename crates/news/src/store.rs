@@ -602,10 +602,19 @@ impl NewsDb {
         // both rows.
         let _lock = crate::persist::FileLock::acquire(path)
             .map_err(|e| format!("news db lock {}: {e}", path.display()))?;
+        // Repair phase, on a read+write handle — deliberately NOT
+        // append mode. An append handle on Windows carries
+        // FILE_APPEND_DATA without GENERIC_WRITE, and set_len
+        // (SetEndOfFile) on it is denied, so truncating a torn
+        // tail through the append handle works on Unix and fails
+        // on Windows. The append itself happens below on a real
+        // append handle, after this one is closed, so EOF
+        // positioning stays atomic; the file lock above is held
+        // across both phases.
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
-            .append(true)
+            .write(true)
             .open(path)
             .map_err(|e| format!("news db open {}: {e}", path.display()))?;
         // A crash mid-append leaves a torn final line with no
@@ -613,7 +622,9 @@ impl NewsDb {
         // into it, and merely terminating it would leave a corrupt
         // line that bricks the next open(). Truncate a final line
         // that does not parse as an article; terminate one that
-        // does (complete row, missing newline only).
+        // does (complete row, missing newline only) by prefixing
+        // the appended batch with the missing newline.
+        let mut prefix = "";
         use std::io::{Read, Seek, SeekFrom};
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         if len > 0 {
@@ -643,7 +654,7 @@ impl NewsDb {
                             .map(|text| serde_json::from_str::<Article>(text).is_ok())
                             .unwrap_or(false);
                         if parses {
-                            writeln!(file).map_err(|e| format!("news db write: {e}"))?;
+                            prefix = "\n";
                         } else {
                             file.set_len(start)
                                 .map_err(|e| format!("news db truncate torn line: {e}"))?;
@@ -652,17 +663,32 @@ impl NewsDb {
                     // Final line longer than the tail window: just
                     // terminate it; open() judges it from there.
                     None => {
-                        writeln!(file).map_err(|e| format!("news db write: {e}"))?;
+                        prefix = "\n";
                     }
                 }
             }
         }
+        // Close the repair handle before appending (Windows
+        // sharing: our own open handle must not be in the way),
+        // then append the whole batch in one write on an append
+        // handle so rows cannot interleave mid-line.
+        drop(file);
+        let mut batch = String::from(prefix);
         for article in articles {
             let line = serde_json::to_string(article)
                 .map_err(|e| format!("news db encode: {e}"))?;
-            writeln!(file, "{line}").map_err(|e| format!("news db write: {e}"))?;
+            batch.push_str(&line);
+            batch.push('\n');
         }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("news db open {}: {e}", path.display()))?;
+        file.write_all(batch.as_bytes())
+            .map_err(|e| format!("news db write: {e}"))?;
         // Durability: an acknowledged ingest survives a crash.
+        // This also flushes the torn-tail truncation above.
         file.sync_data()
             .map_err(|e| format!("news db sync: {e}"))?;
         Ok(())

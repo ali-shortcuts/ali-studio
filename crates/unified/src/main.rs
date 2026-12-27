@@ -516,6 +516,61 @@ fn print_command_output(stdout: &str, stderr: &str) {
     }
 }
 
+/// Monotonic suffix for atomic-write temp files. A temp name that
+/// is fixed, or unique only per process, collides when two threads
+/// (serve/admin handlers) or two CLI processes save the same store
+/// at once: one rename moves the temp file away and the other's
+/// rename fails, and on Windows the second create/write can also
+/// hit a sharing violation. Pid + this sequence makes every
+/// attempt's temp file distinct.
+pub(crate) fn next_tmp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Rename `src` over `dst` (atomic-replace step of every store
+/// save in this crate).
+///
+/// On Unix rename replaces an existing destination unconditionally.
+/// On Windows `std::fs::rename` also replaces an existing file
+/// (MoveFileEx with MOVEFILE_REPLACE_EXISTING), but it fails with
+/// ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), or
+/// ERROR_LOCK_VIOLATION (33) while the destination — or the temp
+/// file just written — is briefly held open by antivirus, the
+/// search indexer, a backup tool, or another process saving the
+/// same store. That made ordinary saves (`goal plan`, behavior
+/// settings, telegram/web-push stores, scan history, brain
+/// weights) fail spuriously on Windows where the identical code
+/// never failed on Linux. Retry those three errors briefly
+/// (bounded, ~0.5 s); every other error, and every non-Windows
+/// rename, behaves exactly as `std::fs::rename`.
+pub(crate) fn rename_replace(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut attempt = 0u32;
+        loop {
+            match std::fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if attempt < 20
+                        && matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(25));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(src, dst)
+}
+
 fn main() {
     // Die quietly on SIGPIPE (`unified doctor --json | head`) instead
     // of panicking in println! on a broken pipe.
@@ -1044,13 +1099,15 @@ fn persist_scan_history(
     scans.truncate(50);
     let write_atomic = |path: &std::path::Path, v: &Value|
         -> Result<(), String> {
-        let tmp = path.with_extension(
-            format!("json.tmp-{}", std::process::id()));
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}-{}", std::process::id(), next_tmp_seq()));
         std::fs::write(&tmp, serde_json::to_string(v)
             .map_err(|e| e.to_string())?)
             .map_err(|e| format!("scan history write: {e}"))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| format!("scan history replace: {e}"))
+        rename_replace(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("scan history replace: {e}")
+        })
     };
     write_atomic(&scan_history_path(data_dir),
                  &json!({"scans": scans}))?;

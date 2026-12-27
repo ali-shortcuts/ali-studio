@@ -6,7 +6,9 @@
 //!   crash (or a second writer) can leave a half-written file that
 //!   then fails to load, losing every subscription/setting. Writes
 //!   here go to a unique sibling temp file, are fsynced, renamed
-//!   over the target (atomic on the same filesystem), and the
+//!   over the target (atomic on the same filesystem; on Windows
+//!   the rename and the lock-file churn retry through transient
+//!   sharing violations instead of failing the write), and the
 //!   parent directory is fsynced so the rename itself is durable.
 //! * **Lost updates**: two processes (or two HTTP handler threads
 //!   in separate processes) doing load-modify-save on the same file
@@ -44,6 +46,71 @@ fn lock_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Whether `e` is a transient Windows sharing/access conflict:
+/// `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32) or
+/// `ERROR_LOCK_VIOLATION` (33). Windows returns these — not
+/// `AlreadyExists` — when a name is delete-pending (the previous
+/// holder just removed the lock file), when the destination of a
+/// rename is still open in a reader, or while an antivirus/indexer
+/// briefly holds a just-written file. All three clear on their own
+/// within milliseconds, so callers retry instead of failing. On
+/// Unix the same errnos are genuine permission errors and are
+/// never retried.
+fn is_transient_windows_conflict(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(e.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Remove a file, retrying briefly through transient Windows
+/// sharing conflicts (see [`is_transient_windows_conflict`]).
+/// `NotFound` is success: the goal state is "gone".
+fn remove_file_retrying(path: &Path) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_transient_windows_conflict(&e) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Replace `path` with the already-written, already-fsynced temp
+/// file `tmp`. `std::fs::rename` on Windows is `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING`, so it does replace an existing
+/// destination — but it fails with access-denied/sharing-violation
+/// while the destination (or the temp file) is momentarily open
+/// elsewhere: an unlocked reader, an antivirus scan of the file we
+/// just wrote, a delete-pending name. Those clear quickly, so
+/// retry with backoff. The destination is deliberately *not*
+/// removed first: that would open a window where the store does
+/// not exist at all (and a crash there loses the old contents),
+/// which is exactly what the temp+rename dance exists to prevent.
+fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match std::fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_windows_conflict(&e) && Instant::now() < deadline => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -71,30 +138,67 @@ impl FileLock {
         let lock = lock_path(path);
         let token = unique_token();
         let deadline = Instant::now() + Duration::from_millis(LOCK_TIMEOUT_MS);
+        // First transient-conflict failure with no lock file
+        // present (see the contention arm): only a brief grace is
+        // contention; past that it is a real permission error.
+        let mut orphan_conflict_since: Option<Instant> = None;
         loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
                 Ok(mut file) => {
                     if let Err(e) = writeln!(file, "{token}").and_then(|_| file.sync_data()) {
                         drop(file);
-                        let _ = std::fs::remove_file(&lock);
+                        let _ = remove_file_retrying(&lock);
                         return Err(format!("lock {}: {e}", lock.display()));
                     }
                     return Ok(FileLock { path: lock, token });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Contention. On Windows this is not always
+                // AlreadyExists: create_new against a lock file
+                // whose previous holder just removed it (name
+                // delete-pending) or that a scanner momentarily
+                // holds fails with access-denied/sharing-violation
+                // instead. That is the same "another writer is
+                // here" signal, so wait/retry the same way rather
+                // than failing the write. A transient error with
+                // no lock file present for over two seconds is a
+                // genuine permission problem, not contention, and
+                // is reported as itself below.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        || is_transient_windows_conflict(&e) =>
+                {
                     // Break an abandoned lock (crashed holder). The
                     // mtime check and removal are not atomic, but
                     // create_new still arbitrates the winner, and a
                     // live holder refreshes nothing — it holds for
                     // far less than STALE_LOCK_MS in practice.
-                    let stale = std::fs::metadata(&lock)
+                    let lock_meta = std::fs::metadata(&lock);
+                    if e.kind() != std::io::ErrorKind::AlreadyExists
+                        && lock_meta
+                            .as_ref()
+                            .is_err_and(|m| m.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        // Access-denied/sharing-violation but no
+                        // lock file to contend with: delete-pending
+                        // names clear in milliseconds, so if this
+                        // persists it is a genuine permission
+                        // failure — surface it, do not mask it as a
+                        // lock timeout ten seconds later.
+                        let since = *orphan_conflict_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() > Duration::from_secs(2) {
+                            return Err(format!("lock {}: {e}", lock.display()));
+                        }
+                    } else {
+                        orphan_conflict_since = None;
+                    }
+                    let stale = lock_meta
                         .and_then(|m| m.modified())
                         .map(|t| {
                             t.elapsed().map(|d| d.as_millis() > STALE_LOCK_MS).unwrap_or(false)
                         })
                         .unwrap_or(false);
                     if stale {
-                        let _ = std::fs::remove_file(&lock);
+                        let _ = remove_file_retrying(&lock);
                         continue;
                     }
                     if Instant::now() >= deadline {
@@ -126,7 +230,10 @@ impl Drop for FileLock {
         });
         if let Ok(contents) = contents {
             if contents.trim() == self.token {
-                let _ = std::fs::remove_file(&self.path);
+                // Retry through a momentary Windows sharing
+                // conflict: a lock file left behind here wedges
+                // every writer until it ages out as stale.
+                let _ = remove_file_retrying(&self.path);
             }
         }
     }
@@ -172,14 +279,18 @@ pub fn atomic_write_locked(path: &Path, bytes: &[u8]) -> Result<(), String> {
             let _ = file.set_permissions(meta.permissions());
         }
         file.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+        // Close before renaming: on Windows a rename/replace of a
+        // file this process still holds open (and a replace of a
+        // destination another handle holds) can fail with a
+        // sharing violation even though Unix would not notice.
         drop(file);
-        std::fs::rename(&tmp, path)
+        replace_file(&tmp, path)
             .map_err(|e| format!("rename to {}: {e}", path.display()))?;
         sync_parent_dir(path);
         Ok(())
     })();
     if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = remove_file_retrying(&tmp);
     }
     write_result
 }

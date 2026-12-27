@@ -2515,18 +2515,47 @@ mod tests {
 
     #[test]
     fn capped_runner_and_secure_temp_file() {
+        // A child that floods stdout, and one that hangs. The
+        // runner under test is platform-neutral; the child is not:
+        // /bin/sh does not exist on Windows, so use the shell each
+        // platform actually ships (PowerShell is in-box on every
+        // supported Windows). Same assertions either way.
+        #[cfg(windows)]
+        let (shell, flood, hang): (String, Vec<String>, Vec<String>) = (
+            // Absolute in-box path, not a PATH lookup.
+            format!(
+                "{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())
+            ),
+            vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                "[Console]::Out.Write('x' * 100000)".into(),
+            ],
+            vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 30".into(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (shell, flood, hang): (String, Vec<String>, Vec<String>) = (
+            "/bin/sh".into(),
+            vec!["-c".into(), "printf 'x%.0s' $(seq 1 100000)".into()],
+            vec!["-c".into(), "sleep 30".into()],
+        );
         // Stdout overflow is refused, not buffered unboundedly.
         let e = run_capped(
-            Path::new("/bin/sh"),
-            &["-c".into(), "printf 'x%.0s' $(seq 1 100000)".into()],
+            Path::new(&shell),
+            &flood,
             Duration::from_secs(10), 1024,
         ).err().unwrap();
         assert!(e["message"].as_str().unwrap().contains("cap"), "{e}");
         // Hard total deadline kills a hung child.
         let t0 = std::time::Instant::now();
         let e = run_capped(
-            Path::new("/bin/sh"),
-            &["-c".into(), "sleep 30".into()],
+            Path::new(&shell),
+            &hang,
             Duration::from_millis(300), 1024,
         ).err().unwrap();
         assert_eq!(e["kind"], "timeout", "{e}");

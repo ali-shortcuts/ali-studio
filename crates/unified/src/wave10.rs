@@ -358,7 +358,11 @@ fn save_store(data_dir: &str, store: &TelegramStore) -> Result<(), String> {
     let text = serde_json::to_string_pretty(store)
         .map_err(|e| format!("cannot serialize telegram store: {e}"))?;
     // Atomic replace via a unique sibling temp file, owner-only.
-    let tmp = dir.join(format!(".telegram.json.tmp-{}", std::process::id()));
+    let tmp = dir.join(format!(
+        ".telegram.json.tmp-{}-{}",
+        std::process::id(),
+        crate::next_tmp_seq()
+    ));
     {
         let mut f = std::fs::File::create(&tmp)
             .map_err(|e| format!("cannot write telegram store: {e}"))?;
@@ -370,8 +374,10 @@ fn save_store(data_dir: &str, store: &TelegramStore) -> Result<(), String> {
         f.write_all(text.as_bytes())
             .map_err(|e| format!("cannot write telegram store: {e}"))?;
     }
-    std::fs::rename(&tmp, store_path(data_dir))
-        .map_err(|e| format!("cannot replace telegram store: {e}"))
+    crate::rename_replace(&tmp, &store_path(data_dir)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot replace telegram store: {e}")
+    })
 }
 
 /// Token state without ever exposing the value: configured at all,
@@ -2638,7 +2644,11 @@ fn repl_save_history(state: &ReplState, path: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     // Atomic replace via a sibling temp file, owner-only on Unix:
     // a chat history is the user's words, treat it like the store.
-    let tmp = format!("{path}.tmp-{}", std::process::id());
+    let tmp = format!(
+        "{path}.tmp-{}-{}",
+        std::process::id(),
+        crate::next_tmp_seq()
+    );
     std::fs::write(&tmp, text).map_err(|e| format!("cannot write {path}: {e}"))?;
     #[cfg(unix)]
     {
@@ -2646,7 +2656,14 @@ fn repl_save_history(state: &ReplState, path: &str) -> Result<(), String> {
         let _ = std::fs::set_permissions(&tmp,
             std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {path}: {e}"))
+    crate::rename_replace(
+        std::path::Path::new(&tmp),
+        std::path::Path::new(path),
+    )
+    .map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot write {path}: {e}")
+    })
 }
 
 fn repl_load_history(state: &mut ReplState, path: &str) -> Result<usize, String> {
@@ -4200,7 +4217,15 @@ pub(crate) fn memory_cli(args: &[String], data_dir: &str) -> i32 {
             }
             let category = opts.get("category").unwrap_or("note");
             let source = opts.get("source").unwrap_or("cli");
-            memory.remember(category, &text, source);
+            // Surface write failures instead of reporting success:
+            // the lossy remember() swallowed them, so on Windows a
+            // memory.jsonl briefly locked by antivirus/another
+            // process (or an unwritable data dir) still printed
+            // "remembered" and exited 0 while storing nothing.
+            if let Err(e) = memory.remember_checked(category, &text, source) {
+                eprintln!("memory: {e}");
+                return 1;
+            }
             // chars means characters, not UTF-8 bytes.
             let chars = text.chars().count();
             let v = json!({
@@ -4898,6 +4923,21 @@ mod tests {
             &["unified", "chat", "--site=nope", "hello"])), 2);
         assert_eq!(chat_cli(Config::default(), &argv(
             &["unified", "chat", "--site=duckai", "--stream", "hello"])), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_remember_write_failure_is_not_reported_as_success() {
+        // Data dir path is an existing file, so memory.jsonl can
+        // never be created under it on any platform. The lossy
+        // remember() used to swallow that and exit 0 claiming the
+        // record was stored.
+        let dir = test_dir("memory-fail");
+        let blocker = format!("{dir}/blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        assert_eq!(memory_cli(&argv(
+            &["unified", "memory", "remember", "--json", "hello world"]),
+            &blocker), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

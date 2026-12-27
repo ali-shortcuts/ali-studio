@@ -48,7 +48,7 @@ pub struct Symbol {
 
 #[derive(Debug, Clone)]
 pub struct FileEntry {
-    pub path: PathBuf, // relative to root
+    pub path: PathBuf, // relative to root, forward-slash on every OS
     pub language: &'static str,
     pub lines: usize,
     pub bytes: usize,

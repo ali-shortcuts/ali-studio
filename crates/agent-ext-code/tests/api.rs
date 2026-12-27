@@ -160,12 +160,18 @@ fn detect_and_run_real_command() {
     fs::write(root.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
     assert_eq!(detect_test_command(&root).unwrap().framework, Framework::Cargo);
     // Run a trivial real command through the runner (not cargo itself).
-    let cmd = TestCommand { framework: Framework::Unknown, program: "sh".into(),
-        args: vec!["-c".into(), "echo ok".into()] };
+    // Portable trivial command: sh on Unix, cmd.exe on Windows (no sh there).
+    let (shell, flag, ok_cmd, slow_cmd) = if cfg!(windows) {
+        ("cmd", "/C", "echo ok", "ping -n 6 127.0.0.1 >NUL")
+    } else {
+        ("sh", "-c", "echo ok", "sleep 5")
+    };
+    let cmd = TestCommand { framework: Framework::Unknown, program: shell.into(),
+        args: vec![flag.into(), ok_cmd.into()] };
     let report = run_tests(&root, &cmd, 10).unwrap();
     assert!(report.success(), "{}", report.summary());
-    let slow = TestCommand { framework: Framework::Unknown, program: "sh".into(),
-        args: vec!["-c".into(), "sleep 5".into()] };
+    let slow = TestCommand { framework: Framework::Unknown, program: shell.into(),
+        args: vec![flag.into(), slow_cmd.into()] };
     assert!(run_tests(&root, &slow, 1).is_err(), "timeout enforced");
     let _ = fs::remove_dir_all(&root);
 }

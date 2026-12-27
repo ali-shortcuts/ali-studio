@@ -65,6 +65,44 @@ pub(crate) fn path_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
     Arc::clone(map.entry(path.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
+/// Whether `e` is a transient Windows sharing/access conflict
+/// (`ERROR_ACCESS_DENIED` 5, `ERROR_SHARING_VIOLATION` 32,
+/// `ERROR_LOCK_VIOLATION` 33): the destination of a rename is
+/// momentarily open in a reader, a scanner holds the just-written
+/// temp file, or a name is delete-pending. These clear on their
+/// own; on Unix the same errnos are genuine permission errors.
+fn is_transient_windows_conflict(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(e.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Rename `tmp` over `path`, retrying briefly through transient
+/// Windows sharing conflicts. `std::fs::rename` on Windows is
+/// `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`, so replacing an
+/// existing destination is not itself the problem — replacing one
+/// that is still open elsewhere is, and that clears quickly.
+fn rename_retrying(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut delay = std::time::Duration::from_millis(5);
+    loop {
+        match std::fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_windows_conflict(&e) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Atomic file replace: write sibling temp, fsync, rename over target.
 /// Readers only ever see a complete old or complete new file.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -87,10 +125,26 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .and_then(|()| f.sync_all())
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     }
-    if std::fs::rename(&tmp, path).is_err() {
-        // Windows rename does not replace an existing file.
+    if let Err(first) = rename_retrying(&tmp, path) {
+        // Last resort, Windows only, and only when the failure is
+        // about the existing destination (a sharing/access
+        // conflict that outlasted the retries, or AlreadyExists):
+        // remove it, then rename. Any other failure (missing temp,
+        // unwritable directory, ...) must leave the old file
+        // untouched — deleting the destination and then failing
+        // anyway would destroy the previous checkpoint. The
+        // second rename retries too: removing a still-open
+        // destination leaves the name delete-pending, and renaming
+        // onto it fails until the holder closes.
+        let dest_conflict = cfg!(windows)
+            && (is_transient_windows_conflict(&first)
+                || first.kind() == std::io::ErrorKind::AlreadyExists);
+        if !dest_conflict {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("rename to {}: {first}", path.display()));
+        }
         let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path).map_err(|e| {
+        rename_retrying(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("rename to {}: {e}", path.display())
         })?;
@@ -816,10 +870,19 @@ impl EventLog {
         }
         let line = serde_json::to_string(event)
             .map_err(|e| format!("serialize event: {e}"))?;
+        // Repair phase, on a read+write handle — deliberately NOT
+        // append mode. An append handle on Windows carries
+        // FILE_APPEND_DATA without GENERIC_WRITE, and set_len
+        // (SetEndOfFile) on it is denied, so truncating a torn
+        // tail through the append handle works on Unix and fails
+        // on Windows. The append itself happens below on a real
+        // append handle, after this one is closed, so EOF
+        // positioning stays atomic for cross-process appenders;
+        // the in-process path lock above is held across both.
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
-            .append(true)
+            .write(true)
             .open(&self.path)
             .map_err(|e| format!("open event log {}: {e}", self.path.display()))?;
         // Repair a non-newline-terminated tail before appending, or
@@ -881,8 +944,17 @@ impl EventLog {
                 }
             }
         }
+        // Close the repair handle before appending (Windows
+        // sharing: our own open handle must not be in the way).
+        drop(f);
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| format!("open event log {}: {e}", self.path.display()))?;
         // One write_all of the whole line, fsynced: an acknowledged
-        // event must survive the crash it may be recording.
+        // event must survive the crash it may be recording. The
+        // sync also flushes the torn-tail truncation above.
         f.write_all(format!("{prefix}{line}\n").as_bytes())
             .and_then(|()| f.sync_data())
             .map_err(|e| format!("append event log {}: {e}", self.path.display()))

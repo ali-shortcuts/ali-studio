@@ -102,7 +102,34 @@ pub(crate) fn read_file_capped(path: &Path, max_bytes: usize) -> Option<Vec<u8>>
     Some(buf)
 }
 
-/// Recursively list files under `root`, sorted, as paths relative to root.
+/// Normalise a relative path to forward-slash (git-style) form.
+///
+/// Relative paths from this crate are logical repo paths: they are
+/// rendered into the repo map, serialised to JSON and handed to an
+/// agent, which compares and reuses them as `src/lib.rs` on every
+/// platform. `strip_prefix` on Windows yields `src\lib.rs`, so the
+/// same repo produced different path strings (and failed string
+/// comparisons, focus-term matching and glob matching against
+/// `/`-style patterns) depending on the OS. Joining the components
+/// with `/` keeps one canonical form; `root.join(rel)` still opens
+/// the file on Windows, which accepts both separators. Built from
+/// components rather than a string replace so a Unix filename that
+/// literally contains a backslash (or non-UTF-8 bytes) survives.
+fn portable_rel(rel: &Path) -> PathBuf {
+    let mut out = std::ffi::OsString::new();
+    for component in rel.components() {
+        if let std::path::Component::Normal(part) = component {
+            if !out.is_empty() {
+                out.push("/");
+            }
+            out.push(part);
+        }
+    }
+    PathBuf::from(out)
+}
+
+/// Recursively list files under `root`, sorted, as forward-slash
+/// paths relative to root (see `portable_rel`).
 pub fn walk_files(root: &Path, include_hidden: bool, max_files: usize) -> Vec<PathBuf> {
     let rules = IgnoreRules::load(root);
     let mut out = Vec::new();
@@ -143,7 +170,7 @@ pub fn walk_files(root: &Path, include_hidden: bool, max_files: usize) -> Vec<Pa
                 if rules.is_ignored(rel) {
                     continue;
                 }
-                out.push(rel.to_path_buf());
+                out.push(portable_rel(rel));
                 if out.len() >= max_files {
                     break;
                 }

@@ -921,10 +921,13 @@ pub fn brain_cli(args: &[String], data_dir: &Path) -> i32 {
             let after = brain.evaluate(&held);
             let _ = std::fs::create_dir_all(data_dir);
             let weights = data_dir.join("agent-brain.weights");
-            let tmp = weights.with_extension(
-                format!("weights.tmp-{}", std::process::id()));
+            let tmp = weights.with_extension(format!(
+                "weights.tmp-{}-{}",
+                std::process::id(),
+                crate::next_tmp_seq()
+            ));
             if brain.save(&tmp).is_ok()
-                && std::fs::rename(&tmp, &weights).is_err()
+                && crate::rename_replace(&tmp, &weights).is_err()
             {
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -1421,11 +1424,23 @@ fn load_store(data_dir: &Path) -> Result<Value, String> {
 
 fn save_store(data_dir: &Path, store: &Value) -> Result<(), String> {
     std::fs::create_dir_all(data_dir).map_err(|e| format!("data dir: {e}"))?;
-    let tmp = data_dir.join("agent-surfaces.json.tmp");
+    // Unique temp name + retrying rename: the old fixed
+    // `agent-surfaces.json.tmp` collided between concurrent
+    // processes/threads saving the same store, and a plain rename
+    // over the existing store fails on Windows while antivirus or
+    // another process briefly holds it open (see
+    // crate::rename_replace).
+    let tmp = data_dir.join(format!(
+        "agent-surfaces.json.tmp-{}-{}",
+        std::process::id(),
+        crate::next_tmp_seq()
+    ));
     let text = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, text).map_err(|e| format!("agent-surfaces write: {e}"))?;
-    std::fs::rename(&tmp, surfaces_path(data_dir))
-        .map_err(|e| format!("agent-surfaces rename: {e}"))
+    crate::rename_replace(&tmp, &surfaces_path(data_dir)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("agent-surfaces rename: {e}")
+    })
 }
 
 fn timeline_push(store: &mut Value, surface: &str, kind: &str,
@@ -3781,11 +3796,65 @@ mod wave19_tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "unified-wave19-{tag}-{}", std::process::id()));
+        // Unique per call and genuinely newly created: the old
+        // fixed per-pid name reused a previous run's directory
+        // whenever remove_dir_all failed, which on Windows happens
+        // while antivirus/indexer holds the files — stale store
+        // state then leaked into the next test.
+        for _ in 0..100 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "unified-wave19-{tag}-{}-{}-{nanos}",
+                std::process::id(),
+                crate::next_tmp_seq()
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    continue;
+                }
+                Err(e) => panic!("create temp dir {}: {e}", dir.display()),
+            }
+        }
+        panic!("could not create a fresh temp dir");
+    }
+
+    #[test]
+    fn save_store_replaces_existing_and_survives_concurrent_saves() {
+        // Rename-over-existing is the Windows-fragile step (the
+        // destination may be briefly locked there), and concurrent
+        // saves must not collide on one fixed temp name.
+        let dir = temp_dir("store-replace");
+        let mut store = default_store();
+        save_store(&dir, &store).unwrap();
+        store["seq"] = json!(41);
+        save_store(&dir, &store).unwrap();
+        assert_eq!(load_store(&dir).unwrap()["seq"], json!(41));
+        // No temp residue after successful saves.
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["agent-surfaces.json".to_string()],
+                   "{names:?}");
+        // Concurrent saves of the same store: every writer uses its
+        // own temp file, so none fails on a vanished/shared temp.
+        let handles: Vec<_> = (0..8).map(|i| {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let mut store = default_store();
+                store["seq"] = json!(100 + i);
+                save_store(&dir, &store)
+            })
+        }).collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let seq = load_store(&dir).unwrap()["seq"].as_u64().unwrap();
+        assert!((100..108).contains(&seq), "seq={seq}");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]

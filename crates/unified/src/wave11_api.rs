@@ -1854,7 +1854,11 @@ fn save_webpush(admin: &AdminState,
     let dir = std::path::PathBuf::from(&admin.data_dir);
     std::fs::create_dir_all(&dir).map_err(|_| error_reply(
         503, "NEWS_PUSH_STORE_UNAVAILABLE", "data dir is not writable"))?;
-    let tmp = dir.join(format!(".news-webpush.json.tmp-{}", std::process::id()));
+    let tmp = dir.join(format!(
+        ".news-webpush.json.tmp-{}-{}",
+        std::process::id(),
+        crate::next_tmp_seq()
+    ));
     {
         use std::io::Write as _;
         let mut f = std::fs::File::create(&tmp).map_err(|_| error_reply(
@@ -1867,9 +1871,12 @@ fn save_webpush(admin: &AdminState,
         f.write_all(text.as_bytes()).map_err(|_| error_reply(
             503, "NEWS_PUSH_STORE_UNAVAILABLE", "web-push store write failed"))?;
     }
-    std::fs::rename(&tmp, data_path(admin, &["news-webpush.json"]))
-        .map_err(|_| error_reply(503, "NEWS_PUSH_STORE_UNAVAILABLE",
-            "web-push store replace failed"))
+    crate::rename_replace(&tmp, &data_path(admin, &["news-webpush.json"]))
+        .map_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+            error_reply(503, "NEWS_PUSH_STORE_UNAVAILABLE",
+                "web-push store replace failed")
+        })
 }
 
 

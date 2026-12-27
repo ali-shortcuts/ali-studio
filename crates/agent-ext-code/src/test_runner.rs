@@ -84,7 +84,13 @@ pub fn detect_test_command(root: &Path) -> Option<TestCommand> {
     }
     if has("pytest.ini") || has("pyproject.toml") || has("setup.py")
         || root.join("tests").is_dir() && has("requirements.txt") {
-        return Some(TestCommand { framework: Framework::Pytest, program: "python3".into(), args: vec!["-m".into(), "pytest".into(), "-q".into()] });
+        // Windows has no real `python3`: the name resolves to the
+        // Microsoft Store app-execution-alias stub, which prints an
+        // install prompt and exits non-zero instead of running
+        // pytest. The interpreter there is `python` (cargo/go/npm
+        // need no such split: std resolves `.exe`/`.cmd` via PATHEXT).
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        return Some(TestCommand { framework: Framework::Pytest, program: python.into(), args: vec!["-m".into(), "pytest".into(), "-q".into()] });
     }
     if has("package.json") {
         return Some(TestCommand { framework: Framework::Jest, program: "npm".into(), args: vec!["test".into(), "--silent".into()] });
@@ -340,17 +346,66 @@ pub fn run_tests(root: &Path, cmd: &TestCommand, timeout_secs: u64) -> Result<Te
 #[cfg(test)]
 mod pipe_tests {
     use super::*;
+
+    /// Marks the temp dir the re-exec'd child runs in (see below).
+    const CHATTY_SENTINEL: &str = ".agent-ext-code-chatty-child";
+
     #[test]
     fn chatty_child_does_not_deadlock_into_false_timeout() {
         // >64KiB on both streams: previously the child blocked on a
         // full pipe nobody drained and reported a false timeout.
+        //
+        // The child is this test binary re-exec'd, not `python3 -c`:
+        // on Windows `python3` is the Microsoft Store stub (exits
+        // non-zero with an install prompt) and a real interpreter
+        // may not be on PATH at all, so the old test failed there
+        // before exercising the pipes. Re-exec needs no external
+        // program on any platform. Child mode is selected by the
+        // sentinel file in the child's working directory — the
+        // parent test process runs elsewhere and never sees it.
+        if std::path::Path::new(CHATTY_SENTINEL).is_file() {
+            use std::io::Write;
+            let xs = [b'x'; 8192];
+            let ys = [b'y'; 8192];
+            let mut stdout = std::io::stdout().lock();
+            let mut stderr = std::io::stderr().lock();
+            // Interleaved, so both pipe buffers fill at once:
+            // 25 * 8KiB = 200KiB per stream, far past the ~64KiB
+            // OS pipe buffer on Linux and Windows alike.
+            for _ in 0..25 {
+                stdout.write_all(&xs).unwrap();
+                stderr.write_all(&ys).unwrap();
+            }
+            stdout.flush().unwrap();
+            stderr.flush().unwrap();
+            return;
+        }
+        let root = std::env::temp_dir()
+            .join(format!("agent-ext-code-chatty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(CHATTY_SENTINEL), b"child").unwrap();
         let cmd = TestCommand {
-            program: "python3".into(),
-            args: vec!["-c".into(),
-                "import sys; sys.stdout.write('x'*200000); sys.stderr.write('y'*200000)".into()],
+            program: std::env::current_exe().unwrap()
+                .to_string_lossy().into_owned(),
+            args: vec![
+                "--exact".into(),
+                "test_runner::pipe_tests::chatty_child_does_not_deadlock_into_false_timeout".into(),
+                "--nocapture".into(),
+            ],
             framework: Framework::Unknown,
         };
-        let r = run_tests(std::path::Path::new("."), &cmd, 10).unwrap();
-        assert_eq!(r.exit_code, Some(0));
+        // 30s, not 10: spawning a fresh test binary on a loaded
+        // Windows CI runner (AV scan included) can take seconds;
+        // a real pipe deadlock still trips the timeout and fails.
+        let result = run_tests(&root, &cmd, 30);
+        let _ = std::fs::remove_dir_all(&root);
+        let r = result.unwrap();
+        assert_eq!(r.exit_code, Some(0), "output tail: {}", r.output_tail);
+        // The tail is the end of stderr: proves the child actually
+        // ran in chatty mode and its output was drained, rather
+        // than the filter matching nothing and exiting cleanly.
+        assert!(r.output_tail.contains("yyyy"),
+            "chatty child output missing from tail: {:?}", r.output_tail);
     }
 }
