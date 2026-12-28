@@ -10,6 +10,9 @@
 ![Language](https://img.shields.io/badge/product-English--only-green)
 ![Tests](https://img.shields.io/badge/tests-5%2C037%20passing%20%2F%200%20failures-brightgreen)
 ![Status](https://img.shields.io/badge/status-v0.1%20published-brightgreen)
+[![CI](https://github.com/ali-shortcuts/ali-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/ali-shortcuts/ali-studio/actions/workflows/ci.yml)
+![Licence](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue)
+![MCP](https://img.shields.io/badge/MCP-67%20tools-purple)
 
 **[User guide](docs/USER-GUIDE-EN.md)** ·
 **[Contributing](CONTRIBUTING.md)** ·
@@ -18,9 +21,9 @@
 
 </div>
 
-> **Provisional name.** `unified` is a working name. **v0.1** is the
-> current published release. OMNIX is a separate tool and is not part
-> of this project.
+> **Final v0.1 published 2026-12-28** (merge `6da1b71`, PR #5, main CI
+> 5/5 green). `unified` is a working name. OMNIX is a separate tool and
+> is not part of this project.
 
 ---
 
@@ -53,7 +56,7 @@ flowchart LR
 | 🖥️ **Website models** | Website chat driven in-process over CDP with a hand-written WebSocket client. **One browser, one tab per site**, persistent profile. Unmapped or login-gated sites **fail closed** |
 | 🎬 **Media** | Native media studio: templates, render presets, caption styles, native probe/ops, quality checks and recipes. FFmpeg-driven work is labelled engine-driven |
 | 📰 **News** | RSS/Atom and OPML parsing, deduplication, language classification, province detection, feed discovery. News content is external data; the product itself is English-only |
-| 📡 **Scanner** | **99 checks** across DNS, TCP, HTTP headers/cookies, TLS, email authentication and ports, each with labelled positive and negative fixtures |
+| 📡 **Scanner** | **99 checks** plus a JSON-only suite over the IANA registry: **144 assigned IP protocols / 425 services**, dedicated probes where feasible, privileged raw protocols labelled permission-required |
 | ✈️ **Telegram** | Lawful Bot-API-only management for your own groups/channels: analytics, automation dry-run, anti-scam review queue, evidence-based Reporting Center. No spam, forced adding, or mass/fake reporting; a ban is always Telegram's decision |
 | 🧩 **Skills** | **12,233 skills** in the registry, **all 12,233 native** Rust and descriptor-only **0** (462 hand-written incl. 202 converted + 11,771 templated variants). Live engine steps behind a skill (network, models, rendering, browser, Bot API) remain owning-section work and are not claimed by the skill itself |
 | 🤖 **Agent brain** | The project's own native parametric router/planner — hand-written training in pure Rust, **no external model embedded**. It selects sections, skills, tools and plans; it is not a language model |
@@ -70,6 +73,10 @@ flowchart LR
 | Agent brain | **405,098 native parameters**; held-out **v10 section accuracy 0.9766** (n = 640, wide trainer; shipped-sim 0.9875) | Own parametric router/planner, no external model. Frozen synthetic held-out sets disjoint from training — not real user language; distant-vocabulary v9 routing stays weak (0.5833) |
 | Scanner checks | **99** | Each wired into production collectors with fixtures |
 | Monitor capabilities | **66** | Registry count, uniqueness test-enforced |
+| MCP tools | **67** | Served by the binary (`unified mcp`) |
+| Specialist agents | **24** | Roster over the agent core, with tool-access matrix and verification |
+| Media | **179/179 real-output paths · 64/64 filter equivalents** | Equivalents and engine-driven work labelled |
+| Release assets | Linux **24,568,831 B** · Windows setup **19,831,937 B** (unsigned) · SBOM **79,863 B** (129 components) · SHA256SUMS **296 B** | Published 2026-12-28, empty release body, Latest |
 
 > Counts are measured from the code, not estimated. A green test run is
 > never, by itself, called "complete" — see the proven/unproven split below.
@@ -151,7 +158,10 @@ anything covered only by tests or fixtures is labelled that way.
 | Gateway | Localhost endpoints, incremental streaming, failover, admin-token gate and HTTPS exercised locally |
 | Website chat (guest) | Gemma guest chat proven end to end in an earlier wave over native CDP |
 | Telegram (mock) | Mock Bot API end to end: analytics, automation, media send, dashboard data, evidence/reporting and scam-review flow (96% of traced capabilities; real Telegram 0%) |
-| Media real output | **177/179** tools have a real-output path proven live in wave 18 (equivalents labelled); filter registry 62/64 native; 2 transcribe tools need a user-installed whisper engine + model |
+| Media real output | **179/179** tools have a real-output path (equivalents labelled); filter registry **64/64** native equivalents; transcribe needs a user-installed whisper engine + model, fa/ps unproven |
+| Wave-21 live Linux proof | Fresh install of the published-style Linux package, graphical web chat clicked through, agent video/code/research, **146 live news stories**, scanner with saved history, real 15.03 s video, full uninstall with no residue, zero JS errors |
+| Bug-hunt series | Cycles **1-53** completed and fixed (stopped at 53 by owner order), plus remaining-items sweep and Windows CI-fix rounds; all included in final v0.1 |
+| CI | PR #5 exact-head CI **5/5 green**, merged `6da1b71`, main CI **5/5 green** (Linux + Windows) |
 | Agent core | Live e2e goal run: intake → cited research → plan DAG → parallel subagent writes → real `rustc --test` → acceptance verify → schedule/memory, approval-gated; browser/computer/GitHub connectors fail closed |
 | Frontend design | Premium redesign with before/after screenshots; design audit **136/136** (`evidence/wave18-design/`) |
 | News (live) | **7/7 bundled sources HEALTHY** live (2026-12-23); read-only news handlers wired at `GET /api/v1/news/*` behind the admin token |
@@ -173,7 +183,7 @@ anything covered only by tests or fixtures is labelled that way.
 | 🎞️ **Blender** | Not installed in the build environment; not used and not claimed. Blender-driven work stays labelled and unproven |
 | 📈 **Live 2x / 10x claims** | No live 2x or 10x parity/performance claim is proven; such multipliers are goals, not results |
 | 🔐 Signing | The Windows setup is unsigned, so SmartScreen may warn |
-| 🧩 Section parity | Not complete: gateway 90/90 mapped (0% real-key L2), website code parity 88.4% (0 sites live-verified), media real-output 177/179 (transcribe/Blender/editor-interop unproven), news 67/72 whole-product (no native APK, FCM partial), scanner 37/46 traced plugins (37/37 in-scope, loopback proof), Telegram 24/25 mock-only (0% real), Matrix denominator unknown. Deletion verdict: **NO**. See the traceability index |
+| 🧩 Section parity | Not complete: gateway 90/90 mapped (0% real-key L2), website code parity 88.4% (0 sites live-verified), media real-output 179/179 (Blender/editor-interop/transcribe fa-ps unproven), news 67/72 whole-product (no native APK, FCM partial), scanner 37/46 traced plugins (37/37 in-scope, loopback proof), Telegram 24/25 mock-only (0% real), Matrix denominator unknown. Deletion verdict: **NO**. See the traceability index |
 
 ---
 
@@ -181,13 +191,16 @@ anything covered only by tests or fixtures is labelled that way.
 
 | Platform | State |
 |---|---|
-| 🐧 **Linux** | `unified-v0.1-linux-x86_64.tar.gz`; `./install.sh` (no root, default `~/.local`) |
-| 🪟 **Windows** | `unified-v0.1-windows-x86_64-setup.exe` (per-user, no admin) — built, **not yet proven on real Windows**, unsigned |
+| 🐧 **Linux** | `unified-v0.1-linux-x86_64.tar.gz` — **24,568,831 B**; `./install.sh` (no root, default `~/.local`) |
+| 🪟 **Windows** | `unified-v0.1-windows-x86_64-setup.exe` — **19,831,937 B** (per-user, no admin) — built, **not yet proven on real Windows**, unsigned |
+| 🧾 **SBOM** | `unified-v0.1-sbom.cdx.json` — **79,863 B**, 129 components |
+| 🔐 **Checksums** | `SHA256SUMS.txt` — **296 B** |
 
-Final v0.1 packages are published as release assets with a CycloneDX
-SBOM and `SHA256SUMS.txt`; `verify-release` and the install/uninstall
-audit pass on the Linux package. The Windows setup is unsigned and
-not yet proven on real Windows.
+Final v0.1 was published **2026-12-28** as the Latest release with an
+empty body: [github.com/ali-shortcuts/ali-studio/releases/tag/v0.1](https://github.com/ali-shortcuts/ali-studio/releases/tag/v0.1).
+`verify-release` and the fresh install/uninstall audit pass on the
+Linux package. The Windows setup is unsigned and not yet proven on
+real Windows.
 
 **Uninstall removes everything the tool created** — binary, config, data,
 logs, memory, certificates, shortcuts, and its own registry entries.
@@ -247,6 +260,6 @@ All four files ship in the Linux tarball and the Windows installer.
 
 <div align="center">
 
-**unified v0.1** — published release; real-Windows and signed-in-site proof still pending (see unproven list).
+**unified v0.1** — final published release (2026-12-28); real-Windows and signed-in-site proof still pending (see unproven list). Original tools must not be deleted yet.
 
 </div>

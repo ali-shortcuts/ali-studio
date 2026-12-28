@@ -1,11 +1,13 @@
 # Installing unified — v0.1
 
-One native Rust binary with six sections: gateway, orchestration, website
-models, media, news, and scanner. The shipped product is **English only**.
+One native Rust binary with seven native sections: gateway,
+orchestration, website models, media, news, scanner, and Telegram —
+plus skills, agent brain, and a shared bug monitor. The shipped
+product is **English only**. Final v0.1 published 2026-12-28.
 
-> **Provisional name.** `unified` is a working name only; no public name or
-> release has been decided. OMNIX is a separate tool and is not part of
-> this project.
+> `unified` is a working name. OMNIX is a separate tool and is not
+> part of this project. Linux asset: 24,568,831 B. Windows setup:
+> 19,831,937 B, unsigned, not yet proven on real Windows.
 
 ## Linux
 

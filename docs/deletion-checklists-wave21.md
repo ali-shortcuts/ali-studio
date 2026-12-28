@@ -1,3 +1,9 @@
+> **Final status (2026-12-28):** v0.1 published (PR #5 merged
+> `6da1b71`, main CI 5/5 green, empty-body Latest release; Linux
+> 24,568,831 B, Windows setup 19,831,937 B unsigned, SBOM 79,863 B,
+> SHA256SUMS 296 B). Published is not proven complete — deletion
+> verdict remains **NO** until the owner-machine proofs below pass.
+
 # Deletion checklists — wave 21 (per original repo)
 
 Local only, v0.1, no GitHub push. Rule (Ali): a capability counts
