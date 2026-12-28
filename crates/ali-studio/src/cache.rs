@@ -49,9 +49,11 @@ pub fn cache_root() -> Option<PathBuf> {
             return Some(PathBuf::from(v));
         }
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    let home = ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(|k| std::env::var_os(k))
         .map(PathBuf::from)
+        .find(|p| !p.as_os_str().is_empty() && !p.to_string_lossy().trim().is_empty())
         .unwrap_or_else(|| PathBuf::from("."));
     Some(home.join(".ali-studio").join("cache"))
 }
@@ -62,8 +64,8 @@ pub fn cache_cap_bytes() -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|mb| *mb > 0)
         .unwrap_or(DEFAULT_CAP_MB)
-        * 1024
-        * 1024
+        .saturating_mul(1024)
+        .saturating_mul(1024)
 }
 
 /// Stable FNV-1a 64-bit hash (std's DefaultHasher is not stable
@@ -81,7 +83,11 @@ fn hash_parts(parts: &[&str]) -> String {
     // Two independent FNV passes (forward + reversed input) give a
     // 128-bit-looking key; collisions across kinds are impossible
     // because the kind is part of the input and the directory.
-    let joined = parts.join("\u{1f}");
+    let joined = parts
+        .iter()
+        .map(|part| format!("{}:{part}", part.len()))
+        .collect::<Vec<_>>()
+        .join("\u{1f}");
     let a = fnv1a(joined.as_bytes());
     let rev: Vec<u8> = joined.bytes().rev().collect();
     let b = fnv1a(&rev);
@@ -94,11 +100,16 @@ fn hash_parts(parts: &[&str]) -> String {
 pub fn file_fingerprint(path: &Path) -> Result<String, VideoError> {
     let meta = std::fs::metadata(path)
         .map_err(|_| VideoError::InputNotFound(path.to_path_buf()))?;
-    let mtime_ns = meta
+    if !meta.is_file() {
+        return Err(VideoError::InputNotFound(path.to_path_buf()));
+    }
+    let mtime_ns: i128 = meta
         .modified()
         .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
+        .map(|t| match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        })
         .unwrap_or(0);
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Ok(format!(
@@ -155,8 +166,18 @@ fn entry_parts_ok(kind: &str, key: &str, ext: &str) -> bool {
 }
 
 fn entry_path(root: &Path, kind: &str, key: &str, ext: &str) -> PathBuf {
-    let ext = ext.trim_start_matches('.');
-    root.join(kind).join(format!("{key}.{ext}"))
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    root.join(kind).join(format!("{}.{ext}", key.to_ascii_lowercase()))
+}
+
+/// A kind directory that is a symlink would let lookup/store/
+/// clear reach files outside the cache root; only a real
+/// directory inside the root is usable. (The root itself may
+/// be a symlink: that is the user's own configured location.)
+fn kind_dir_ok(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 fn touch(path: &Path) {
@@ -167,8 +188,8 @@ fn touch(path: &Path) {
     // store last-access in a sidecar-free way by touching with
     // OpenOptions write + set_len to current length (updates
     // mtime on most filesystems without changing content).
-    if let Ok(meta) = std::fs::metadata(path) {
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        if let Ok(meta) = f.metadata() {
             let _ = f.set_len(meta.len());
         }
     }
@@ -181,8 +202,14 @@ pub fn lookup(kind: &str, key: &str, ext: &str) -> Option<PathBuf> {
         return None;
     }
     let root = cache_root()?;
+    if !kind_dir_ok(&root.join(kind)) {
+        return None;
+    }
     let p = entry_path(&root, kind, key, ext);
-    if p.is_file() {
+    let is_real_file = std::fs::symlink_metadata(&p)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_real_file {
         touch(&p);
         Some(p)
     } else {
@@ -211,6 +238,12 @@ pub fn store(
     };
     let dir = root.join(kind);
     std::fs::create_dir_all(&dir)?;
+    if !kind_dir_ok(&dir) {
+        return Err(VideoError::InvalidInput(format!(
+            "cache kind dir {} is not a real directory inside the cache root",
+            dir.display()
+        )));
+    }
     let dst = entry_path(&root, kind, key, ext);
     let tmp = dir.join(format!(
         ".tmp-{}-{}",
@@ -220,8 +253,11 @@ pub fn store(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    std::fs::copy(produced, &tmp)?;
-    std::fs::rename(&tmp, &dst)?;
+    let stored = std::fs::copy(produced, &tmp).and_then(|_| std::fs::rename(&tmp, &dst));
+    if let Err(e) = stored {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     let _ = prune_to_cap(&root, cache_cap_bytes(), Some(&dst));
     Ok(Some(dst))
 }
@@ -243,6 +279,12 @@ pub fn store_bytes(
     };
     let dir = root.join(kind);
     std::fs::create_dir_all(&dir)?;
+    if !kind_dir_ok(&dir) {
+        return Err(VideoError::InvalidInput(format!(
+            "cache kind dir {} is not a real directory inside the cache root",
+            dir.display()
+        )));
+    }
     let dst = entry_path(&root, kind, key, ext);
     let tmp = dir.join(format!(
         ".tmp-{}-{}",
@@ -252,8 +294,11 @@ pub fn store_bytes(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, &dst)?;
+    let stored = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &dst));
+    if let Err(e) = stored {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     let _ = prune_to_cap(&root, cache_cap_bytes(), Some(&dst));
     Ok(Some(dst))
 }
@@ -271,16 +316,15 @@ pub struct CacheStats {
 
 fn walk_entries(root: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     let mut out = Vec::new();
-    let Ok(kinds) = std::fs::read_dir(root) else {
-        return out;
-    };
-    for kind in kinds.flatten() {
+    for kind_name in KINDS {
+        let kind_path = root.join(kind_name);
         // Never follow symlinked kind dirs / entries: prune and
         // clear must not delete files outside the cache root.
-        if kind.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+        // Unknown directories under the root are not ours.
+        if !kind_dir_ok(&kind_path) {
             continue;
         }
-        let Ok(files) = std::fs::read_dir(kind.path()) else {
+        let Ok(files) = std::fs::read_dir(&kind_path) else {
             continue;
         };
         for f in files.flatten() {
@@ -326,7 +370,7 @@ pub fn cache_stats() -> CacheStats {
                 match by_kind.iter_mut().find(|(k, _, _)| *k == kind) {
                     Some(e) => {
                         e.1 += 1;
-                        e.2 += len;
+                        e.2 = e.2.saturating_add(*len);
                     }
                     None => by_kind.push((kind, 1, *len)),
                 }
@@ -336,7 +380,7 @@ pub fn cache_stats() -> CacheStats {
                 root: root.to_string_lossy().into_owned(),
                 enabled: true,
                 cap_bytes: cap,
-                total_bytes: entries.iter().map(|e| e.1).sum(),
+                total_bytes: entries.iter().map(|e| e.1).fold(0u64, u64::saturating_add),
                 entries: entries.len(),
                 by_kind,
             }
@@ -353,7 +397,7 @@ pub fn prune_to_cap(
     keep: Option<&Path>,
 ) -> Result<(usize, u64), VideoError> {
     let mut entries = walk_entries(root);
-    let mut total: u64 = entries.iter().map(|e| e.1).sum();
+    let mut total: u64 = entries.iter().map(|e| e.1).fold(0u64, u64::saturating_add);
     if total <= cap_bytes {
         return Ok((0, 0));
     }
@@ -401,26 +445,29 @@ pub fn clear_cache(kind: Option<&str>) -> Result<ClearReport, VideoError> {
             ..Default::default()
         });
     };
-    let dir = match kind {
-        Some(k) => root.join(k),
-        None => root.clone(),
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let kinds: Vec<&str> = match kind {
+        Some(k) => vec![k],
+        None => KINDS.to_vec(),
     };
-    let entries = if kind.is_some() {
-        // walk one kind dir as if it were a root of one level
-        let mut out = Vec::new();
+    for k in kinds {
+        let dir = root.join(k);
+        if !kind_dir_ok(&dir) {
+            continue;
+        }
         if let Ok(files) = std::fs::read_dir(&dir) {
             for f in files.flatten() {
-                if f.path().is_file() {
-                    if let Ok(m) = f.metadata() {
-                        out.push((f.path(), m.len(), UNIX_EPOCH));
-                    }
+                let Ok(m) = f.metadata() else { continue };
+                let is_link = f.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+                if m.is_file() || is_link {
+                    // Symlink entries count 0 bytes: removing the
+                    // link never touches its target. Leftover
+                    // .tmp-* files are cache garbage and go too.
+                    entries.push((f.path(), if is_link { 0 } else { m.len() }, UNIX_EPOCH));
                 }
             }
         }
-        out
-    } else {
-        walk_entries(&root)
-    };
+    }
     let (mut n, mut bytes) = (0usize, 0u64);
     for (p, len, _) in entries {
         if std::fs::remove_file(&p).is_ok() {

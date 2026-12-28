@@ -15,9 +15,12 @@
 //!
 //! Honesty rules: missing assets refuse `pack` unless
 //! `allow_missing` is set (then they are named in the manifest
-//! and the result, never silently dropped); extraction refuses
-//! absolute/`..` entry paths (path traversal), duplicate
-//! entries and non-regular entries; a hash mismatch is a
+//! and the result, never silently dropped); extraction routes
+//! through core `SafeExtractor` (wave 21): absolute/`..` paths,
+//! Windows reserved/trailing-dot names, case/NFC-alias duplicate
+//! entries, file/dir prefix conflicts, pre-planted symlink
+//! components/destinations and bundles over the total-size cap
+//! are all refused, as are non-regular entries; a hash mismatch is a
 //! *result* (`verdict: "fail"`), not a hidden pass.
 //! Consolidation copies only media the timeline actually uses,
 //! optionally trimming each source to the used span plus
@@ -442,28 +445,14 @@ struct TarEntryHead {
     size: u64,
 }
 
-/// Validate a bundle-relative entry path. Refuses absolute
-/// paths, drive letters, `..`/`.` components and backslashes —
-/// a crafted bundle must never write outside the restore dir.
+/// Validate a bundle-relative entry path via core
+/// `validate_archive_entry_path` (wave 21): absolute paths, drive
+/// letters, `..`/`.` components, backslashes, Windows reserved
+/// names and trailing dot/space aliases are all refused — a
+/// crafted bundle must never write outside the restore dir or
+/// alias onto another entry on Windows/macOS.
 fn safe_entry_path(name: &str) -> Result<PathBuf> {
-    if name.is_empty()
-        || name.starts_with('/')
-        || name.contains('\\')
-        || name.contains(':')
-        || name.chars().any(|c| c.is_control())
-    {
-        return Err(inp(format!("unsafe archive entry path {name:?}")));
-    }
-    let mut out = PathBuf::new();
-    for part in name.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(inp(format!(
-                "unsafe archive entry path {name:?} (component {part:?})"
-            )));
-        }
-        out.push(part);
-    }
-    Ok(out)
+    unified_core::archive_safety::validate_archive_entry_path(name).map_err(inp)
 }
 
 /// Streaming tar reader: yields (head, hasher+optional sink)
@@ -534,8 +523,13 @@ fn tar_scan<R: Read>(
             )));
         }
         safe_entry_path(&name)?;
-        if !seen.insert(name.clone()) {
-            return Err(inp(format!("duplicate archive entry {name:?}")));
+        // Alias-aware duplicate check: `A.txt` + `a.txt` (or
+        // composed/decomposed spellings) are one file on
+        // case/normalization-insensitive filesystems.
+        if !seen.insert(unified_core::archive_safety::archive_alias_key(&name)) {
+            return Err(inp(format!(
+                "duplicate archive entry {name:?} (case/normalization alias of an earlier entry)"
+            )));
         }
         if names.len() >= MAX_ENTRIES {
             return Err(inp(format!("archive over entry cap ({MAX_ENTRIES})")));
@@ -642,6 +636,22 @@ fn scan_pack(pack: &Path) -> Result<(Manifest, BTreeMap<String, (String, u64)>)>
             manifest.version
         )));
     }
+    // Whole-bundle pre-flight (wave 21): alias duplicates,
+    // file/dir prefix conflicts and the total extracted-size cap
+    // are refused during verify, before any extraction starts.
+    // Manifest entry paths are held to the same name rules.
+    for e in &manifest.entries {
+        safe_entry_path(&e.path)?;
+    }
+    let entries: Vec<(String, u64)> = measured
+        .iter()
+        .map(|(name, (_, size))| (name.clone(), *size))
+        .collect();
+    unified_core::archive_safety::SafeExtractor::check_entries(
+        &entries,
+        unified_core::archive_safety::MAX_ARCHIVE_TOTAL_BYTES,
+    )
+    .map_err(inp)?;
     Ok((manifest, measured))
 }
 
@@ -1156,8 +1166,18 @@ fn unpack(req: &ArchiveRequest) -> Result<ArchiveResult> {
             )));
         }
     }
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|e| io_err(&format!("create {}", out_dir.display()), e))?;
+    // Extraction through core SafeExtractor (wave 21): parent
+    // components are created one at a time with symlink refusal,
+    // destinations are create_new (a planted link is never
+    // followed, even with overwrite), alias duplicates were
+    // already refused in scan_pack, and the total extracted size
+    // is capped against both declared and actual bytes.
+    let mut extractor = unified_core::archive_safety::SafeExtractor::new(
+        &out_dir,
+        unified_core::archive_safety::MAX_ARCHIVE_TOTAL_BYTES,
+        req.overwrite,
+    )
+    .map_err(inp)?;
     let out_canon = out_dir
         .canonicalize()
         .unwrap_or_else(|_| out_dir.clone());
@@ -1169,22 +1189,9 @@ fn unpack(req: &ArchiveRequest) -> Result<ArchiveResult> {
         if head.name == MANIFEST_NAME {
             return Ok(()); // drained by tar_scan
         }
-        let rel = safe_entry_path(&head.name)?;
-        let dest = out_canon.join(&rel);
-        if !dest.starts_with(&out_canon) {
-            return Err(inp(format!(
-                "archive entry {:?} escapes the restore directory; refused",
-                head.name
-            )));
-        }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| io_err(&format!("create {}", parent.display()), e))?;
-        }
-        let mut f = std::fs::File::create(&dest)
-            .map_err(|e| io_err(&format!("create {}", dest.display()), e))?;
-        std::io::copy(data, &mut f)
-            .map_err(|e| io_err(&format!("extract {}", dest.display()), e))?;
+        extractor
+            .extract_entry(&head.name, head.size, data)
+            .map_err(inp)?;
         Ok(())
     })?;
 
@@ -1906,6 +1913,72 @@ mod tests {
         let mut reader = &evil[..];
         let err = tar_scan(&mut reader, |_, _| Ok(())).unwrap_err();
         assert!(err.message().contains("unsafe"), "{}", err.message());
+    }
+
+    #[test]
+    fn wave21_alias_reserved_and_symlink_unpack_refusals() {
+        // Core SafeExtractor name rules reach .alipack reading.
+        for bad in ["CON", "dir/aux.txt", "media/file.", "media/file ", "com1"] {
+            assert!(safe_entry_path(bad).is_err(), "{bad}");
+        }
+        // Case-alias duplicates in a crafted bundle refuse in tar_scan.
+        let mut buf: Vec<u8> = Vec::new();
+        tar_write_bytes(&mut buf, "media/A.txt", b"one").unwrap();
+        tar_write_bytes(&mut buf, "media/a.txt", b"two").unwrap();
+        buf.extend_from_slice(&[0u8; 1024]);
+        let mut reader = &buf[..];
+        let err = tar_scan(&mut reader, |_, _| Ok(())).unwrap_err();
+        assert!(err.message().contains("alias"), "{}", err.message());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave21_unpack_never_follows_planted_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "ali-archive-wave21-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ap = project_with(vec![]);
+        let project = root.join("demo.aliproject");
+        ap.save(&project).unwrap();
+        let note = root.join("note.txt");
+        std::fs::write(&note, b"hello").unwrap();
+        let pack_path = root.join("demo.alipack");
+        let packed = run_archive(&ArchiveRequest {
+            action: "pack".into(),
+            project_path: project.to_string_lossy().into_owned(),
+            output: pack_path.to_string_lossy().into_owned(),
+            extra_files: vec![note.to_string_lossy().into_owned()],
+            ..Default::default()
+        }).unwrap();
+        assert!(packed.entries.iter().any(|e| e.path.starts_with("media/")), "{packed:?}");
+        // Plant restore/media as a symlink outside; overwrite=true
+        // must still refuse rather than write through it.
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let restore = root.join("restore");
+        std::fs::create_dir_all(&restore).unwrap();
+        std::os::unix::fs::symlink(&outside, restore.join("media")).unwrap();
+        let err = run_archive(&ArchiveRequest {
+            action: "unpack".into(),
+            pack_path: pack_path.to_string_lossy().into_owned(),
+            output: restore.to_string_lossy().into_owned(),
+            overwrite: true,
+            ..Default::default()
+        }).unwrap_err();
+        assert!(err.message().contains("symlink"), "{}", err.message());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        // Clean restore works through the same path.
+        std::fs::remove_file(restore.join("media")).unwrap();
+        let un = run_archive(&ArchiveRequest {
+            action: "unpack".into(),
+            pack_path: pack_path.to_string_lossy().into_owned(),
+            output: restore.to_string_lossy().into_owned(),
+            overwrite: true,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(un.verdict, "pass", "{un:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn project_with(clips: Vec<(&str, &str, i64, i64)>) -> AliProject {

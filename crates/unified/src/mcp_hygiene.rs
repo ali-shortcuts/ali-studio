@@ -80,6 +80,30 @@ pub const SERVER_NAME: &str = "unified";
 /// Two-number version, per project rule (never `0.1.0` user-visible).
 pub const SERVER_VERSION: &str = "0.1";
 
+/// Bound a caller-controlled string (tool name, unknown argument key,
+/// method, URI, profile) before echoing it in an MCP error message:
+/// at most 64 chars, control characters neutralised (no log/terminal
+/// injection), secret-shaped values (`token=...`, `Bearer ...`, ...)
+/// redacted whole. Short ordinary names pass through unchanged, so
+/// existing error text for real typos is identical.
+pub(crate) fn bounded_echo(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if ["token=", "token:", "password=", "password:", "passwd=",
+        "secret=", "secret:", "api_key=", "api_key:", "api-key=",
+        "api-key:", "authorization:", "cookie:", "bearer "]
+        .iter().any(|m| lower.contains(m))
+    {
+        return "***redacted***".to_string();
+    }
+    let mut out: String = text.chars().take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if text.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
+
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub const ERR_INVALID_PARAMS: i64 = -32602;
 pub const ERR_INTERNAL: i64 = -32603;
@@ -156,10 +180,14 @@ pub struct ClientCapabilities {
 
 pub fn client_capabilities(initialize_params: &Value) -> ClientCapabilities {
     let caps = &initialize_params["capabilities"];
+    // A capability is offered only as an object (possibly empty);
+    // null/false/string values are not a declaration and must never
+    // enable elicitation.
+    let offered = |key: &str| caps.get(key).map(Value::is_object).unwrap_or(false);
     ClientCapabilities {
-        elicitation: caps.get("elicitation").is_some(),
-        sampling_offered: caps.get("sampling").is_some(),
-        roots_offered: caps.get("roots").is_some(),
+        elicitation: offered("elicitation"),
+        sampling_offered: offered("sampling"),
+        roots_offered: offered("roots"),
     }
 }
 
@@ -187,6 +215,20 @@ pub fn initialize_result_with_profile(
     initialize_params: &Value,
     profile: ToolProfile,
 ) -> Value {
+    initialize_result_with_count(
+        initialize_params, profile, profile.listed_tool_names().len())
+}
+
+/// Initialize result with the caller's true listed-tool count.
+/// The binary registers extra tools (telegram/probe/behavior/code/
+/// ext/snapshot) on top of this module's core list; wave 21 verify
+/// found instructions claiming the core count (22) while
+/// tools/list returned 67. The count is dynamic, never hardcoded.
+pub fn initialize_result_with_count(
+    initialize_params: &Value,
+    profile: ToolProfile,
+    listed_tools: usize,
+) -> Value {
     let requested = initialize_params["protocolVersion"].as_str();
     json!({
         "protocolVersion": negotiate_protocol_version(requested),
@@ -207,7 +249,7 @@ pub fn initialize_result_with_profile(
              resources (unified://status, unified://sites, \
              unified://browser/session, unified://monitor/recent).",
             profile.as_str(),
-            profile.listed_tool_names().len()
+            listed_tools
         )
     })
 }
@@ -229,7 +271,8 @@ pub fn rpc_error(code: i64, message: impl Into<String>) -> Value {
 }
 
 pub fn method_not_found_error(method: &str) -> Value {
-    rpc_error(ERR_METHOD_NOT_FOUND, format!("method not found: {method}"))
+    rpc_error(ERR_METHOD_NOT_FOUND,
+        format!("method not found: {}", bounded_echo(method)))
 }
 
 pub fn invalid_params_error(message: impl Into<String>) -> Value {
@@ -282,6 +325,7 @@ impl ToolProfile {
     /// Absent flag = default (`all`); unknown value is an error, never
     /// a silent fallback.
     pub fn from_args(args: &[String]) -> Result<Self, String> {
+        let mut found: Option<Self> = None;
         let mut i = 0;
         while i < args.len() {
             let a = &args[i];
@@ -298,15 +342,19 @@ impl ToolProfile {
                 None
             };
             if let Some(v) = value {
-                return Self::parse(&v).ok_or_else(|| {
+                if found.is_some() {
+                    return Err("--profile given more than once".to_string());
+                }
+                found = Some(Self::parse(&v).ok_or_else(|| {
                     format!(
-                        "unknown tool profile {v:?} (expected core|website|media|all)"
+                        "unknown tool profile '{}' (expected core|website|media|all)",
+                        bounded_echo(&v)
                     )
-                });
+                })?);
             }
             i += 1;
         }
-        Ok(Self::default())
+        Ok(found.unwrap_or_default())
     }
 
     pub fn includes_core_tool(&self, name: &str) -> bool {
@@ -633,8 +681,13 @@ pub fn core_tool_definitions() -> Vec<Value> {
         tool_def(
             "media_tools",
             "Media tool catalogue",
-            "Full Ali Studio media tool catalogue (179 tools). Large — prefer unified_tool_search + unified_tool_describe and only fetch this when the whole catalogue is really needed. Read-only.",
-            no_args_schema(),
+            "Ali Studio media tool catalogue (179 tools), optionally paged with limit (1..500) and offset. Large unpaged — prefer unified_tool_search + unified_tool_describe. Read-only.",
+            obj_schema(json!({
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500,
+                           "description": "Max tools returned; omit for the whole catalogue." },
+                "offset": { "type": "integer", "minimum": 0, "maximum": 100000,
+                            "default": 0 }
+            }), &[]),
             obj_schema(json!({
                 "tools": { "type": "array",
                            "items": { "type": "object", "additionalProperties": true },
@@ -650,11 +703,14 @@ pub fn core_tool_definitions() -> Vec<Value> {
                 "query": { "type": "string",
                            "description": "Keywords matched over skill id/name/category/tags/description. Default empty (list)." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50,
-                           "description": "Max skills returned (1..200, default 50); 'total' reports all matches." }
+                           "description": "Max skills returned (1..200, default 50); 'total' reports all matches." },
+                "offset": { "type": "integer", "minimum": 0, "maximum": 100000, "default": 0,
+                           "description": "Page offset into the matches (registry search_page)." }
             }), &[]),
             obj_schema(json!({
                 "query": { "type": "string" },
                 "total": { "type": "integer" },
+                "has_more": { "type": "boolean" },
                 "returned": { "type": "integer" },
                 "skills": { "type": "array",
                             "items": { "type": "object", "additionalProperties": true } },
@@ -666,7 +722,7 @@ pub fn core_tool_definitions() -> Vec<Value> {
         tool_def(
             "brain_predict",
             "Native brain routing prediction",
-            "Route a request with the agent's own native parameter-trained brain (same as `unified brain predict`): predicted section, tool/skill probabilities, plan and ask-first flag. No external model is embedded. First call in a fresh data dir trains natively and persists the weights, so it can take seconds.",
+            "Route a request with the agent's own native parameter-trained brain (same as `unified brain predict`): predicted section, tool/skill probabilities, plan and ask-first flag. No external model is embedded. First call in a fresh data dir trains via load_or_train_fast (budgeted curriculum, progress on stderr) and persists the weights (hard timeout with an honest retryable error instead of a hang); later calls use the in-process cache.",
             obj_schema(json!({
                 "request": { "type": "string", "minLength": 1,
                              "description": "The user request to route, e.g. 'make a video about the city'." }
@@ -753,7 +809,20 @@ pub fn is_meta_tool(name: &str) -> bool {
 }
 
 pub fn is_media_tool(name: &str) -> bool {
-    name.starts_with("ali-studio/") && name.len() > "ali-studio/".len()
+    // One safe segment after the prefix: no path separators, traversal,
+    // whitespace/control characters, or dot segments can be advertised
+    // in the catalogue or dispatched.
+    let Some(segment) = name.strip_prefix("ali-studio/") else {
+        return false;
+    };
+    !segment.is_empty()
+        && segment.len() <= 128
+        && !segment.starts_with('.')
+        && !segment.ends_with('.')
+        && !segment.contains("..")
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Definitions for the three meta-tools. `unified_tool_call` carries
@@ -912,7 +981,13 @@ pub fn tool_search(
     query: &str,
     limit: Option<u64>,
 ) -> Result<Value, String> {
-    let query_tokens = tokenize(query);
+    // Repeated query terms must not inflate BM25 scores.
+    let mut query_tokens: Vec<String> = Vec::new();
+    for tok in tokenize(query) {
+        if !query_tokens.contains(&tok) {
+            query_tokens.push(tok);
+        }
+    }
     if query_tokens.is_empty() {
         return Err("query must contain at least one keyword".to_string());
     }
@@ -996,7 +1071,8 @@ pub fn tool_search(
 pub fn tool_describe(catalogue: &[Value], name: &str) -> Result<Value, String> {
     if is_meta_tool(name) {
         return Err(format!(
-            "{name} is a meta-tool; its schema is already in tools/list"
+            "{} is a meta-tool; its schema is already in tools/list",
+            bounded_echo(name)
         ));
     }
     catalogue
@@ -1004,7 +1080,8 @@ pub fn tool_describe(catalogue: &[Value], name: &str) -> Result<Value, String> {
         .find(|t| t["name"].as_str() == Some(name))
         .map(|t| json!({ "tool": t }))
         .ok_or_else(|| {
-            format!("unknown tool: {name} (use unified_tool_search to find exact names)")
+            format!("unknown tool: {} (use unified_tool_search to find exact names)",
+                bounded_echo(name))
         })
 }
 
@@ -1017,14 +1094,17 @@ pub struct ResolvedCall {
 
 fn check_callable(name: &str, profile: ToolProfile) -> Result<(), String> {
     if is_meta_tool(name) {
-        return Err(format!("{name} is a meta-tool and cannot be dispatched directly"));
+        return Err(format!(
+            "{} is a meta-tool and cannot be dispatched directly",
+            bounded_echo(name)));
     }
     if is_core_tool(name) {
         if profile.includes_core_tool(name) {
             return Ok(());
         }
         return Err(format!(
-            "tool {name} is not in profile '{}' (restart with --profile=all to enable it)",
+            "tool {} is not in profile '{}' (restart with --profile=all to enable it)",
+            bounded_echo(name),
             profile.as_str()
         ));
     }
@@ -1033,11 +1113,12 @@ fn check_callable(name: &str, profile: ToolProfile) -> Result<(), String> {
             return Ok(());
         }
         return Err(format!(
-            "media tool {name} is not in profile '{}' (use --profile=media or --profile=all)",
+            "media tool {} is not in profile '{}' (use --profile=media or --profile=all)",
+            bounded_echo(name),
             profile.as_str()
         ));
     }
-    Err(format!("unknown tool: {name}"))
+    Err(format!("unknown tool: {}", bounded_echo(name)))
 }
 
 /// Resolve a `tools/call` name+arguments to the real tool to
@@ -1051,6 +1132,15 @@ pub fn resolve_tool_call(
     profile: ToolProfile,
 ) -> Result<ResolvedCall, String> {
     if name == "unified_tool_call" {
+        if let Some(obj) = arguments.as_object() {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "name" | "arguments") {
+                    return Err(format!(
+                        "invalid arguments for unified_tool_call: unknown argument '{}'",
+                        bounded_echo(key)));
+                }
+            }
+        }
         let inner = arguments["name"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1070,14 +1160,16 @@ pub fn resolve_tool_call(
     }
     if name == "unified_tool_search" || name == "unified_tool_describe" {
         return Err(format!(
-            "{name} is answered by handle_meta_tool, not dispatched"
+            "{} is answered by handle_meta_tool, not dispatched",
+            bounded_echo(name)
         ));
     }
     check_callable(name, profile)?;
     let args = match arguments {
         Value::Null => json!({}),
         v @ Value::Object(_) => v.clone(),
-        _ => return Err(format!("arguments for {name} must be an object")),
+        _ => return Err(format!(
+            "arguments for {} must be an object", bounded_echo(name))),
     };
     Ok(ResolvedCall {
         name: name.to_string(),
@@ -1093,6 +1185,52 @@ pub enum MetaOutcome {
     /// Dispatch this through the existing tool match, then wrap the
     /// outcome with [`tool_result_ok`]`(&call.name, value)`.
     Dispatch(ResolvedCall),
+}
+
+fn meta_args<'a>(
+    name: &str,
+    arguments: &'a Value,
+    allowed: &[&str],
+) -> Result<&'a serde_json::Map<String, Value>, String> {
+    let obj = arguments.as_object().ok_or_else(|| {
+        format!("invalid arguments for {}: arguments must be an object",
+            bounded_echo(name))
+    })?;
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "invalid arguments for {}: unknown argument '{}'",
+                bounded_echo(name), bounded_echo(key)));
+        }
+    }
+    Ok(obj)
+}
+
+fn meta_search(arguments: &Value, catalogue: &[Value]) -> Result<Value, String> {
+    let obj = meta_args("unified_tool_search", arguments, &["query", "limit"])?;
+    let query = obj.get("query").and_then(Value::as_str).ok_or_else(|| {
+        "invalid arguments for unified_tool_search: 'query' must be a string"
+            .to_string()
+    })?;
+    // Wrong-typed limits are errors, never a silent default; null is absent.
+    let limit = match obj.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            "invalid arguments for unified_tool_search: 'limit' must be an integer"
+                .to_string()
+        })?),
+    };
+    tool_search(catalogue, query, limit)
+}
+
+fn meta_describe(arguments: &Value, catalogue: &[Value]) -> Result<Value, String> {
+    let obj = meta_args("unified_tool_describe", arguments, &["name"])?;
+    let target = obj.get("name").and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "unified_tool_describe needs a non-empty 'name'".to_string()
+        })?;
+    tool_describe(catalogue, target)
 }
 
 /// Answer a meta-tool call. Returns `None` when `name` is not a
@@ -1114,20 +1252,10 @@ pub fn handle_meta_tool(
         )));
     }
     let out = match name {
-        "unified_tool_search" => {
-            let query = arguments["query"].as_str().unwrap_or("");
-            tool_search(catalogue, query, arguments["limit"].as_u64())
-                .map(|v| MetaOutcome::Result(tool_result_ok(name, v)))
-        }
-        "unified_tool_describe" => {
-            let target = arguments["name"].as_str().unwrap_or("");
-            if target.is_empty() {
-                Err("unified_tool_describe needs a non-empty 'name'".to_string())
-            } else {
-                tool_describe(catalogue, target)
-                    .map(|v| MetaOutcome::Result(tool_result_ok(name, v)))
-            }
-        }
+        "unified_tool_search" => meta_search(arguments, catalogue)
+            .map(|v| MetaOutcome::Result(tool_result_ok(name, v))),
+        "unified_tool_describe" => meta_describe(arguments, catalogue)
+            .map(|v| MetaOutcome::Result(tool_result_ok(name, v))),
         _ => resolve_tool_call(name, arguments, profile).map(MetaOutcome::Dispatch),
     };
     Some(out)
@@ -1138,8 +1266,10 @@ pub fn handle_meta_tool(
 // ---------------------------------------------------------------------------
 
 /// Validate arguments against a core tool's input schema: required
-/// fields, primitive/array/object types, enums, numeric bounds,
-/// `minLength`/`minItems`/`maxItems`, and no unknown arguments.
+/// fields, primitive/array/object types, enums, numeric bounds
+/// (`minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`),
+/// `minLength`/`maxLength`/`minItems`/`maxItems`, and no unknown
+/// arguments.
 /// Media and meta tools are not validated here (media schemas belong
 /// to Ali Studio; meta arguments are checked in [`handle_meta_tool`]).
 /// Opt-in for lane A: strict unknown-argument rejection can break
@@ -1153,7 +1283,8 @@ pub fn validate_core_arguments(name: &str, arguments: &Value) -> Result<(), Stri
     let args = match arguments {
         Value::Null => &empty,
         v @ Value::Object(_) => v,
-        _ => return Err(format!("arguments for {name} must be an object")),
+        _ => return Err(format!(
+            "arguments for {} must be an object", bounded_echo(name))),
     };
     let obj = args.as_object().expect("object checked above");
     let props = schema["properties"].as_object().cloned().unwrap_or_default();
@@ -1166,7 +1297,7 @@ pub fn validate_core_arguments(name: &str, arguments: &Value) -> Result<(), Stri
     }
     for (key, value) in obj {
         let Some(prop) = props.get(key) else {
-            problems.push(format!("unknown argument '{key}'"));
+            problems.push(format!("unknown argument '{}'", bounded_echo(key)));
             continue;
         };
         if let Some(p) = check_value(key, value, prop) {
@@ -1176,8 +1307,72 @@ pub fn validate_core_arguments(name: &str, arguments: &Value) -> Result<(), Stri
     if problems.is_empty() {
         Ok(())
     } else {
+        // Bound the whole message too: thousands of unknown keys must
+        // not produce a thousands-of-lines error echo.
+        if problems.len() > 8 {
+            let extra = problems.len() - 8;
+            problems.truncate(8);
+            problems.push(format!("and {extra} more problem(s)"));
+        }
         Err(format!("invalid arguments for {name}: {}", problems.join("; ")))
     }
+}
+
+/// Numeric bounds from a schema: `minimum`/`maximum` plus
+/// `exclusiveMinimum`/`exclusiveMaximum` in both forms (a number,
+/// JSON Schema draft 6+, or `true` modifying minimum/maximum,
+/// draft 4). Applied to integer and number values alike.
+fn check_numeric_bounds(key: &str, value: f64, schema: &Value) -> Option<String> {
+    if let Some(min) = schema["minimum"].as_f64() {
+        if schema["exclusiveMinimum"].as_bool() == Some(true) {
+            if value <= min {
+                return Some(format!("'{key}' must be > {min}"));
+            }
+        } else if value < min {
+            return Some(format!("'{key}' must be >= {min}"));
+        }
+    }
+    if let Some(min) = schema["exclusiveMinimum"].as_f64() {
+        if value <= min {
+            return Some(format!("'{key}' must be > {min}"));
+        }
+    }
+    if let Some(max) = schema["maximum"].as_f64() {
+        if schema["exclusiveMaximum"].as_bool() == Some(true) {
+            if value >= max {
+                return Some(format!("'{key}' must be < {max}"));
+            }
+        } else if value > max {
+            return Some(format!("'{key}' must be <= {max}"));
+        }
+    }
+    if let Some(max) = schema["exclusiveMaximum"].as_f64() {
+        if value >= max {
+            return Some(format!("'{key}' must be < {max}"));
+        }
+    }
+    None
+}
+
+/// String length bounds (`minLength`/`maxLength`, counted in chars
+/// per JSON Schema).
+fn check_string_bounds(key: &str, text: &str, schema: &Value) -> Option<String> {
+    let len = text.chars().count() as u64;
+    if let Some(min) = schema["minLength"].as_u64() {
+        if len < min {
+            return Some(if min == 1 {
+                format!("'{key}' must not be empty")
+            } else {
+                format!("'{key}' must be at least {min} characters")
+            });
+        }
+    }
+    if let Some(max) = schema["maxLength"].as_u64() {
+        if len > max {
+            return Some(format!("'{key}' must be at most {max} characters"));
+        }
+    }
+    None
 }
 
 fn check_value(key: &str, value: &Value, schema: &Value) -> Option<String> {
@@ -1192,33 +1387,32 @@ fn check_value(key: &str, value: &Value, schema: &Value) -> Option<String> {
     }
     match schema["type"].as_str() {
         Some("string") => {
-            let Some(s) = value.as_str() else {
+            let Some(text) = value.as_str() else {
                 return Some(format!("'{key}' must be a string"));
             };
-            if let Some(min) = schema["minLength"].as_u64() {
-                if (s.chars().count() as u64) < min {
-                    return Some(format!("'{key}' must not be empty"));
-                }
+            if let Some(p) = check_string_bounds(key, text, schema) {
+                return Some(p);
             }
         }
         Some("integer") => {
-            let Some(n) = value.as_i64() else {
+            // u64 values above i64::MAX are integers too; the bounds
+            // check below rejects them against any declared maximum
+            // instead of misreporting the type.
+            if !(value.is_i64() || value.is_u64()) {
                 return Some(format!("'{key}' must be an integer"));
-            };
-            if let Some(min) = schema["minimum"].as_i64() {
-                if n < min {
-                    return Some(format!("'{key}' must be >= {min}"));
-                }
             }
-            if let Some(max) = schema["maximum"].as_i64() {
-                if n > max {
-                    return Some(format!("'{key}' must be <= {max}"));
-                }
+            if let Some(p) =
+                check_numeric_bounds(key, value.as_f64().unwrap_or(f64::MAX), schema)
+            {
+                return Some(p);
             }
         }
         Some("number") => {
-            if !value.is_number() {
+            let Some(n) = value.as_f64() else {
                 return Some(format!("'{key}' must be a number"));
+            };
+            if let Some(p) = check_numeric_bounds(key, n, schema) {
+                return Some(p);
             }
         }
         Some("boolean") => {
@@ -1253,7 +1447,19 @@ fn check_value(key: &str, value: &Value, schema: &Value) -> Option<String> {
                 return Some(format!("'{key}' must be an object"));
             }
         }
-        _ => {}
+        _ => {
+            // No declared type: still enforce any bounds the schema
+            // declares for the value's actual kind.
+            if let Some(text) = value.as_str() {
+                if let Some(p) = check_string_bounds(key, text, schema) {
+                    return Some(p);
+                }
+            } else if let Some(n) = value.as_f64() {
+                if let Some(p) = check_numeric_bounds(key, n, schema) {
+                    return Some(p);
+                }
+            }
+        }
     }
     None
 }
@@ -1465,7 +1671,8 @@ pub fn resource_contents(uri: &str, payload: &Value) -> Value {
 }
 
 pub fn resource_not_found_error(uri: &str) -> Value {
-    rpc_error(ERR_RESOURCE_NOT_FOUND, format!("resource not found: {uri}"))
+    rpc_error(ERR_RESOURCE_NOT_FOUND,
+        format!("resource not found: {}", bounded_echo(uri)))
 }
 
 /// Payload for `unified://monitor/recent`: newest events last,
@@ -1639,7 +1846,7 @@ pub fn prompt_get(name: &str, arguments: &Value) -> Result<Value, String> {
                 ),
             ))
         }
-        other => Err(format!("unknown prompt: {other}")),
+        other => Err(format!("unknown prompt: {}", bounded_echo(other))),
     }
 }
 
@@ -1652,6 +1859,9 @@ pub fn prompt_get(name: &str, arguments: &Value) -> Result<Value, String> {
 /// enum) per spec. Lane A owns sending it and correlating the reply;
 /// only send when [`elicitation_supported`] is true.
 pub fn elicitation_request(id: Value, message: &str, schema: Value) -> Value {
+    // JSON-RPC ids are strings or numbers; anything else would produce
+    // an invalid request, so it is sanitised to null.
+    let id = if id.is_string() || id.is_number() { id } else { Value::Null };
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -1675,7 +1885,7 @@ fn check_site_id(site: &str) -> Result<(), String> {
     if valid_resource_id(site) {
         Ok(())
     } else {
-        Err(format!("invalid site id: {site:?}"))
+        Err(format!("invalid site id: '{}'", bounded_echo(site)))
     }
 }
 
@@ -1767,8 +1977,13 @@ pub fn elicit_confirm_destructive(
     tool_name: &str,
     summary: &str,
 ) -> Result<Value, String> {
-    if tool_name.trim().is_empty() {
-        return Err("elicit_confirm_destructive needs a tool name".to_string());
+    if tool_name.trim().is_empty()
+        || tool_name.chars().count() > 200
+        || tool_name.chars().any(char::is_control)
+    {
+        return Err(
+            "elicit_confirm_destructive needs a tool name of at most 200 characters"
+                .to_string());
     }
     let summary: String = summary.chars().take(500).collect();
     Ok(elicitation_request(
@@ -1809,7 +2024,8 @@ pub fn elicit_sign_in_handoff(id: Value, site: &str) -> Result<Value, String> {
 fn dedup_capped(items: &[String], cap: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in items {
-        let item = item.trim().to_string();
+        // Bound each option label echoed into the elicitation schema.
+        let item: String = item.trim().chars().take(200).collect();
         if !item.is_empty() && !out.contains(&item) {
             out.push(item);
             if out.len() >= cap {
@@ -2286,5 +2502,198 @@ mod tests {
         assert_eq!(call["annotations"]["readOnlyHint"], false);
         let search = defs.iter().find(|t| t["name"] == "unified_tool_search").unwrap();
         assert_eq!(search["annotations"]["readOnlyHint"], true);
+    }
+
+    #[test]
+    fn wave21_hygiene_capabilities_must_be_objects() {
+        // A null/false/string "capability" is not an offered capability:
+        // treating it as elicitation support would send requests the
+        // client never declared.
+        for bad in [json!(null), json!(false), json!("yes"), json!(1), json!([])] {
+            let caps = client_capabilities(&json!({
+                "capabilities": { "elicitation": bad, "sampling": bad, "roots": bad }
+            }));
+            assert_eq!(caps, ClientCapabilities::default(), "{bad}");
+            assert!(!elicitation_supported(&caps));
+        }
+        let caps = client_capabilities(&json!({
+            "capabilities": { "elicitation": { "form": {} } }
+        }));
+        assert!(elicitation_supported(&caps));
+    }
+
+    #[test]
+    fn wave21_hygiene_duplicate_profile_is_an_error() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // First-wins silently ignored a conflicting second flag.
+        assert!(ToolProfile::from_args(&args(
+            &["mcp", "--profile=core", "--profile=all"])).is_err());
+        assert!(ToolProfile::from_args(&args(
+            &["mcp", "--profile", "core", "--profile=core"])).is_err());
+    }
+
+    #[test]
+    fn wave21_hygiene_meta_tools_reject_bad_arguments() {
+        let cat = catalogue(&fake_media());
+        // Wrong-typed limit used to fall back to the default silently.
+        for bad_limit in [json!("5"), json!(-1), json!(2.5), json!(true)] {
+            assert!(matches!(
+                handle_meta_tool("unified_tool_search",
+                    &json!({ "query": "video", "limit": bad_limit }),
+                    &cat, ToolProfile::All),
+                Some(Err(_))), "{bad_limit}");
+        }
+        // Unknown keys are rejected, matching additionalProperties:false.
+        assert!(matches!(
+            handle_meta_tool("unified_tool_search",
+                &json!({ "query": "video", "bogus": 1 }), &cat, ToolProfile::All),
+            Some(Err(_))));
+        assert!(matches!(
+            handle_meta_tool("unified_tool_describe",
+                &json!({ "name": "ali-studio/trim", "bogus": 1 }),
+                &cat, ToolProfile::All),
+            Some(Err(_))));
+        assert!(resolve_tool_call("unified_tool_call",
+            &json!({ "name": "ali-studio/trim", "bogus": 1 }),
+            ToolProfile::All).is_err());
+        // Non-object arguments are errors, not empty defaults.
+        assert!(matches!(
+            handle_meta_tool("unified_tool_search", &json!(["video"]),
+                &cat, ToolProfile::All),
+            Some(Err(_))));
+        // Null limit = absent, as on the ext-tool surface.
+        assert!(matches!(
+            handle_meta_tool("unified_tool_search",
+                &json!({ "query": "video", "limit": null }),
+                &cat, ToolProfile::All),
+            Some(Ok(_))));
+    }
+
+    #[test]
+    fn wave21_hygiene_search_dedupes_query_terms() {
+        let cat = catalogue(&fake_media());
+        let once = tool_search(&cat, "video", None).unwrap();
+        let thrice = tool_search(&cat, "video video video", None).unwrap();
+        assert_eq!(once["results"], thrice["results"]);
+        assert_eq!(once["total_matches"], thrice["total_matches"]);
+    }
+
+    #[test]
+    fn wave21_hygiene_media_tool_names_are_single_safe_segments() {
+        for bad in ["ali-studio/../etc", "ali-studio/a/b", "ali-studio/a b",
+                    "ali-studio/.hidden", "ali-studio/a..b", "ali-studio/"] {
+            assert!(!is_media_tool(bad), "{bad}");
+            assert!(resolve_tool_call(bad, &json!({}), ToolProfile::All).is_err(),
+                "{bad}");
+        }
+        assert!(is_media_tool("ali-studio/subtitle-pipeline"));
+        assert!(is_media_tool("ali-studio/probe"));
+        // Catalogue drops unsafe names instead of advertising them.
+        let cat = catalogue(&[json!({ "name": "ali-studio/../etc",
+            "description": "x", "inputSchema": {} })]);
+        assert_eq!(cat.len(), 19);
+    }
+
+    #[test]
+    fn wave21_hygiene_elicitation_inputs_are_bounded() {
+        // Oversized option labels must not be echoed into the schema.
+        let long = "m".repeat(5_000);
+        let r = elicit_choose_model(json!(1), "gemma", &[long]).unwrap();
+        let opt = r["params"]["requestedSchema"]["properties"]["model"]["enum"][0]
+            .as_str().unwrap();
+        assert!(opt.chars().count() <= 200, "{}", opt.len());
+        // A JSON-RPC id must be a string or number; objects/arrays/bools
+        // are sanitised to null instead of producing an invalid request.
+        for bad_id in [json!({ "x": 1 }), json!([1]), json!(true)] {
+            assert_eq!(elicitation_request(bad_id, "m", json!({}))["id"],
+                Value::Null);
+        }
+        assert_eq!(elicitation_request(json!("abc"), "m", json!({}))["id"], "abc");
+        assert_eq!(elicitation_request(json!(7), "m", json!({}))["id"], 7);
+        // Destructive-confirm tool names are bounded and control-free.
+        assert!(elicit_confirm_destructive(json!(1), &"t".repeat(1_000), "s")
+            .is_err());
+        assert!(elicit_confirm_destructive(json!(1), "tool\nname", "s").is_err());
+    }
+
+    #[test]
+    fn lane_d_mcp_error_echoes_are_bounded_and_redacted() {
+        let long = "x".repeat(5_000);
+        // Unknown tool / unknown key / method / prompt / URI echoes
+        // are capped, never the full caller string.
+        let err = resolve_tool_call(&long, &json!({}), ToolProfile::All)
+            .unwrap_err();
+        assert!(err.len() < 120, "{}", err.len());
+        assert!(!err.contains(&long));
+        let err = tool_describe(&catalogue(&[]), &long).unwrap_err();
+        assert!(err.len() < 160, "{}", err.len());
+        let err = validate_core_arguments("unified_status",
+            &json!({ long.clone(): true })).unwrap_err();
+        assert!(err.len() < 160, "{}", err.len());
+        let v = method_not_found_error(&long);
+        assert!(v["message"].as_str().unwrap().len() < 120);
+        let v = resource_not_found_error(&long);
+        assert!(v["message"].as_str().unwrap().len() < 120);
+        assert!(prompt_get(&long, &json!({})).unwrap_err().len() < 120);
+        // Many unknown keys: the joined problem list is capped too.
+        let mut obj = serde_json::Map::new();
+        for i in 0..200 {
+            obj.insert(format!("k{i}"), json!(true));
+        }
+        let err = validate_core_arguments("unified_status",
+            &Value::Object(obj)).unwrap_err();
+        assert!(err.contains("more problem(s)"), "{err}");
+        assert!(err.len() < 400, "{}", err.len());
+        // Secret-shaped and control-char echoes are redacted/neutralised.
+        assert_eq!(bounded_echo("token=hunter2value"), "***redacted***");
+        assert_eq!(bounded_echo("Bearer hunter2value"), "***redacted***");
+        assert_eq!(bounded_echo("a\nb\u{7}c"), "a?b?c");
+        // Short ordinary names are unchanged.
+        assert_eq!(bounded_echo("ali-studio/probe"), "ali-studio/probe");
+        let err = resolve_tool_call("nope", &json!({}), ToolProfile::All)
+            .unwrap_err();
+        assert_eq!(err, "unknown tool: nope");
+    }
+
+    #[test]
+    fn lane_d_validate_core_arguments_bounds() {
+        // Declared integer bounds in real core schemas.
+        assert!(validate_core_arguments("website_chat", &json!({
+            "site": "gemma", "prompt": "hi", "debug_port": 0 })).is_err());
+        assert!(validate_core_arguments("website_chat", &json!({
+            "site": "gemma", "prompt": "hi", "debug_port": 70000 })).is_err());
+        assert!(validate_core_arguments("website_chat", &json!({
+            "site": "gemma", "prompt": "hi",
+            "debug_port": 18446744073709551615u64 })).is_err());
+        assert!(validate_core_arguments("media_tools",
+            &json!({ "limit": 501 })).is_err());
+        assert!(validate_core_arguments("media_tools",
+            &json!({ "limit": 500, "offset": 0 })).is_ok());
+        // Generic schema bounds: maxLength, number minimum/maximum,
+        // exclusive bounds in numeric and draft-4 boolean forms.
+        let s = json!({ "type": "string", "minLength": 2, "maxLength": 3 });
+        assert!(check_value("k", &json!("abcd"), &s).is_some());
+        assert!(check_value("k", &json!("a"), &s).is_some());
+        assert!(check_value("k", &json!("abc"), &s).is_none());
+        let s = json!({ "type": "number", "minimum": 0.5, "maximum": 1.5 });
+        assert!(check_value("k", &json!(0.25), &s).is_some());
+        assert!(check_value("k", &json!(1.75), &s).is_some());
+        assert!(check_value("k", &json!(1.5), &s).is_none());
+        let s = json!({ "type": "number",
+            "exclusiveMinimum": 0, "exclusiveMaximum": 1 });
+        assert!(check_value("k", &json!(0), &s).is_some());
+        assert!(check_value("k", &json!(1), &s).is_some());
+        assert!(check_value("k", &json!(0.5), &s).is_none());
+        let s = json!({ "type": "integer", "minimum": 0,
+            "exclusiveMinimum": true, "maximum": 10,
+            "exclusiveMaximum": true });
+        assert!(check_value("k", &json!(0), &s).is_some());
+        assert!(check_value("k", &json!(10), &s).is_some());
+        assert!(check_value("k", &json!(5), &s).is_none());
+        // Bounds declared without a type still apply.
+        let s = json!({ "maxLength": 2 });
+        assert!(check_value("k", &json!("abc"), &s).is_some());
+        let s = json!({ "maximum": 3 });
+        assert!(check_value("k", &json!(4), &s).is_some());
     }
 }

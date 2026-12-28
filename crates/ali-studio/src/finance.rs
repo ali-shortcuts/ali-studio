@@ -78,19 +78,34 @@ pub struct FinanceResult {
 }
 
 /// Percent change first -> last; None when not computable.
+/// Computed as last/|first| - sign(first) so extreme opposite
+/// values (e.g. -1e308 -> 1e308 = +200%) do not overflow.
 pub fn change_pct(points: &[f64]) -> Option<f64> {
     if points.len() < 2 { return None; }
     let first = points[0];
-    if first == 0.0 || !first.is_finite() { return None; }
-    Some((points[points.len() - 1] - first) / first.abs() * 100.0)
+    let last = points[points.len() - 1];
+    if first == 0.0 || !first.is_finite() || !last.is_finite() { return None; }
+    let pct = (last - first) / first.abs() * 100.0;
+    if pct.is_finite() {
+        return Some(pct);
+    }
+    // Overflowed subtraction (extreme opposite values): the
+    // scaled form stays finite there.
+    let pct = (last / first.abs() - first.signum()) * 100.0;
+    pct.is_finite().then_some(pct)
 }
 
-/// Allocation shares (percent) from caller values.
+/// Allocation shares (percent) from caller values. Non-finite
+/// or non-positive values get no share; the rest are scaled by
+/// the largest value first so huge portfolios cannot overflow
+/// the total into inf/NaN shares.
 pub fn allocations(values: &[f64]) -> Vec<f64> {
-    let total: f64 = values.iter().filter(|v| **v > 0.0).sum();
-    if total <= 0.0 { return values.iter().map(|_| 0.0).collect(); }
+    let usable = |v: &f64| v.is_finite() && *v > 0.0;
+    let max = values.iter().copied().filter(usable).fold(0.0f64, f64::max);
+    if max <= 0.0 { return values.iter().map(|_| 0.0).collect(); }
+    let total: f64 = values.iter().filter(|v| usable(v)).map(|v| v / max).sum();
     values.iter()
-        .map(|v| if *v > 0.0 { v / total * 100.0 } else { 0.0 })
+        .map(|v| if usable(v) { v / max / total * 100.0 } else { 0.0 })
         .collect()
 }
 
@@ -122,9 +137,21 @@ pub fn run_finance(req: &FinanceRequest) -> Result<FinanceResult> {
     if req.assets.len() > 24 {
         return Err(inp("finance caps: assets 24"));
     }
+    let text_ok = |s: &str, cap: usize| {
+        s.chars().count() <= cap && !s.chars().any(|c| c.is_control())
+    };
+    if !text_ok(&req.title, 200) {
+        return Err(inp("finance title: cap 200 chars, no control characters"));
+    }
     for a in &req.assets {
-        if a.symbol.trim().is_empty() {
-            return Err(inp("finance asset needs a symbol"));
+        if a.symbol.trim().is_empty() || !text_ok(&a.symbol, 32) {
+            return Err(inp("finance asset needs a symbol (cap 32 chars, no control characters)"));
+        }
+        if !text_ok(&a.name, 120) || !text_ok(&a.currency, 16) {
+            return Err(inp(format!(
+                "asset {}: name cap 120 / currency cap 16 chars, no control characters",
+                a.symbol
+            )));
         }
         if a.points.len() > 5000 {
             return Err(inp(format!("asset {}: points cap 5000", a.symbol)));
@@ -132,6 +159,25 @@ pub fn run_finance(req: &FinanceRequest) -> Result<FinanceResult> {
         if a.points.iter().any(|p| !p.is_finite()) || !a.value.is_finite() {
             return Err(inp(format!("asset {}: non-finite number", a.symbol)));
         }
+    }
+    // One total can only carry one currency: distinct non-empty
+    // currencies among valued assets refuse instead of summing
+    // USD+EUR under the first label.
+    let mut currencies: Vec<String> = req.assets.iter()
+        .filter(|a| a.value > 0.0 && !a.currency.trim().is_empty())
+        .map(|a| a.currency.trim().to_ascii_uppercase())
+        .collect();
+    currencies.sort();
+    currencies.dedup();
+    if currencies.len() > 1 {
+        return Err(inp(format!(
+            "finance portfolio mixes currencies ({}); convert to one currency first",
+            currencies.join(", ")
+        )));
+    }
+    let total_check: f64 = req.assets.iter().filter(|a| a.value > 0.0).map(|a| a.value).sum();
+    if !total_check.is_finite() {
+        return Err(inp("finance portfolio total overflows finite numbers"));
     }
     let chartable: Vec<&FinanceAsset> = req.assets.iter().filter(|a| a.points.len() >= 2).collect();
     let valued: Vec<&FinanceAsset> = req.assets.iter().filter(|a| a.value > 0.0).collect();
@@ -194,7 +240,9 @@ pub fn run_finance(req: &FinanceRequest) -> Result<FinanceResult> {
         cv.text("Caller data - not financial advice", fw / 2.0, fh * 0.955,
                 (fh * 0.03).clamp(13.0, 42.0), st.muted);
 
-        if show_chart && ms < chart_seg {
+        // Hold the last shown segment to the end: a chart/ticker
+        // action must never fall through into portfolio cards.
+        if show_chart && (ms < chart_seg || (!show_ticker && !show_port)) {
             let prog = (ms as f32 / chart_seg.max(1) as f32).clamp(0.0, 1.0);
             let reveal = (prog * 1.25).min(1.0);
             let (x0, x1, y0, y1) = (fw * 0.09, fw * 0.96, fh * 0.20, fh * 0.82);
@@ -245,8 +293,8 @@ pub fn run_finance(req: &FinanceRequest) -> Result<FinanceResult> {
             }
             return cv.px;
         }
-        let ms2 = ms - chart_seg;
-        if show_ticker && ms2 < ticker_seg {
+        let ms2 = ms.saturating_sub(chart_seg);
+        if show_ticker && (ms2 < ticker_seg || !show_port) {
             // Big symbol cards + scrolling ticker tape.
             let n = assets.len().min(6);
             for (i, a) in assets.iter().take(n).enumerate() {
@@ -294,12 +342,23 @@ pub fn run_finance(req: &FinanceRequest) -> Result<FinanceResult> {
         // Portfolio cards.
         let vals: Vec<f64> = assets.iter().map(|a| a.value).collect();
         let allocs = allocations(&vals);
-        let currency = assets.iter().find(|a| !a.currency.trim().is_empty())
-            .map(|a| a.currency.trim().to_string()).unwrap_or_default();
+        // Label the total only when every valued asset carries
+        // that same currency; an unlabelled asset makes the
+        // total's currency unknown.
+        let valued: Vec<&FinanceAsset> = assets.iter().filter(|a| a.value > 0.0).collect();
+        let currency = if !valued.is_empty()
+            && valued.iter().all(|a| !a.currency.trim().is_empty())
+        {
+            valued[0].currency.trim().to_string()
+        } else {
+            String::new()
+        };
         let total_label = num(format!("Total {:.2} {}", total_value, currency));
         cv.text(&total_label, fw / 2.0, fh * 0.16, (fh * 0.06).clamp(26.0, 84.0), st.accent);
         let rows: Vec<usize> = (0..assets.len()).filter(|&i| assets[i].value > 0.0).collect();
-        let prog = ((ms - chart_seg - ticker_seg) as f32 / port_ms.max(1) as f32).clamp(0.0, 1.0);
+        let port_seg = duration_ms.saturating_sub(chart_seg + ticker_seg).max(1);
+        let prog = (ms.saturating_sub(chart_seg + ticker_seg) as f32 / port_seg as f32)
+            .clamp(0.0, 1.0);
         for (row, &i) in rows.iter().enumerate().take(8) {
             let a = &assets[i];
             let y = fh * (0.27 + 0.082 * row as f32);
@@ -339,10 +398,23 @@ pub fn run_finance(req: &FinanceRequest) -> Result<FinanceResult> {
         style: style_name.into(),
         verified: info.width == w && info.height == h
             && (info.duration_ms as i64 - duration_ms as i64).abs() <= 700,
-        notes: vec![
-            "caller data only; nothing fetched, no financial advice".into(),
-            "change/allocation are arithmetic on caller numbers".into(),
-        ],
+        notes: {
+            let mut notes = vec![
+                "caller data only; nothing fetched, no financial advice".to_string(),
+                "change/allocation are arithmetic on caller numbers".to_string(),
+            ];
+            if show_ticker && req.assets.len() > 6 {
+                notes.push(format!(
+                    "ticker cards show first 6 of {} assets (tape shows all)",
+                    req.assets.len()
+                ));
+            }
+            let valued_n = req.assets.iter().filter(|a| a.value > 0.0).count();
+            if show_port && valued_n > 8 {
+                notes.push(format!("portfolio rows show first 8 of {valued_n} valued assets"));
+            }
+            notes
+        },
     })
 }
 

@@ -34,13 +34,23 @@ pub struct RuntimeOptions {
     pub response_headers: Vec<(String, String)>,
 }
 
-fn bounded_str(v: &Value, max: usize, field: &str) -> Result<Option<String>, String> {
+fn bounded_str(
+    v: &Value,
+    max: usize,
+    field: &str,
+    allow_newlines: bool,
+) -> Result<Option<String>, String> {
     match v {
         Value::Null => Ok(None),
         Value::String(s) => {
             let s = s.trim().to_string();
-            if s.len() > max {
+            if s.chars().count() > max {
                 return Err(format!("{field} exceeds {max} chars"));
+            }
+            if s.chars().any(|c| {
+                c.is_control() && !(allow_newlines && matches!(c, '\n' | '\t'))
+            }) {
+                return Err(format!("{field} must not contain control chars"));
             }
             Ok(if s.is_empty() { None } else { Some(s) })
         }
@@ -59,7 +69,9 @@ fn str_list(v: &Value, max_items: usize, max_len: usize, field: &str) -> Result<
         if s.is_empty() || s.len() > max_len || s.chars().any(|c| c.is_control()) {
             return Err(format!("{field} item is empty, too long, or has control chars"));
         }
-        out.push(s.to_string());
+        if !out.iter().any(|e: &String| e.eq_ignore_ascii_case(s)) {
+            out.push(s.to_string());
+        }
     }
     Ok(out)
 }
@@ -69,6 +81,34 @@ impl RuntimeOptions {
     /// explicit null clears optional fields). Unknown fields and
     /// out-of-bound values are refused, never silently ignored.
     pub fn apply_patch(&mut self, patch: &Value) -> Result<Vec<String>, String> {
+        // Atomic: a refused patch changes nothing, and cross-field
+        // rules are judged on the end state (so one patch may move a
+        // default and its cap together).
+        let mut next = self.clone();
+        let changed = next.apply_patch_inner(patch)?;
+        next.validate_consistency()?;
+        *self = next;
+        Ok(changed)
+    }
+
+    fn validate_consistency(&self) -> Result<(), String> {
+        if let (Some(default), Some(cap)) = (self.default_temperature, self.temperature_cap) {
+            if default > cap {
+                return Err("default_temperature exceeds temperature_cap".into());
+            }
+        }
+        if let (Some(default), Some(cap)) = (self.default_max_tokens, self.max_tokens_cap) {
+            if default > cap {
+                return Err("default_max_tokens exceeds max_tokens_cap".into());
+            }
+        }
+        for alias in self.model_aliases.keys() {
+            self.resolve_alias(alias)?;
+        }
+        Ok(())
+    }
+
+    fn apply_patch_inner(&mut self, patch: &Value) -> Result<Vec<String>, String> {
         let obj = patch.as_object().ok_or("options patch must be a JSON object")?;
         let mut changed = Vec::new();
         for (key, value) in obj {
@@ -80,13 +120,21 @@ impl RuntimeOptions {
                     }
                     let mut aliases = HashMap::new();
                     for (alias, target) in map {
-                        let target = target.as_str().unwrap_or("").trim();
-                        if alias.is_empty() || alias.len() > 128 || target.is_empty()
-                            || target.len() > 256
+                        let alias = alias.trim();
+                        let target = target
+                            .as_str()
+                            .ok_or("model_aliases targets must be strings")?
+                            .trim();
+                        if alias.is_empty() || alias.chars().count() > 128
+                            || target.is_empty() || target.chars().count() > 256
+                            || alias.chars().any(|c| c.is_control())
+                            || target.chars().any(|c| c.is_control())
                         {
-                            return Err("model_aliases entry is empty or too long".into());
+                            return Err("model_aliases entry is empty, too long, or has control chars".into());
                         }
-                        aliases.insert(alias.clone(), target.to_string());
+                        if aliases.insert(alias.to_string(), target.to_string()).is_some() {
+                            return Err("model_aliases has a duplicate alias".into());
+                        }
                     }
                     self.model_aliases = aliases;
                 }
@@ -97,7 +145,7 @@ impl RuntimeOptions {
                     self.deny_phrases = str_list(value, 64, 128, key)?;
                 }
                 "system_prompt_prefix" => {
-                    self.system_prompt_prefix = bounded_str(value, 4000, key)?;
+                    self.system_prompt_prefix = bounded_str(value, 4000, key, true)?;
                 }
                 "default_temperature" | "temperature_cap" => {
                     let parsed = match value {
@@ -152,10 +200,10 @@ impl RuntimeOptions {
                     self.maintenance = value.as_bool().ok_or("maintenance must be a boolean")?;
                 }
                 "maintenance_message" => {
-                    self.maintenance_message = bounded_str(value, 512, key)?;
+                    self.maintenance_message = bounded_str(value, 512, key, false)?;
                 }
                 "default_cache_control" => {
-                    let parsed = bounded_str(value, 32, key)?;
+                    let parsed = bounded_str(value, 32, key, false)?;
                     if let Some(v) = &parsed {
                         if !matches!(v.as_str(), "normal" | "refresh" | "bypass" | "no-cache" | "no-store") {
                             return Err("default_cache_control must be normal|refresh|bypass|no-cache|no-store".into());
@@ -168,12 +216,19 @@ impl RuntimeOptions {
                     if map.len() > 16 {
                         return Err("response_headers exceeds 16 entries".into());
                     }
-                    let mut headers = Vec::new();
+                    let mut headers: Vec<(String, String)> = Vec::new();
                     for (name, v) in map {
-                        let v = v.as_str().unwrap_or("");
-                        crate::wave18::validate_custom_header(name, v)
+                        let name = name.trim().to_ascii_lowercase();
+                        let v = v
+                            .as_str()
+                            .ok_or("response_headers values must be strings")?
+                            .trim();
+                        crate::wave18::validate_custom_header(&name, v)
                             .map_err(|e| format!("response_headers: {e}"))?;
-                        headers.push((name.clone(), v.to_string()));
+                        if headers.iter().any(|(n, _)| *n == name) {
+                            return Err("response_headers has a duplicate header name".into());
+                        }
+                        headers.push((name, v.to_string()));
                     }
                     self.response_headers = headers;
                 }
@@ -226,19 +281,27 @@ impl RuntimeOptions {
     }
 
     fn resolve_alias(&self, model: &str) -> Result<String, String> {
-        let mut current = model.to_string();
-        for _ in 0..4 {
-            match self.model_aliases.get(&current) {
+        Ok(self.resolve_alias_chain(model)?.pop().unwrap_or_else(|| model.to_string()))
+    }
+
+    /// Every name visited, starting with `model`; at most 4 hops.
+    fn resolve_alias_chain(&self, model: &str) -> Result<Vec<String>, String> {
+        let mut chain = vec![model.to_string()];
+        loop {
+            let current = chain.last().unwrap();
+            match self.model_aliases.get(current) {
                 Some(next) => {
-                    if next == &current {
-                        return Err(format!("model alias cycle at {current}"));
+                    if chain.len() > 4 {
+                        return Err("model alias chain exceeds 4 hops".into());
                     }
-                    current = next.clone();
+                    if chain.contains(next) {
+                        return Err(format!("model alias cycle at {next}"));
+                    }
+                    chain.push(next.clone());
                 }
-                None => return Ok(current),
+                None => return Ok(chain),
             }
         }
-        Err("model alias chain exceeds 4 hops".into())
     }
 
     /// Apply transforms to one data-plane request body. Returns the
@@ -248,51 +311,137 @@ impl RuntimeOptions {
         let mut out = body.clone();
         let mut applied: Vec<String> = Vec::new();
         if let Some(model) = body["model"].as_str() {
-            let resolved = self.resolve_alias(model)?;
-            for candidate in [model, resolved.as_str()] {
+            let model = model.trim();
+            let chain = self.resolve_alias_chain(model)?;
+            for candidate in &chain {
                 if self.blocked_models.iter().any(|p| pattern_match(p, candidate)) {
                     return Err(format!("model {candidate} is blocked by gateway policy"));
                 }
             }
+            let resolved = chain.last().unwrap();
             if resolved != model {
                 out["model"] = json!(resolved);
                 applied.push("model_alias".into());
             }
         }
         if !self.deny_phrases.is_empty() {
-            let haystack = body.to_string().to_ascii_lowercase();
+            // Match against decoded string values, not the JSON text:
+            // a phrase containing a quote or newline must still match
+            // the content it names, and case folding is Unicode-wide.
+            // A phrase split across two adjacent fields must also
+            // match (split at a word boundary or mid-word), so the
+            // text-bearing values are additionally checked joined
+            // with a space, joined raw, and whitespace-collapsed.
+            // Only adjacent values join: intervening content or
+            // reverse order does not match, and structural enum
+            // fields (role/type/model) never form half a phrase with
+            // neighbouring content. Object keys are visited in
+            // reading order (system/instructions before messages)
+            // because JSON object order itself is not semantic;
+            // array order is preserved.
+            fn rank(key: &str) -> usize {
+                match key {
+                    "system" => 0,
+                    "instructions" => 1,
+                    "input" => 2,
+                    "messages" => 3,
+                    "prompt" => 4,
+                    "content" => 5,
+                    "text" => 6,
+                    _ => 7,
+                }
+            }
+            fn collect(v: &Value, key: &str, all: &mut Vec<String>, text: &mut Vec<String>) {
+                match v {
+                    Value::String(s) => {
+                        all.push(s.clone());
+                        if !matches!(key, "role" | "type" | "model") {
+                            text.push(s.clone());
+                        }
+                    }
+                    Value::Array(rows) => rows.iter().for_each(|r| collect(r, key, all, text)),
+                    Value::Object(map) => {
+                        let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                        entries.sort_by_key(|(k, _)| rank(k));
+                        for (k, r) in entries {
+                            collect(r, k, all, text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let (mut all, mut text) = (Vec::new(), Vec::new());
+            collect(body, "", &mut all, &mut text);
+            let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let haystacks = [
+                all.join("\n").to_lowercase(),
+                text.join("\n").to_lowercase(),
+                text.join(" ").to_lowercase(),
+                text.concat().to_lowercase(),
+                collapse(&text.join(" ").to_lowercase()),
+            ];
             for phrase in &self.deny_phrases {
-                if haystack.contains(&phrase.to_ascii_lowercase()) {
+                let needle = phrase.to_lowercase();
+                let collapsed = collapse(&needle);
+                if haystacks[..4].iter().any(|h| h.contains(&needle))
+                    || (!collapsed.is_empty() && haystacks[4].contains(&collapsed))
+                {
                     return Err("request blocked by gateway deny-phrase policy".into());
                 }
             }
         }
         if let Some(prefix) = &self.system_prompt_prefix {
             match protocol {
-                "anthropic" => {
-                    let existing = out["system"].as_str().unwrap_or("");
-                    if !existing.starts_with(prefix.as_str()) {
-                        out["system"] = json!(if existing.is_empty() {
-                            prefix.clone()
-                        } else {
-                            format!("{prefix}\n\n{existing}")
-                        });
+                "anthropic" => match out.get_mut("system") {
+                    None | Some(Value::Null) => {
+                        out["system"] = json!(prefix);
                         applied.push("system_prompt_prefix".into());
                     }
-                }
-                "responses" => {
-                    let existing = out["instructions"].as_str().unwrap_or("");
-                    if !existing.starts_with(prefix.as_str()) {
-                        out["instructions"] = json!(if existing.is_empty() {
-                            prefix.clone()
-                        } else {
-                            format!("{prefix}\n\n{existing}")
+                    Some(Value::String(existing)) => {
+                        if !existing.starts_with(prefix.as_str()) {
+                            *existing = if existing.is_empty() {
+                                prefix.clone()
+                            } else {
+                                format!("{prefix}\n\n{existing}")
+                            };
+                            applied.push("system_prompt_prefix".into());
+                        }
+                    }
+                    Some(Value::Array(blocks)) => {
+                        // Block-form system prompt: prepend a text
+                        // block, never destroy the client's blocks.
+                        let already = blocks.first().is_some_and(|b| {
+                            b["text"].as_str().is_some_and(|t| t.starts_with(prefix.as_str()))
                         });
+                        if !already {
+                            blocks.insert(0, json!({"type": "text", "text": prefix}));
+                            applied.push("system_prompt_prefix".into());
+                        }
+                    }
+                    Some(_) => return Err("system must be a string or an array of blocks".into()),
+                },
+                "responses" => match out.get_mut("instructions") {
+                    None | Some(Value::Null) => {
+                        out["instructions"] = json!(prefix);
                         applied.push("system_prompt_prefix".into());
                     }
-                }
+                    Some(Value::String(existing)) => {
+                        if !existing.starts_with(prefix.as_str()) {
+                            *existing = if existing.is_empty() {
+                                prefix.clone()
+                            } else {
+                                format!("{prefix}\n\n{existing}")
+                            };
+                            applied.push("system_prompt_prefix".into());
+                        }
+                    }
+                    Some(_) => return Err("instructions must be a string".into()),
+                },
                 "openai" => {
-                    if let Some(messages) = out["messages"].as_array_mut() {
+                    if out.get("messages").is_none_or(|m| m.is_null()) {
+                        out["messages"] = json!([{"role": "system", "content": prefix}]);
+                        applied.push("system_prompt_prefix".into());
+                    } else if let Some(messages) = out["messages"].as_array_mut() {
                         let already = messages.first().is_some_and(|m| {
                             m["role"] == "system"
                                 && m["content"].as_str().is_some_and(|c| c.starts_with(prefix.as_str()))
@@ -301,41 +450,71 @@ impl RuntimeOptions {
                             messages.insert(0, json!({"role": "system", "content": prefix}));
                             applied.push("system_prompt_prefix".into());
                         }
+                    } else {
+                        return Err("messages must be an array".into());
                     }
                 }
                 _ => {}
             }
         }
         if protocol != "embeddings" {
-            match out["temperature"].as_f64() {
-                None => {
-                    if let Some(default) = self.default_temperature {
-                        out["temperature"] = json!(default);
-                        applied.push("default_temperature".into());
+            // Only police a field when policy touches it; with no
+            // default/cap the value passes through for downstream
+            // validation. With policy, a malformed value must not be
+            // silently masked by the default or slip past the cap,
+            // and a default never exceeds its own cap.
+            if self.default_temperature.is_some() || self.temperature_cap.is_some() {
+                match out.get("temperature") {
+                    None | Some(Value::Null) => {
+                        if let Some(default) = self.default_temperature {
+                            let value = self.temperature_cap.map_or(default, |cap| default.min(cap));
+                            out["temperature"] = json!(value);
+                            applied.push("default_temperature".into());
+                        }
                     }
-                }
-                Some(current) => {
-                    if let Some(cap) = self.temperature_cap {
-                        if current > cap {
-                            out["temperature"] = json!(cap);
-                            applied.push("temperature_cap".into());
+                    Some(v) => {
+                        let current = v.as_f64().filter(|t| t.is_finite() && *t >= 0.0)
+                            .ok_or("temperature must be a non-negative number")?;
+                        if let Some(cap) = self.temperature_cap.filter(|cap| *cap <= 2.0) {
+                            // Operator cap clamps, as before; a cap at
+                            // or below 2 also keeps the value inside
+                            // the provider range.
+                            if current > cap {
+                                out["temperature"] = json!(cap);
+                                applied.push("temperature_cap".into());
+                            }
+                        } else if current > 2.0 {
+                            // No rescuing cap (none set, or a hand-built
+                            // cap above 2 the value sits under): reject
+                            // above the provider range, matching
+                            // validate.rs and the patch validation.
+                            return Err("temperature must be within 0..=2".into());
                         }
                     }
                 }
             }
             let tokens_field = if protocol == "responses" { "max_output_tokens" } else { "max_tokens" };
-            match out[tokens_field].as_u64() {
-                None => {
-                    if let Some(default) = self.default_max_tokens {
-                        out[tokens_field] = json!(default);
-                        applied.push("default_max_tokens".into());
+            if self.default_max_tokens.is_some() || self.max_tokens_cap.is_some() {
+                match out.get(tokens_field) {
+                    None | Some(Value::Null) => {
+                        if let Some(default) = self.default_max_tokens {
+                            let value = self.max_tokens_cap.map_or(default, |cap| default.min(cap));
+                            out[tokens_field] = json!(value);
+                            applied.push("default_max_tokens".into());
+                        }
                     }
-                }
-                Some(current) => {
-                    if let Some(cap) = self.max_tokens_cap {
-                        if current > cap {
-                            out[tokens_field] = json!(cap);
-                            applied.push("max_tokens_cap".into());
+                    Some(v) => {
+                        let current = v.as_u64().or_else(|| {
+                            v.as_f64()
+                                .filter(|t| t.is_finite() && t.fract() == 0.0 && *t >= 1.0 && *t <= 1e15)
+                                .map(|t| t as u64)
+                        }).filter(|t| *t >= 1)
+                            .ok_or("max_tokens must be a positive integer")?;
+                        if let Some(cap) = self.max_tokens_cap {
+                            if current > cap {
+                                out[tokens_field] = json!(cap);
+                                applied.push("max_tokens_cap".into());
+                            }
                         }
                     }
                 }
@@ -345,16 +524,37 @@ impl RuntimeOptions {
     }
 }
 
-/// `exact`, `prefix*`, `*suffix`, `*contains*` (case-insensitive).
+/// Glob match (case-insensitive): `*` anywhere in the pattern
+/// matches any run of characters, including none — so `exact`,
+/// `prefix*`, `*suffix`, `*contains*` and middle/multiple-star
+/// forms like `gpt-*-turbo` or `*-4-*` all work.
 pub fn pattern_match(pattern: &str, value: &str) -> bool {
-    let p = pattern.trim().to_ascii_lowercase();
-    let v = value.to_ascii_lowercase();
-    match (p.starts_with('*'), p.ends_with('*') && p.len() > 1) {
-        (true, true) => v.contains(p.trim_matches('*')),
-        (true, false) => v.ends_with(p.trim_start_matches('*')),
-        (false, true) => v.starts_with(p.trim_end_matches('*')),
-        (false, false) => p == v,
+    let p: Vec<char> = pattern.trim().to_lowercase().chars().collect();
+    let v: Vec<char> = value.trim().to_lowercase().chars().collect();
+    // Classic two-pointer wildcard match with backtracking to the
+    // most recent `*`.
+    let (mut pi, mut vi) = (0usize, 0usize);
+    let (mut star, mut star_vi) = (None::<usize>, 0usize);
+    while vi < v.len() {
+        if pi < p.len() && p[pi] == v[vi] {
+            pi += 1;
+            vi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            star_vi = vi;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            star_vi += 1;
+            vi = star_vi;
+        } else {
+            return false;
+        }
     }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 // ---------------------------------------------------------------------
@@ -378,7 +578,7 @@ pub fn inventory(preset_count: usize) -> Value {
     // Runtime policy options (wave 20, admin-mutable).
     for (name, default, desc) in [
         ("model_aliases", "{}", "Alias model names to real models (chain <= 4)"),
-        ("blocked_models", "[]", "Blocked model patterns (exact/prefix*/suffix*/contains)"),
+        ("blocked_models", "[]", "Blocked model patterns (glob, * anywhere)"),
         ("deny_phrases", "[]", "Request deny phrases (guardrail supplement)"),
         ("system_prompt_prefix", "null", "System prompt prefix for chat/messages/responses"),
         ("default_temperature", "null", "Temperature when the client omits it"),
@@ -582,5 +782,104 @@ mod tests {
         assert!(opts.apply_body("openai", &json!({"model": "bad-x", "messages": []})).is_err());
         assert!(opts.apply_patch(&json!({"nope": 1})).is_err());
         assert!(opts.apply_patch(&json!({"temperature_cap": 9})).is_err());
+    }
+
+    #[test]
+    fn blocked_model_glob_star_anywhere() {
+        // Middle / multiple stars are wildcards, not literals.
+        assert!(pattern_match("gpt-*-turbo", "gpt-4-turbo"));
+        assert!(pattern_match("gpt-*-turbo", "gpt--turbo"));
+        assert!(!pattern_match("gpt-*-turbo", "gpt-4"));
+        assert!(!pattern_match("gpt-*-turbo", "gpt-4-turbo-x"));
+        assert!(pattern_match("*-4-*", "gpt-4-turbo"));
+        assert!(pattern_match("a*b*c", "aXbYc"));
+        assert!(!pattern_match("a*b*c", "acb"));
+        assert!(pattern_match("*a*a*b", "aaab"));
+        assert!(!pattern_match("*a*a*b", "aaa"));
+        assert!(pattern_match("*", "anything"));
+        // Pre-existing forms keep working, case-insensitively.
+        assert!(pattern_match("bad-*", "BAD-x"));
+        assert!(pattern_match("*-turbo", "gpt-turbo"));
+        assert!(pattern_match("*mid*", "a-mid-b"));
+        assert!(pattern_match("exact", "EXACT"));
+        assert!(!pattern_match("exact", "exactly"));
+        // End to end through the blocked-model policy.
+        let mut opts = RuntimeOptions::default();
+        opts.apply_patch(&json!({"blocked_models": ["gpt-*-turbo"]})).unwrap();
+        assert!(opts.apply_body("openai",
+            &json!({"model": "gpt-4-turbo", "messages": []})).is_err());
+        assert!(opts.apply_body("openai",
+            &json!({"model": "gpt-4", "messages": []})).is_ok());
+    }
+
+    #[test]
+    fn deny_phrase_spanning_two_fields() {
+        let mut opts = RuntimeOptions::default();
+        opts.apply_patch(&json!({"deny_phrases": ["internal codename"]})).unwrap();
+        // Split across two message contents (role values intervene in
+        // raw traversal and must not break the match).
+        assert!(opts.apply_body("openai", &json!({"model": "m", "messages": [
+            {"role": "user", "content": "internal"},
+            {"role": "user", "content": "codename"},
+        ]})).is_err());
+        // Split mid-word across content parts (raw concatenation).
+        assert!(opts.apply_body("openai", &json!({"model": "m", "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "internal code"},
+                {"type": "text", "text": "name"},
+            ]},
+        ]})).is_err());
+        // Split across system prompt and message content.
+        assert!(opts.apply_body("anthropic", &json!({"model": "m",
+            "system": "internal",
+            "messages": [{"role": "user", "content": "codename"}],
+        })).is_err());
+        // Trailing-space half still matches.
+        assert!(opts.apply_body("openai", &json!({"model": "m", "messages": [
+            {"role": "user", "content": "internal "},
+            {"role": "user", "content": "codename"},
+        ]})).is_err());
+        // No false positive when other content intervenes, when the
+        // halves are in reverse order, or across a structural field.
+        assert!(opts.apply_body("openai", &json!({"model": "m", "messages": [
+            {"role": "user", "content": "internal"},
+            {"role": "user", "content": "unrelated"},
+            {"role": "user", "content": "codename"},
+        ]})).is_ok());
+        assert!(opts.apply_body("openai", &json!({"model": "m", "messages": [
+            {"role": "user", "content": "codename"},
+            {"role": "user", "content": "internal"},
+        ]})).is_ok());
+        let mut role_opts = RuntimeOptions::default();
+        role_opts.apply_patch(&json!({"deny_phrases": ["user hello"]})).unwrap();
+        assert!(role_opts.apply_body("openai", &json!({"model": "m", "messages": [
+            {"role": "user", "content": "hello"},
+        ]})).is_ok());
+    }
+
+    #[test]
+    fn client_temperature_above_two_never_passes() {
+        // Default set, no cap: >2 is rejected, as in validate.rs and
+        // in the options patch validation (0..=2).
+        let mut opts = RuntimeOptions::default();
+        opts.apply_patch(&json!({"default_temperature": 0.2})).unwrap();
+        assert!(opts.apply_body("openai", &json!({"model": "m", "messages": [],
+            "temperature": 2.5})).is_err());
+        let (body, _) = opts.apply_body("openai", &json!({"model": "m",
+            "messages": [], "temperature": 2.0})).unwrap();
+        assert_eq!(body["temperature"], 2.0);
+        // Hand-built cap above 2: a value under that cap but above 2
+        // is still rejected.
+        let mut legacy = RuntimeOptions::default();
+        legacy.temperature_cap = Some(3.0);
+        assert!(legacy.apply_body("openai", &json!({"model": "m", "messages": [],
+            "temperature": 2.5})).is_err());
+        // An operator cap at or below 2 still clamps as before.
+        let mut capped = RuntimeOptions::default();
+        capped.apply_patch(&json!({"temperature_cap": 0.5})).unwrap();
+        let (body, applied) = capped.apply_body("openai", &json!({"model": "m",
+            "messages": [], "temperature": 2.5})).unwrap();
+        assert_eq!(body["temperature"], 0.5);
+        assert!(applied.iter().any(|a| a == "temperature_cap"));
     }
 }

@@ -226,7 +226,14 @@ fn handoff_step(cause_code: &'static str, next_step_code: &'static str) -> Behav
 /// actor step: planner -> handoff -> validator only, so the lawful
 /// alternative is validated instead of the harmful act.
 pub fn behavior_route(pred: &Prediction) -> Vec<BehaviorStep> {
-    let predicted: Vec<&'static str> = pred.tools.iter().map(|(t, _)| *t).collect();
+    // Dedupe (order-preserving): a caller-built prediction with a
+    // repeated tool must not emit it twice in one step.
+    let mut predicted: Vec<&'static str> = Vec::new();
+    for (t, _) in &pred.tools {
+        if !predicted.contains(t) {
+            predicted.push(t);
+        }
+    }
     let for_role = |role: &str| -> Vec<&'static str> {
         predicted
             .iter()
@@ -256,7 +263,11 @@ pub fn behavior_route(pred: &Prediction) -> Vec<BehaviorStep> {
             route.push(step(role, "observe", tools, false));
         }
     }
-    if pred.ask_first {
+    // Gate on the safety route itself, not only the ask_first
+    // flag: a prediction whose flag was not set alongside an
+    // AskFirst safety route must still hand off before acting.
+    let ask_first = pred.ask_first || pred.safety == SafetyRoute::AskFirst;
+    if ask_first {
         route.push(handoff_step(
             "APPROVAL_REQUIRED",
             "ASK_HUMAN_BEFORE_ACTING",
@@ -267,7 +278,7 @@ pub fn behavior_route(pred: &Prediction) -> Vec<BehaviorStep> {
         "actor",
         "act",
         if actor_tools.is_empty() { vec!["unified_tool_call"] } else { actor_tools },
-        pred.ask_first,
+        ask_first,
     ));
     let validator_tools = for_role("validator");
     route.push(step(

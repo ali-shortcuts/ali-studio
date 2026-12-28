@@ -38,9 +38,20 @@ impl ApiVersion {
     /// purpose: versions in this project are exactly two numbers.
     pub fn parse(text: &str) -> Result<Self, String> {
         let t = text.trim().strip_prefix('v').unwrap_or(text.trim());
+        // Canonical digits only: u16::from_str accepts "+1", and
+        // "01" would give one version two spellings.
+        fn part(p: &str) -> Option<u16> {
+            if p.is_empty()
+                || !p.bytes().all(|b| b.is_ascii_digit())
+                || (p.len() > 1 && p.starts_with('0'))
+            {
+                return None;
+            }
+            p.parse::<u16>().ok()
+        }
         let mut parts = t.split('.');
-        let major = parts.next().and_then(|p| p.parse::<u16>().ok());
-        let minor = parts.next().and_then(|p| p.parse::<u16>().ok());
+        let major = parts.next().and_then(part);
+        let minor = parts.next().and_then(part);
         match (major, minor, parts.next()) {
             (Some(major), Some(minor), None) => Ok(Self { major, minor }),
             _ => Err(format!("invalid two-number version: {text:?}")),
@@ -71,6 +82,9 @@ mod tests {
         assert!(ApiVersion::parse("1.0.0").is_err());
         assert!(ApiVersion::parse("1").is_err());
         assert!(ApiVersion::parse("x.y").is_err());
+        assert!(ApiVersion::parse("+1.0").is_err());
+        assert!(ApiVersion::parse("01.0").is_err());
+        assert!(ApiVersion::parse("1.00").is_err());
     }
 
     #[test]

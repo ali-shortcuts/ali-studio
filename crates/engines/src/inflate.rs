@@ -270,6 +270,13 @@ pub fn inflate(data: &[u8], cap: usize) -> EResult<Vec<u8>> {
             _ => return Err(err("reserved block type")),
         }
         if final_block {
+            // Padding bits in the final byte are fine; whole extra
+            // bytes after the final block are trailing garbage (or,
+            // in zlib, bytes smuggled before the Adler-32).
+            let consumed = bits.pos + usize::from(bits.bit != 0);
+            if consumed < data.len() {
+                return Err(err("trailing bytes after final DEFLATE block"));
+            }
             return Ok(out);
         }
     }
@@ -297,6 +304,10 @@ pub fn zlib_decompress(data: &[u8], cap: usize) -> EResult<Vec<u8>> {
     }
     if cmf & 0x0f != 8 {
         return Err(err("zlib compression method is not DEFLATE"));
+    }
+    if cmf >> 4 > 7 {
+        // CINFO above 7 means a window larger than 32K (RFC 1950).
+        return Err(err("zlib window size (CINFO) out of range"));
     }
     if flg & 0x20 != 0 {
         return Err(err("zlib preset dictionary not supported"));

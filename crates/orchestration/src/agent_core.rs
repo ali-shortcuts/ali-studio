@@ -732,12 +732,448 @@ impl PlanNode {
     }
 }
 
+// ---------------------------------------------------------------- wave 21: no false completion
+//
+// Discovery (wave21-agent) proved a code goal could "complete" on a
+// research -> verify -> report plan with no edit node, no test node,
+// no artifact and empty acceptance evidence while the bug and the
+// failing test were untouched. The rules below close that class:
+//   * a code-mutation objective always plans an edit node AND a
+//     test node (canonical plan, free-form decomposition, and
+//     brain plans alike);
+//   * completion requires real evidence (changed diff / artifact /
+//     test exit=0), checked by the acceptance gate in run_goal;
+//   * when the deterministic core cannot make the edit, the edit
+//     node fails closed and the goal is VerificationFailed with the
+//     exact next step - never Completed on research alone.
+
+fn objective_words(objective: &str) -> Vec<String> {
+    objective.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.trim_matches('.').to_string())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn has_any_word(words: &[String], wanted: &[&str]) -> bool {
+    words.iter().any(|w| wanted.contains(&w.as_str()))
+}
+
+/// File tokens named in the objective that look like code/test files.
+pub fn named_code_files(objective: &str) -> Vec<String> {
+    const EXTS: &[&str] = &[
+        "py", "rs", "js", "ts", "tsx", "jsx", "go", "java", "c", "h",
+        "cpp", "hpp", "cs", "rb", "php", "swift", "kt", "scala", "sh",
+        "toml", "json", "yaml", "yml",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for raw in objective.split_whitespace() {
+        let tok = raw.trim_matches(|c| matches!(c, '`' | '"' | '\'' | ',' | ':' | ';' | '(' | ')'));
+        if let Some((_, ext)) = tok.rsplit_once('.') {
+            if EXTS.contains(&ext.to_lowercase().as_str())
+                && tok.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '/' | '_' | '-'))
+                && !out.iter().any(|p| p == tok)
+            {
+                out.push(tok.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The objective asks for a code change (not merely research about
+/// code). Pure research/report phrasing ("research how to fix",
+/// "explain the bug") is not a mutation.
+pub fn is_code_mutation_objective(objective: &str) -> bool {
+    let words = objective_words(objective);
+    let lower = objective.to_lowercase();
+    let research_only = has_any_word(&words, &["research", "explain", "describe",
+        "investigate", "audit", "compare", "summarize", "summary"])
+        && !has_any_word(&words, &["fix", "implement", "edit", "patch", "repair",
+            "refactor", "change", "update", "modify", "rewrite"]);
+    if research_only {
+        return false;
+    }
+    let mutation = has_any_word(&words, &["fix", "implement", "edit", "patch",
+        "repair", "refactor", "change", "update", "modify", "rewrite", "add",
+        "remove", "create", "build", "write", "make"]);
+    if !mutation {
+        return false;
+    }
+    let code_noun = has_any_word(&words, &["code", "bug", "function", "module",
+        "program", "app", "compile", "test", "tests", "script", "class",
+        "method", "endpoint", "feature"])
+        || !named_code_files(objective).is_empty()
+        || lower.contains("cargo") || lower.contains("pytest");
+    code_noun
+}
+
+/// A code mutation with a concrete target: a named code/test file,
+/// or an explicit test-pass requirement. These goals require BOTH
+/// a real diff and a real test pass before completion.
+pub fn is_concrete_code_objective(objective: &str) -> bool {
+    is_code_mutation_objective(objective)
+        && (!named_code_files(objective).is_empty()
+            || objective.to_lowercase().contains("test pass")
+            || objective.to_lowercase().contains("tests pass"))
+}
+
+/// Video-creation objective (creation verb + video noun), mirroring
+/// the CLI detection so direct run_goal callers get the same plan.
+pub fn is_video_creation_objective(objective: &str) -> bool {
+    let words = objective_words(objective);
+    has_any_word(&words, &["video", "clip", "movie", "reel", "mp4"])
+        && has_any_word(&words, &["make", "create", "produce", "render",
+            "generate", "build", "edit"])
+}
+
+/// The objective requires something to actually be done/produced,
+/// not only read about: code mutation, video creation, or an
+/// explicit file/deliverable creation. Research-only goals may
+/// complete on cited research evidence.
+pub fn objective_requires_execution(objective: &str) -> bool {
+    if is_code_mutation_objective(objective) || is_video_creation_objective(objective) {
+        return true;
+    }
+    let words = objective_words(objective);
+    let create = has_any_word(&words, &["create", "write", "build", "make",
+        "generate", "produce", "save", "edit", "fix", "implement"]);
+    let deliverable = has_any_word(&words, &["file", "document", "report",
+        "video", "image", "script", "app", "program", "database", "table"])
+        || !named_code_files(objective).is_empty()
+        || objective.split_whitespace().any(|t| {
+            let t = t.trim_matches(|c| matches!(c, '`' | '"' | '\'' | ','));
+            t.contains('.') && t.len() >= 5
+                && t.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '/' | '_' | '-'))
+        });
+    create && deliverable
+}
+
+/// Detect the project's real test command from the workspace.
+/// `None` means no test runner was found - the test node then
+/// fails honestly instead of inventing a pass.
+pub fn detect_test_argv(workspace: &Path, objective: &str) -> Option<Vec<String>> {
+    if workspace.join("Cargo.toml").is_file() {
+        return Some(vec!["cargo".into(), "test".into()]);
+    }
+    // A test file named in the objective wins.
+    for named in named_code_files(objective) {
+        let base = named.rsplit('/').next().unwrap_or(&named);
+        if (base.starts_with("test_") || base.ends_with("_test.py"))
+            && workspace.join(&named).is_file()
+        {
+            return Some(vec!["python3".into(), named]);
+        }
+    }
+    let is_py_test = |name: &str| {
+        name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+    };
+    let mut root_tests: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(workspace) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_py_test(&name) && entry.path().is_file() {
+                root_tests.push(name);
+            }
+        }
+    }
+    root_tests.sort();
+    if root_tests.len() == 1 {
+        return Some(vec!["python3".into(), root_tests.remove(0)]);
+    }
+    if !root_tests.is_empty() {
+        return Some(vec!["python3".into(), "-m".into(), "unittest".into(),
+                         "discover".into(), "-p".into(), "test_*.py".into()]);
+    }
+    let tests_dir = workspace.join("tests");
+    if tests_dir.is_dir() {
+        let has_py = std::fs::read_dir(&tests_dir).map(|entries| {
+            entries.flatten().any(|e| {
+                is_py_test(&e.file_name().to_string_lossy()) && e.path().is_file()
+            })
+        }).unwrap_or(false);
+        if has_py {
+            return Some(vec!["python3".into(), "-m".into(), "unittest".into(),
+                             "discover".into(), "-s".into(), "tests".into()]);
+        }
+        if workspace.join("package.json").is_file() {
+            return Some(vec!["node".into(), "--test".into(), "tests".into()]);
+        }
+    }
+    None
+}
+
+/// The mandatory edit + test implementation nodes for a code goal.
+/// The edit node is a typed task the deterministic interpreter maps
+/// to a real file write when it honestly can (see
+/// `deterministic_code_repair`); otherwise it fails closed as
+/// needs-model and the acceptance gate blocks completion.
+pub fn code_implementation_nodes(spec: &GoalSpec) -> Vec<PlanNode> {
+    let edit = PlanNode::new(
+        "edit_code",
+        "Edit the code to satisfy the goal (real diff required)",
+        vec![],
+        Action::Task { instruction: format!("code-edit: {}", spec.objective) },
+    ).with_role(AgentRole::Coder);
+    let test_action = match detect_test_argv(&spec.workspace, &spec.objective) {
+        Some(argv) => Action::RunCommand { argv },
+        None => Action::Task {
+            instruction: format!("code-test: run the project tests for: {}", spec.objective),
+        },
+    };
+    let test = PlanNode::new(
+        "test_code",
+        "Run the project tests (real exit=0 required)",
+        vec!["edit_code".into()],
+        test_action,
+    ).with_role(AgentRole::Validator);
+    vec![edit, test]
+}
+
+fn node_is_edit_like(node: &PlanNode) -> bool {
+    match &node.action {
+        Action::WriteFile { .. } => true,
+        Action::Task { instruction } => {
+            let lower = instruction.to_lowercase();
+            ["code-edit", "fix", "edit", "implement", "patch", "repair",
+             "refactor", "write", "create"].iter().any(|w| lower.contains(w))
+        }
+        _ => false,
+    }
+}
+
+fn node_is_test_like(node: &PlanNode) -> bool {
+    match &node.action {
+        Action::RunCommand { argv } => argv.iter().any(|a| {
+            let a = a.to_lowercase();
+            a.contains("test") || a.contains("pytest") || a.contains("unittest")
+        }),
+        Action::Task { instruction } => {
+            let lower = instruction.to_lowercase();
+            // NB: "test passes" inside an edit clause/objective is
+            // a requirement, not a test node.
+            lower.contains("code-test") || lower.contains("run tests")
+                || lower.contains("run the tests")
+        }
+        _ => false,
+    }
+}
+
+/// Deterministic video brief: a real title (never a truncated
+/// narration fragment), a hook-first script outline with timed
+/// beats and a call to action, and a music direction. This is
+/// structural direction for the media pipeline / a connected
+/// model; it invents no facts about the topic - factual claims
+/// still need research notes or a supplied script, and the brief
+/// says so in its own text.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VideoBrief {
+    pub title: String,
+    pub topic: String,
+    pub hook: String,
+    /// Timed narration beats (hook, three beats, close/CTA).
+    pub script_lines: Vec<String>,
+    pub music_mood: String,
+    pub music_tempo_bpm: u32,
+    pub music_direction: String,
+}
+
+impl VideoBrief {
+    /// Plain-text block embedded in the produce_video instruction
+    /// so the media pipeline receives title/script/music direction
+    /// instead of only the raw objective.
+    pub fn to_instruction_block(&self) -> String {
+        let mut out = format!(
+            "video-brief title={:?} topic={:?}\nscript:\n",
+            self.title, self.topic);
+        for line in &self.script_lines {
+            out.push_str(&format!("- {line}\n"));
+        }
+        out.push_str(&format!(
+            "music: mood={} tempo_bpm={} direction={}\n\
+             honesty: structural brief only; factual claims need research notes or a supplied script",
+            self.music_mood, self.music_tempo_bpm, self.music_direction));
+        out
+    }
+}
+
+/// Extract the topic from a video objective: strip the creation
+/// verb and medium words, keep what the video is about.
+pub fn video_topic(objective: &str) -> String {
+    let lower = objective.to_lowercase();
+    let mut text = lower.trim().trim_end_matches('.').to_string();
+    for marker in ["video about ", "video on ", "video for ", "clip about ",
+                   "reel about ", "movie about ", "about "] {
+        if let Some(i) = text.find(marker) {
+            text = text[i + marker.len()..].to_string();
+            break;
+        }
+    }
+    // "…video ad for a Kabul bakery opening": the topic follows
+    // "for" when what precedes it is medium/format language.
+    if let Some(i) = text.rfind(" for ") {
+        let head = &text[..i];
+        if ["video", "clip", "reel", "movie", "ad", "promo"]
+            .iter().any(|w| head.contains(w))
+        {
+            text = text[i + 5..].to_string();
+        }
+    }
+    const STRIP: &[&str] = &[
+        "make", "create", "produce", "render", "generate", "build", "edit",
+        "a", "an", "the", "short", "new", "video", "clip", "reel", "movie",
+        "please", "for", "me", "us", "second", "seconds", "minute", "minutes",
+        "vertical", "horizontal", "ad", "advertisement", "promo", "promotional",
+    ];
+    let words: Vec<&str> = text.split_whitespace()
+        .map(|w| w.trim_matches(|c| matches!(c, ',' | '.' | '"' | '\'')))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut start = 0;
+    while start < words.len()
+        && (STRIP.contains(&words[start])
+            || words[start].chars().all(|c| c.is_ascii_digit())
+            || (words[start].ends_with('s')
+                && words[start][..words[start].len() - 1]
+                    .chars().all(|c| c.is_ascii_digit())
+                && words[start].len() > 1))
+    {
+        start += 1;
+    }
+    let topic = words[start..].join(" ");
+    if topic.is_empty() { "this topic".to_string() } else { topic }
+}
+
+/// A clean, complete title: title-cased topic, capped at a word
+/// boundary, never ending on a dangling article/preposition (the
+/// wave21 discovery title was the truncated fragment
+/// "Welcome! Today we look at a").
+pub fn video_title(objective: &str) -> String {
+    let topic = video_topic(objective);
+    const DANGLING: &[&str] = &["a", "an", "the", "and", "of", "to", "for",
+        "with", "in", "on", "at", "by"];
+    let mut picked: Vec<String> = Vec::new();
+    let mut len = 0usize;
+    for word in topic.split_whitespace() {
+        if picked.len() >= 8 || len + word.len() + 1 > 60 {
+            break;
+        }
+        len += word.len() + 1;
+        let mut chars = word.chars();
+        let titled = match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        };
+        picked.push(titled);
+    }
+    while picked.len() > 1
+        && DANGLING.contains(&picked.last().unwrap().to_lowercase().as_str())
+    {
+        picked.pop();
+    }
+    if picked.is_empty() {
+        "New Video".to_string()
+    } else {
+        picked.join(" ")
+    }
+}
+
+/// Build the full brief for a video objective.
+pub fn video_brief(objective: &str) -> VideoBrief {
+    let topic = video_topic(objective);
+    let title = video_title(objective);
+    let lower = objective.to_lowercase();
+    let (mood, tempo, direction) = if ["bakery", "food", "cooking", "recipe",
+        "restaurant", "cafe", "bread", "kitchen"].iter().any(|w| lower.contains(w)) {
+        ("warm acoustic", 92,
+         "generated/royalty-free warm acoustic bed, ducked -12 dB under narration, gentle fade in/out")
+    } else if ["tech", "app", "software", "code", "ai", "gadget", "phone"]
+        .iter().any(|w| lower.contains(w)) {
+        ("modern electronic", 112,
+         "generated/royalty-free electronic pulse, ducked -14 dB under narration, no drop over speech")
+    } else if ["news", "report", "documentary", "history"].iter().any(|w| lower.contains(w)) {
+        ("neutral piano", 80,
+         "generated/royalty-free neutral piano bed, ducked -14 dB under narration, restrained")
+    } else if ["sport", "fitness", "workout", "race"].iter().any(|w| lower.contains(w)) {
+        ("energetic pop", 124,
+         "generated/royalty-free energetic bed, ducked -12 dB under narration, lift at the close")
+    } else if ["travel", "city", "kabul", "afghanistan", "market", "street"]
+        .iter().any(|w| lower.contains(w)) {
+        ("bright folk", 100,
+         "generated/royalty-free bright folk bed, ducked -12 dB under narration, warm close")
+    } else {
+        ("uplifting instrumental", 104,
+         "generated/royalty-free instrumental bed, ducked -12 dB under narration, fade in/out")
+    };
+    let hook = format!("What makes {topic} worth a closer look?");
+    let script_lines = vec![
+        format!("[0-3s hook] {hook}"),
+        format!("[3-7s] Here is {topic} up close - watch the details most people miss."),
+        format!("[7-11s] The part that matters: how {topic} actually works, step by step."),
+        "[11-14s] One concrete example, shown on screen, so you can judge it yourself.".to_string(),
+        format!("[14-15s close] That is {topic}. Follow for the next one, and tell us what to cover next."),
+    ];
+    VideoBrief {
+        title,
+        topic,
+        hook,
+        script_lines,
+        music_mood: mood.to_string(),
+        music_tempo_bpm: tempo,
+        music_direction: direction.to_string(),
+    }
+}
+
 /// The canonical 0-to-100 shape: research first, the caller's
 /// implementation nodes in the middle (parallel where their
 /// dependencies allow), verification, then report. Implementation
 /// nodes with no declared dependencies are rewired onto research,
 /// so nothing is built before the workspace has been read.
+///
+/// Wave 21: with no caller implementation, a code-mutation goal
+/// gets the mandatory edit+test nodes and a video goal gets the
+/// produce_video node - a research/verify/report-only plan can no
+/// longer be handed to an execution goal. A concrete code goal
+/// with caller nodes missing an edit or a test node gets the
+/// missing half appended.
 pub fn canonical_plan(spec: &GoalSpec, implementation: Vec<PlanNode>) -> Vec<PlanNode> {
+    let mut implementation = implementation;
+    if implementation.is_empty() && is_code_mutation_objective(&spec.objective) {
+        implementation = code_implementation_nodes(spec);
+    } else if implementation.is_empty() && is_video_creation_objective(&spec.objective) {
+        let brief = video_brief(&spec.objective);
+        implementation = vec![PlanNode::new(
+            "produce_video",
+            "Produce the video file with the native agent-video pipeline",
+            vec![],
+            Action::Task { instruction: format!(
+                "produce video file for goal: {}\n{}",
+                spec.objective, brief.to_instruction_block()) },
+        )];
+    } else if is_concrete_code_objective(&spec.objective) {
+        let ids: Vec<String> = implementation.iter().map(|n| n.id.clone()).collect();
+        if !implementation.iter().any(node_is_edit_like)
+            && !ids.iter().any(|i| i == "edit_code")
+        {
+            let mut edit = code_implementation_nodes(spec).remove(0);
+            edit.depends_on = ids.clone();
+            implementation.push(edit);
+        }
+        if !implementation.iter().any(node_is_test_like)
+            && !implementation.iter().any(|n| n.id == "test_code")
+        {
+            let deps: Vec<String> = implementation.iter().map(|n| n.id.clone()).collect();
+            let test_action = match detect_test_argv(&spec.workspace, &spec.objective) {
+                Some(argv) => Action::RunCommand { argv },
+                None => Action::Task { instruction: format!(
+                    "code-test: run the project tests for: {}", spec.objective) },
+            };
+            implementation.push(PlanNode::new(
+                "test_code", "Run the project tests (real exit=0 required)",
+                deps, test_action).with_role(AgentRole::Validator));
+        }
+    }
     let mut nodes = vec![PlanNode::new(
         "research", "Research the workspace for this goal", vec![],
         Action::Research { query: spec.objective.clone() },
@@ -923,6 +1359,19 @@ pub fn decompose_goal(objective: &str, constraints: &[String]) -> Decomposition 
         nodes.push(PlanNode::new(&id, clause, vec!["plan".into()],
             Action::Task { instruction: clause.clone() }).with_role(clause_role(clause)));
     }
+    // Wave 21: a code-mutation goal must plan a test node after the
+    // edit clause(s); verification over research text is not a test.
+    if is_code_mutation_objective(objective)
+        && !nodes.iter().any(node_is_test_like)
+    {
+        nodes.push(PlanNode::new(
+            "test_code", "Run the project tests (real exit=0 required)",
+            clause_ids.clone(),
+            Action::Task { instruction: format!(
+                "code-test: run the project tests for: {objective}") })
+            .with_role(AgentRole::Validator));
+        clause_ids.push("test_code".into());
+    }
     nodes.push(PlanNode::new("verify", "Verify acceptance criteria", clause_ids,
         Action::VerifyText { text: String::new(), criteria: vec!["non_empty".into()] })
         .with_role(AgentRole::Verifier));
@@ -963,6 +1412,53 @@ pub fn decompose_with_brain(
             for node in &mut nodes {
                 if node.role.is_none() {
                     node.role = Some(node.action.default_role());
+                }
+            }
+            // Wave 21: a brain plan for a concrete code goal that
+            // lacks an edit or a test node is completed with the
+            // missing half; it may not complete on research alone.
+            if is_concrete_code_objective(objective) {
+                let leaves = |nodes: &[PlanNode]| -> Vec<String> {
+                    let depended: HashSet<&str> = nodes.iter()
+                        .flat_map(|n| n.depends_on.iter().map(String::as_str))
+                        .collect();
+                    nodes.iter()
+                        .filter(|n| !depended.contains(n.id.as_str())
+                            && n.id != "verify" && n.id != "report")
+                        .map(|n| n.id.clone()).collect()
+                };
+                if !nodes.iter().any(node_is_edit_like)
+                    && !nodes.iter().any(|n| n.id == "edit_code")
+                {
+                    let deps = leaves(&nodes);
+                    nodes.push(PlanNode::new(
+                        "edit_code",
+                        "Edit the code to satisfy the goal (real diff required)",
+                        deps,
+                        Action::Task { instruction: format!("code-edit: {objective}") })
+                        .with_role(AgentRole::Coder));
+                }
+                if !nodes.iter().any(node_is_test_like)
+                    && !nodes.iter().any(|n| n.id == "test_code")
+                {
+                    let deps = leaves(&nodes);
+                    nodes.push(PlanNode::new(
+                        "test_code",
+                        "Run the project tests (real exit=0 required)",
+                        deps,
+                        Action::Task { instruction: format!(
+                            "code-test: run the project tests for: {objective}") })
+                        .with_role(AgentRole::Validator));
+                }
+                // The verifier must wait for the test node.
+                if nodes.iter().any(|n| n.id == "test_code") {
+                    for node in &mut nodes {
+                        if node.id == "verify"
+                            && !node.depends_on.iter().any(|d| d == "test_code")
+                        {
+                            node.depends_on.push("test_code".into());
+                        }
+                    }
                 }
             }
             // Ensure a verifier + report tail exists.
@@ -1581,11 +2077,145 @@ fn find_path_token(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Bounded deterministic code repair (wave 21): the one repair
+/// class the core can make honestly without a model - a named
+/// file whose arithmetic function returns the wrong operator for
+/// its stated intent ("add returns the sum" but the body is
+/// `return a - b`). Exactly one unambiguous candidate line is
+/// rewritten; anything else returns `None` (needs-model) and the
+/// goal fails honestly. An already-correct body yields an
+/// explicit already-satisfied note so the test node decides.
+fn deterministic_code_repair(spec: &GoalSpec, instruction: &str) -> Option<Action> {
+    let lower = instruction.to_lowercase();
+    // Desired operator from stated intent, else from function name.
+    let desired: Option<char> = if ["sum", "add", "plus", "addition"]
+        .iter().any(|w| lower.contains(w)) {
+        Some('+')
+    } else if ["difference", "subtract", "minus"].iter().any(|w| lower.contains(w)) {
+        Some('-')
+    } else if ["product", "multiply", "times"].iter().any(|w| lower.contains(w)) {
+        Some('*')
+    } else if ["quotient", "divide", "divided"].iter().any(|w| lower.contains(w)) {
+        Some('/')
+    } else {
+        None
+    };
+    let desired = desired?;
+    // Candidate files: named non-test code files that exist.
+    let mut candidates: Vec<String> = named_code_files(instruction).into_iter()
+        .filter(|p| {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            !base.starts_with("test_") && !base.contains("_test.")
+                && !is_sensitive_path(p)
+                && spec.workspace.join(p).is_file()
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort();
+    candidates.dedup();
+    // Function-name hint: a known arithmetic name in the text.
+    let fn_hint = ["add", "subtract", "multiply", "divide", "sum", "product"]
+        .iter().find(|name| lower.contains(**name)).copied();
+    for path in candidates {
+        let full = confined_path(&spec.workspace, &path).ok()?;
+        let content = std::fs::read_to_string(&full).ok()?;
+        if content.len() > MAX_RESEARCH_FILE_BYTES as usize {
+            continue;
+        }
+        // Collect `return <ident> <op> <ident>` lines with the
+        // enclosing function name (nearest preceding def/fn/function).
+        let mut current_fn = String::new();
+        let mut wrong: Vec<(usize, usize)> = Vec::new(); // (line, op byte idx in line)
+        let mut right = 0usize;
+        for (i, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            for kw in ["def ", "fn ", "function ", "func "] {
+                if let Some(rest) = trimmed.strip_prefix(kw) {
+                    current_fn = rest.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .next().unwrap_or("").to_lowercase();
+                }
+            }
+            let Some(ret) = trimmed.strip_prefix("return ") else { continue };
+            let ret = ret.trim_end_matches(';').trim();
+            // `<ident> <op> <ident>` with optional spaces (a-b / a - b).
+            let ident = |s: &str| !s.is_empty()
+                && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+            let parsed = ret.char_indices()
+                .find(|(_, c)| "+-*/".contains(*c))
+                .and_then(|(idx, op)| {
+                    let (lhs, rhs) = (ret[..idx].trim(), ret[idx + 1..].trim());
+                    if ident(lhs) && ident(rhs) {
+                        // Byte position of the operator in the raw line.
+                        let ret_start = line.find(ret).unwrap_or(0);
+                        Some((op, ret_start + idx))
+                    } else {
+                        None
+                    }
+                });
+            let Some((op, op_pos)) = parsed else { continue };
+            if let Some(hint) = fn_hint {
+                if !current_fn.is_empty() && current_fn != hint
+                    && !(hint == "sum" && current_fn == "add")
+                    && !(hint == "product" && current_fn == "multiply")
+                {
+                    continue;
+                }
+            }
+            if op == desired {
+                right += 1;
+            } else {
+                wrong.push((i, op_pos));
+            }
+        }
+        if wrong.len() == 1 {
+            let (line_no, op_pos) = wrong[0];
+            let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+            let mut bytes = lines[line_no].clone().into_bytes();
+            if op_pos < bytes.len() {
+                bytes[op_pos] = desired as u8;
+                lines[line_no] = String::from_utf8(bytes).ok()?;
+                let mut new_content = lines.join("\n");
+                if content.ends_with('\n') {
+                    new_content.push('\n');
+                }
+                if new_content != content {
+                    return Some(Action::WriteFile { path, content: new_content });
+                }
+            }
+        }
+        if wrong.is_empty() && right > 0 {
+            return Some(Action::Note { text: format!(
+                "code-edit already_satisfied path={path} diff_lines=0 \
+                 (body already returns the stated operation; test node decides)") });
+        }
+    }
+    None
+}
+
 /// Map a free-form clause to a typed local action where the
 /// mapping is unambiguous; `None` means needs-model/typed action.
 pub fn interpret_clause(spec: &GoalSpec, instruction: &str) -> Option<Action> {
     let lower = instruction.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    // Wave 21 typed code nodes first: they embed the whole
+    // objective, which may itself contain write/read verbs.
+    if lower.starts_with("code-test:") {
+        return detect_test_argv(&spec.workspace, instruction)
+            .map(|argv| Action::RunCommand { argv });
+    }
+    if lower.starts_with("code-edit:") {
+        return deterministic_code_repair(spec, instruction);
+    }
+    if has(&["fix ", "repair ", "patch ", "edit "])
+        && !named_code_files(instruction).is_empty()
+    {
+        if let Some(action) = deterministic_code_repair(spec, instruction) {
+            return Some(action);
+        }
+        return None;
+    }
     if has(&["write ", "create ", "save "]) {
         if let Some(path) = find_path_token(instruction) {
             let content = ["with content", "saying", "containing", ":"]
@@ -1608,12 +2238,12 @@ pub fn interpret_clause(spec: &GoalSpec, instruction: &str) -> Option<Action> {
             return Some(Action::MediaInspect { path });
         }
     }
-    if has(&["run tests", "run the tests", "cargo test", "test the"]) {
-        if spec.workspace.join("Cargo.toml").exists() {
-            return Some(Action::RunCommand {
-                argv: vec!["cargo".into(), "test".into()] });
-        }
-        return None;
+    if has(&["run tests", "run the tests", "cargo test", "test the",
+             "test passes", "tests pass", "run test", "pytest", "unittest"]) {
+        // Real detected runner (cargo / python test file /
+        // unittest / node --test); none found = honest None.
+        return detect_test_argv(&spec.workspace, instruction)
+            .map(|argv| Action::RunCommand { argv });
     }
     if has(&["cargo build", "build the project", "compile"]) {
         if spec.workspace.join("Cargo.toml").exists() {
@@ -1687,8 +2317,22 @@ pub fn execute_action(
             }
             // Re-check confinement after mkdir (symlink race guard).
             let full = confined_path(&spec.workspace, path)?;
+            // Wave 21 diff evidence: a write that changes nothing
+            // is not an edit, and completion must not claim it was.
+            let before = std::fs::read_to_string(&full).unwrap_or_default();
+            let changed = before != safe;
+            let diff_lines = {
+                let old: Vec<&str> = before.lines().collect();
+                let new: Vec<&str> = safe.lines().collect();
+                let common = old.iter().zip(new.iter())
+                    .filter(|(a, b)| a == b).count();
+                old.len().max(new.len()).saturating_sub(common)
+            };
             std::fs::write(&full, &safe).map_err(|e| format!("write {path}: {e}"))?;
-            Ok(format!("wrote {path} bytes={} redacted={redacted}", safe.len()))
+            Ok(format!(
+                "wrote {path} bytes={} redacted={redacted} changed={changed} \
+                 diff_lines={diff_lines} before_fp={} after_fp={}",
+                safe.len(), fingerprint(&before), fingerprint(&safe)))
         }
         Action::RunCommand { argv } => run_command(spec, argv),
         Action::HttpGet { url } => http_get_localhost(url),
@@ -1928,6 +2572,132 @@ fn honest_unproven(degraded: &[String], mode: ExecutionMode) -> Vec<String> {
         unproven.push(format!("degraded node {node}: original action did not succeed"));
     }
     unproven
+}
+
+/// Wave 21 completion gate. Completion is an auditable claim:
+/// synthesized criteria (from the objective kind) plus the user's
+/// own criteria, each with the exact evidence that decided it.
+/// A research/verify/report-only run of an execution goal, a
+/// degraded edit, an unchanged write, or a missing test pass all
+/// fail here - the caller downgrades Completed to
+/// VerificationFailed and the monitor records the block.
+fn completion_gate(
+    objective: &str,
+    nodes: &[PlanNode],
+    outputs: &BTreeMap<String, String>,
+    artifacts: &[Artifact],
+    degraded_nodes: &[String],
+    user_criteria: &[String],
+) -> Vec<AcceptanceEvidence> {
+    let mut evidence: Vec<AcceptanceEvidence> = Vec::new();
+    let mut add = |criterion: &str, passed: bool, ev: String| {
+        evidence.push(AcceptanceEvidence {
+            criterion: criterion.to_string(), passed, evidence: ev,
+        });
+    };
+    let subject = outputs.values().cloned().collect::<Vec<_>>().join("\n");
+    add("node_outputs_non_empty", !outputs.is_empty(),
+        format!("nodes_done={}", outputs.len()));
+
+    // Executable evidence: a node that actually did something.
+    // Research/summarize/note/report outputs, replanned markers
+    // and degraded notes never count.
+    let executable: Vec<&str> = nodes.iter()
+        .filter(|n| outputs.contains_key(&n.id))
+        .filter(|n| !n.id.ends_with("-replan-note"))
+        .filter(|n| {
+            let out = &outputs[&n.id];
+            !out.starts_with("replanned after failure")
+                && !out.starts_with("degraded:")
+                && !out.starts_with("GUIDE (not performed)")
+        })
+        .filter(|n| match &n.action {
+            Action::WriteFile { .. } | Action::RunCommand { .. }
+            | Action::Connector { .. } | Action::HttpGet { .. }
+            | Action::MediaInspect { .. } => true,
+            Action::Task { .. } => {
+                let out = &outputs[&n.id];
+                !out.starts_with("files_scanned=")
+                    && !out.starts_with("summary instruction=")
+            }
+            _ => false,
+        })
+        .map(|n| n.id.as_str())
+        .collect();
+
+    let changed_diff = subject.contains("changed=true")
+        && !subject.contains("diff_lines=0 changed")
+        && subject.lines().any(|l| {
+            l.contains("changed=true")
+                && l.split("diff_lines=").nth(1)
+                    .and_then(|v| v.split_whitespace().next())
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .is_some_and(|n| n > 0)
+        });
+    let already_satisfied = subject.contains("already_satisfied");
+    let test_pass = nodes.iter().any(|n| {
+        outputs.get(&n.id).is_some_and(|out| out.starts_with("exit=0"))
+            && (node_is_test_like(n) || n.id.contains("test"))
+    });
+    let artifact_evidence = if artifacts.is_empty() {
+        "artifacts=[]".to_string()
+    } else {
+        format!("artifacts=[{}]", artifacts.iter()
+            .map(|a| format!("{}:{}B", a.path, a.bytes))
+            .collect::<Vec<_>>().join(","))
+    };
+
+    if objective_requires_execution(objective) {
+        add("executable_node_ran", !executable.is_empty(),
+            format!("executable_nodes=[{}]", executable.join(",")));
+    }
+    if is_concrete_code_objective(objective) {
+        add("code_edit_diff", changed_diff || already_satisfied,
+            if changed_diff {
+                "changed=true with diff_lines>0 in node output".into()
+            } else if already_satisfied {
+                "edit already_satisfied; test pass decides".into()
+            } else {
+                "no changed diff recorded (no edit, unchanged write, or degraded edit)".into()
+            });
+        add("code_test_pass", test_pass,
+            if test_pass {
+                "test node output exit=0".into()
+            } else {
+                "no test node produced exit=0".into()
+            });
+        add("artifacts_present", !artifacts.is_empty() || already_satisfied,
+            artifact_evidence.clone());
+    } else if is_code_mutation_objective(objective)
+        || objective_requires_execution(objective)
+    {
+        if is_video_creation_objective(objective) {
+            let video_artifact = artifacts.iter().any(|a| {
+                a.bytes > 0 && [".mp4", ".mov", ".webm", ".mkv"]
+                    .iter().any(|ext| a.path.to_lowercase().ends_with(ext))
+            }) || subject.lines().any(|l| {
+                (l.contains(".mp4") || l.contains(".mov") || l.contains(".webm"))
+                    && (l.contains("bytes=") || l.contains("video_bytes"))
+            });
+            add("video_artifact", video_artifact,
+                format!("{artifact_evidence}; video file evidence required"));
+        } else {
+            add("deliverable_evidence",
+                !artifacts.is_empty() || changed_diff || test_pass,
+                format!("{artifact_evidence} changed_diff={changed_diff} test_pass={test_pass}"));
+        }
+    }
+    if !degraded_nodes.is_empty() && objective_requires_execution(objective) {
+        // A degraded original is compensated only by real
+        // deliverable + (for concrete code) test evidence.
+        let compensated = (!artifacts.is_empty() || already_satisfied)
+            && (!is_concrete_code_objective(objective) || test_pass);
+        add("no_uncompensated_degraded_execution", compensated,
+            format!("degraded=[{}] compensated={compensated}",
+                    degraded_nodes.join(",")));
+    }
+    evidence.extend(verify_acceptance(&subject, user_criteria));
+    evidence
 }
 
 // ---------------------------------------------------------------- checkpoint
@@ -2617,12 +3387,27 @@ fn run_goal_inner(
                             match interpret_clause(spec, instruction) {
                                 Some(Action::WriteFile { path, content }) =>
                                     Some((path, content)),
-                                _ => None,
+                                // Wave 21: after a code-edit task runs,
+                                // re-interpreting it yields
+                                // already-satisfied, not the write.
+                                // Recover the artifact from the node's
+                                // own "wrote <path> ... changed=true"
+                                // output and the file now on disk.
+                                _ => out.strip_prefix("wrote ")
+                                    .and_then(|rest| rest.split_whitespace().next())
+                                    .filter(|_| out.contains("changed=true"))
+                                    .and_then(|path| {
+                                        let full = confined_path(
+                                            &spec.workspace, path).ok()?;
+                                        let content = std::fs::read_to_string(&full).ok()?;
+                                        Some((path.to_string(), content))
+                                    }),
                             },
                         _ => None,
                     };
                     if let Some((path, content)) = &written {
-                        if !guide {
+                        // An unchanged write is not a deliverable.
+                        if !guide && !out.contains("changed=false") {
                             artifacts.retain(|a| &a.path != path);
                             artifacts.push(Artifact {
                                 path: path.clone(),
@@ -2702,22 +3487,34 @@ fn run_goal_inner(
         }
     });
 
-    // Acceptance gate: completion is claimed only if criteria pass
-    // over everything the nodes actually produced, with evidence.
+    // Acceptance gate (wave 21): completion is claimed only if
+    // synthesized + user criteria pass over real evidence. Empty
+    // acceptance can no longer vacuously pass an execution goal.
     let mut acceptance_evidence = Vec::new();
-    if status == RunStatus::Completed && !state.acceptance.is_empty() {
-        let subject = outputs.values().cloned().collect::<Vec<_>>().join("\n");
-        acceptance_evidence = verify_acceptance(&subject, &state.acceptance);
-        let passed = acceptance_evidence.iter().all(|e| e.passed);
+    let mut false_completion_blocked = false;
+    if matches!(status, RunStatus::Completed | RunStatus::Failed
+        | RunStatus::VerificationFailed)
+    {
+        acceptance_evidence = completion_gate(
+            &state.objective, &nodes, &outputs, &artifacts,
+            &degraded_nodes, &state.acceptance);
+        let passed = !acceptance_evidence.is_empty()
+            && acceptance_evidence.iter().all(|e| e.passed);
         push(&mut timeline, "verify", None,
              if passed { "ok" } else { "failed" },
-             format!("acceptance criteria={}", state.acceptance.len()));
-        if !passed {
+             format!("acceptance criteria={} passed={}",
+                     acceptance_evidence.len(),
+                     acceptance_evidence.iter().filter(|e| e.passed).count()));
+        if status == RunStatus::Completed && !passed {
+            false_completion_blocked = true;
             status = RunStatus::VerificationFailed;
             failed.insert("acceptance".into(), acceptance_evidence.iter()
                 .filter(|e| !e.passed)
                 .map(|e| format!("{} ({})", e.criterion, e.evidence))
                 .collect::<Vec<_>>().join("; "));
+            push(&mut timeline, "verify", None, "false_completion_blocked",
+                 "goal would have completed without required evidence; \
+                  downgraded to verification_failed".into());
         }
     }
 
@@ -2750,8 +3547,13 @@ fn run_goal_inner(
         RunStatus::Guided => Some(
             "follow the GUIDE steps yourself, or re-run in do mode to execute them".into()),
         RunStatus::Failed | RunStatus::VerificationFailed => Some(format!(
-            "inspect failed node(s) {} and the timeline, fix the cause, then resume",
-            failed.keys().cloned().collect::<Vec<_>>().join(", "))),
+            "inspect failed node(s) {} and the timeline, fix the cause, then resume{}",
+            failed.keys().cloned().collect::<Vec<_>>().join(", "),
+            if false_completion_blocked {
+                "; completion was blocked for missing evidence - approve \
+                 edit_code/test_code, supply typed edit+test nodes or a \
+                 connected model, or clear the checkpoint and plan a new goal"
+            } else { "" })),
         RunStatus::Completed => None,
     };
 
@@ -2775,8 +3577,18 @@ fn run_goal_inner(
         proven.push(format!("artifacts written: {}",
             artifacts.iter().map(|a| a.path.as_str()).collect::<Vec<_>>().join(",")));
     }
-    if status == RunStatus::Completed {
-        proven.push("acceptance verification passed over real node outputs".into());
+    if status == RunStatus::Completed
+        && !acceptance_evidence.is_empty()
+        && acceptance_evidence.iter().all(|e| e.passed)
+    {
+        proven.push(format!(
+            "acceptance verification passed over real node outputs ({} criteria with evidence)",
+            acceptance_evidence.len()));
+    }
+    if false_completion_blocked {
+        // Explicitly unproven, in the report and the monitor.
+        push(&mut timeline, "report", None, "false_completion_blocked",
+             "no completion claimed: required edit/test/artifact evidence missing".into());
     }
     push(&mut timeline, "report", None, "ok", format!("status={status:?}"));
 
@@ -2794,7 +3606,16 @@ fn run_goal_inner(
         recovered_nodes: recovered,
         timeline,
         proven,
-        unproven: honest_unproven(&degraded_nodes, spec.mode),
+        unproven: {
+            let mut unproven = honest_unproven(&degraded_nodes, spec.mode);
+            if false_completion_blocked {
+                unproven.push(
+                    "goal outcome itself: required edit/test/artifact evidence \
+                     was missing, so completion was blocked (false-completion guard)"
+                        .into());
+            }
+            unproven
+        },
         objective: state.objective.clone(),
         mode: spec.mode,
         priority: state.priority,
@@ -2814,10 +3635,30 @@ fn run_goal_inner(
         next_manual_step,
     };
     remember_run(spec, &report);
+    // Monitor honesty (wave 21): a blocked false completion and
+    // any failed/verification-failed run are recorded as Failed
+    // with a cause, never as ok/observed. Paused/guided states
+    // stay Observed - they claim nothing.
     point(&spec.bug_monitor, EventKind::Orchestration, "agent-core-run",
-          if report.status == RunStatus::Completed { Outcome::Ok } else { Outcome::Observed },
-          None, None,
-          |e| e.detail_int("nodes_done", report.node_outputs.len() as i64));
+          match report.status {
+              RunStatus::Completed => Outcome::Ok,
+              RunStatus::Failed | RunStatus::VerificationFailed => Outcome::Failed,
+              _ => Outcome::Observed,
+          },
+          if false_completion_blocked {
+              Some(Cause::new("AGENT_CORE_FALSE_COMPLETION_BLOCKED"))
+          } else if matches!(report.status,
+              RunStatus::Failed | RunStatus::VerificationFailed) {
+              Some(Cause::new("AGENT_CORE_ACCEPTANCE_GATE_FAILED"))
+          } else {
+              None
+          },
+          None,
+          |e| e.detail_int("nodes_done", report.node_outputs.len() as i64)
+              .detail_int("acceptance_criteria",
+                          report.acceptance_evidence.len() as i64)
+              .detail_int("false_completion_blocked",
+                          i64::from(false_completion_blocked)));
     Ok(report)
 }
 

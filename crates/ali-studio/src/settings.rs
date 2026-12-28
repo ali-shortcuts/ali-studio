@@ -53,6 +53,7 @@ fn default_loudness() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default = "default_format")]
     pub format: String,
@@ -141,9 +142,9 @@ impl Settings {
                 self.format
             )));
         }
-        if self.version > SETTINGS_VERSION {
+        if self.version == 0 || self.version > SETTINGS_VERSION {
             return Err(DriverError::Input(format!(
-                "settings: version {} is newer than supported {SETTINGS_VERSION}",
+                "settings: version {} is not readable by this build (supported: 1..={SETTINGS_VERSION})",
                 self.version
             )));
         }
@@ -165,7 +166,7 @@ impl Settings {
             )));
         }
         for (i, path) in self.recent_projects.iter().enumerate() {
-            if path.trim().is_empty() || path.len() > 4096
+            if path.trim().is_empty() || path.trim() != path || path.len() > 4096
                 || path.chars().any(|c| c.is_control())
             {
                 return Err(DriverError::Input(format!(
@@ -195,6 +196,7 @@ impl Settings {
     /// `input` naming the accepted values; nothing is mutated
     /// on refusal.
     pub fn set_field(&mut self, key: &str, value: &str) -> Result<()> {
+        let value = value.trim();
         let mut next = self.clone();
         match key {
             "language" => next.language = value.into(),
@@ -341,7 +343,7 @@ fn parse_slug_list(value: &str) -> Vec<String> {
 }
 
 fn parse_bool(key: &str, value: &str) -> Result<bool> {
-    match value {
+    match value.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" => Ok(false),
         _ => Err(DriverError::Input(format!(
@@ -355,12 +357,14 @@ fn parse_bool(key: &str, value: &str) -> Result<bool> {
 pub fn settings_path() -> PathBuf {
     if let Ok(p) = std::env::var("ALI_STUDIO_SETTINGS") {
         if !p.trim().is_empty() {
-            return PathBuf::from(p);
+            return PathBuf::from(p.trim());
         }
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    let home = ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(|k| std::env::var_os(k))
         .map(PathBuf::from)
+        .find(|p| !p.as_os_str().is_empty() && !p.to_string_lossy().trim().is_empty())
         .unwrap_or_else(|| PathBuf::from("."));
     home.join(".ali-studio").join("settings.json")
 }
@@ -369,15 +373,39 @@ pub fn settings_path() -> PathBuf {
 /// can label "defaults, no settings file yet". Corrupt/invalid
 /// file refuses `input`; the file is never rewritten on load.
 pub fn load_settings(path: &Path) -> Result<(Settings, bool)> {
-    if !path.is_file() {
-        return Ok((Settings::default(), false));
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return Err(DriverError::Input(format!(
+                "settings: {} exists but is not a file",
+                path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A broken symlink still occupies the path: that is a
+            // broken settings file, not "no settings yet".
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Err(DriverError::Input(format!(
+                    "settings: {} is a broken symlink",
+                    path.display()
+                )));
+            }
+            return Ok((Settings::default(), false));
+        }
+        Err(e) => {
+            return Err(DriverError::Input(format!(
+                "settings: cannot stat {}: {e}",
+                path.display()
+            )));
+        }
     }
     let text = crate::driver_common::read_text_capped(
         path,
         crate::driver_common::CAP_SMALL_JSON,
         "settings",
     )?;
-    let settings: Settings = serde_json::from_str(&text).map_err(|e| {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let settings: Settings = serde_json::from_str(text).map_err(|e| {
         DriverError::Input(format!("settings: {} is not valid JSON: {e}", path.display()))
     })?;
     settings.validate()?;
@@ -398,11 +426,28 @@ pub fn save_settings(path: &Path, settings: &Settings) -> Result<()> {
             })?;
         }
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, settings.to_json() + "\n").map_err(|e| {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = PathBuf::from(format!(
+        "{}.tmp-{}-{nanos}",
+        path.to_string_lossy(),
+        std::process::id()
+    ));
+    let write_tmp = |tmp: &Path| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp)?;
+        f.write_all((settings.to_json() + "\n").as_bytes())
+    };
+    write_tmp(&tmp).map_err(|e| {
         DriverError::Input(format!("settings: cannot write {}: {e}", tmp.display()))
     })?;
     std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
         DriverError::Input(format!(
             "settings: cannot rename {} -> {}: {e}",
             tmp.display(),

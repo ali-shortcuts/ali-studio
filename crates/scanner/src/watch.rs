@@ -692,6 +692,87 @@ fn heartbeat(
     }
 }
 
+/// How one probed address answered, for merging the per-address
+/// results of one check into its single heartbeat (schema
+/// unchanged). Rank order for the representative failure: an HTTP
+/// answer (even a failing one) is the most concrete evidence,
+/// filtered/timeout dominates a refused/closed answer (the
+/// filtered path may still hide a listener, so reporting plain
+/// closed would overclaim), and a success on any address wins
+/// outright over every failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AddrOutcome {
+    Closed,
+    Filtered,
+    Answered,
+    Up,
+}
+
+fn connect_outcome(err: &std::io::Error) -> AddrOutcome {
+    if unified_core::net::classify_io_error(err)
+        == unified_core::net::NetErrorClass::Refused
+    {
+        AddrOutcome::Closed
+    } else {
+        AddrOutcome::Filtered
+    }
+}
+
+/// Merge per-address heartbeats into one. The first up address
+/// wins; otherwise every probed address is named in `detail`
+/// (highest-ranked failure first, so filtered/timeout is never
+/// hidden behind a closed answer) and the representative
+/// status comes from the highest-ranked failure. A
+/// single-address result is returned exactly as probed.
+fn merge_addr_heartbeats(
+    target: &UptimeTarget,
+    now: i64,
+    started: Instant,
+    attempts: u32,
+    mut results: Vec<(std::net::SocketAddr, Heartbeat, AddrOutcome)>,
+) -> Heartbeat {
+    if results.is_empty() {
+        return heartbeat(target, now, false, started, None, "dns: no addresses".into(), attempts);
+    }
+    if results.len() == 1 {
+        return results.into_iter().next().unwrap().1;
+    }
+    if let Some((_, up, _)) = results.iter().find(|(_, hb, _)| hb.up) {
+        let mut up = up.clone();
+        up.latency_ms = started.elapsed().as_millis();
+        return up;
+    }
+    // Stable sort: highest outcome rank first, resolved order
+    // kept inside one rank.
+    results.sort_by(|a, b| b.2.cmp(&a.2));
+    let status = results.iter().find_map(|(_, hb, _)| hb.status);
+    let detail = results
+        .iter()
+        .map(|(addr, hb, _)| format!("{addr}: {}", hb.detail))
+        .collect::<Vec<_>>()
+        .join("; ");
+    heartbeat(target, now, false, started, status, detail, attempts)
+}
+
+/// Resolve `host:port` to the bounded, deduplicated address list
+/// a check probes (never only the first address: `localhost`
+/// commonly resolves ::1 first while the service listens only
+/// on 127.0.0.1, and first-address-only checks reported it down).
+fn resolve_watch_addrs(
+    host: &str,
+    port: u16,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    let addrs: Vec<std::net::SocketAddr> =
+        std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
+            .map_err(|e| format!("dns {host}: {e}"))?
+            .collect();
+    let bounded = crate::bounded_addresses(&addrs);
+    if bounded.is_empty() {
+        return Err(format!("dns {host}: no addresses"));
+    }
+    Ok(bounded)
+}
+
 fn check_http_once(
     target: &UptimeTarget,
     host: &str,
@@ -703,20 +784,69 @@ fn check_http_once(
     attempts: u32,
 ) -> Heartbeat {
     let started = Instant::now();
-    let fail = |detail: String, status: Option<u16>| {
-        heartbeat(target, now, false, started, status, detail, attempts)
+    let addrs = match resolve_watch_addrs(host, port) {
+        Ok(addrs) => addrs,
+        Err(detail) => return heartbeat(target, now, false, started, None, detail, attempts),
     };
-    let addr = match std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
-        Ok(mut addrs) => match addrs.next() {
-            Some(a) => a,
-            None => return fail(format!("dns {host}: no addresses"), None),
-        },
-        Err(e) => return fail(format!("dns {host}: {e}"), None),
+    check_http_on_addresses(
+        target, &addrs, host, port, path, expected_statuses, keyword, now, attempts, started,
+    )
+}
+
+/// Probe every address in `addrs` (already bounded) until one
+/// answers up; that first up answer wins. All addresses are
+/// probed when none is up, so the merged failure is honest
+/// about filtered/timeout versus closed per address.
+#[allow(clippy::too_many_arguments)]
+fn check_http_on_addresses(
+    target: &UptimeTarget,
+    addrs: &[std::net::SocketAddr],
+    host: &str,
+    port: u16,
+    path: &str,
+    expected_statuses: &[u16],
+    keyword: Option<&str>,
+    now: i64,
+    attempts: u32,
+    started: Instant,
+) -> Heartbeat {
+    let mut results = Vec::with_capacity(addrs.len());
+    for &addr in addrs {
+        let (hb, outcome) = check_http_on_address(
+            target, addr, host, port, path, expected_statuses, keyword, now, attempts, started,
+        );
+        let up = hb.up;
+        results.push((addr, hb, outcome));
+        if up {
+            break;
+        }
+    }
+    merge_addr_heartbeats(target, now, started, attempts, results)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_http_on_address(
+    target: &UptimeTarget,
+    addr: std::net::SocketAddr,
+    host: &str,
+    port: u16,
+    path: &str,
+    expected_statuses: &[u16],
+    keyword: Option<&str>,
+    now: i64,
+    attempts: u32,
+    started: Instant,
+) -> (Heartbeat, AddrOutcome) {
+    let fail = |detail: String, status: Option<u16>, outcome: AddrOutcome| {
+        (heartbeat(target, now, false, started, status, detail, attempts), outcome)
     };
     let timeout = target.timeout();
     let mut stream = match unified_core::net::connect_timeout(&addr, timeout) {
         Ok(s) => s,
-        Err(e) => return fail(format!("connect {addr}: {e}"), None),
+        Err(e) => {
+            let outcome = connect_outcome(&e);
+            return fail(format!("connect {addr}: {e}"), None, outcome);
+        }
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -725,7 +855,7 @@ fn check_http_once(
         "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: unified-scanner-watch/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
     if let Err(e) = stream.write_all(request.as_bytes()) {
-        return fail(format!("send request: {e}"), None);
+        return fail(format!("send request: {e}"), None, AddrOutcome::Answered);
     }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -739,24 +869,37 @@ fn check_http_once(
                     break;
                 }
             }
-            Err(e) if buf.is_empty() => return fail(format!("read response: {e}"), None),
+            Err(e) if buf.is_empty() => {
+                return fail(format!("read response: {e}"), None, AddrOutcome::Answered)
+            }
             Err(_) => break,
         }
     }
     if buf.is_empty() {
-        return fail("empty response".into(), None);
+        return fail("empty response".into(), None, AddrOutcome::Answered);
     }
     let raw = String::from_utf8_lossy(&buf).into_owned();
     if !raw.to_ascii_lowercase().starts_with("http/") {
-        return fail("response is not HTTP".into(), None);
+        return fail("response is not HTTP".into(), None, AddrOutcome::Answered);
     }
-    let status: Option<u16> = raw
+    // Interim 1xx blocks (103 Early Hints, except 101) are not
+    // the final response: judge status/keyword on the final block,
+    // and an interim-only reply is a failure with no status.
+    let (final_raw, interim_only) = crate::checks::skip_interim_blocks_str(&raw);
+    if let Some(code) = interim_only {
+        return fail(
+            format!("only interim HTTP {code} response received; no final response"),
+            None,
+            AddrOutcome::Answered,
+        );
+    }
+    let status: Option<u16> = final_raw
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok());
     let Some(status) = status else {
-        return fail("unparseable HTTP status line".into(), None);
+        return fail("unparseable HTTP status line".into(), None, AddrOutcome::Answered);
     };
     let status_ok = if expected_statuses.is_empty() {
         (200..=399).contains(&status)
@@ -764,45 +907,82 @@ fn check_http_once(
         expected_statuses.contains(&status)
     };
     if !status_ok {
-        return fail(format!("unexpected HTTP status {status}"), Some(status));
+        return fail(
+            format!("unexpected HTTP status {status}"),
+            Some(status),
+            AddrOutcome::Answered,
+        );
     }
     if let Some(keyword) = keyword {
         // Search the body only (after the header block), so a keyword
         // that merely appears in a header does not count as content.
-        let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        let body = final_raw
+            .split_once("\r\n\r\n")
+            .or_else(|| final_raw.split_once("\n\n"))
+            .map(|(_, b)| b)
+            .unwrap_or("");
         if !body.contains(keyword) {
-            return fail("keyword missing from response body".into(), Some(status));
+            return fail(
+                "keyword missing from response body".into(),
+                Some(status),
+                AddrOutcome::Answered,
+            );
         }
     }
-    heartbeat(target, now, true, started, Some(status), format!("HTTP {status}"), attempts)
+    (
+        heartbeat(target, now, true, started, Some(status), format!("HTTP {status}"), attempts),
+        AddrOutcome::Up,
+    )
 }
 
 fn check_tcp_once(target: &UptimeTarget, host: &str, port: u16, now: i64, attempts: u32) -> Heartbeat {
     let started = Instant::now();
-    let addr = match std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
-        Ok(mut addrs) => match addrs.next() {
-            Some(a) => a,
-            None => {
-                return heartbeat(
-                    target, now, false, started, None,
-                    format!("dns {host}: no addresses"), attempts,
+    let addrs = match resolve_watch_addrs(host, port) {
+        Ok(addrs) => addrs,
+        Err(detail) => return heartbeat(target, now, false, started, None, detail, attempts),
+    };
+    check_tcp_on_addresses(target, &addrs, now, attempts, started)
+}
+
+/// TCP connect on every address in `addrs` (already bounded)
+/// until one opens; that first open wins. All addresses are
+/// probed when none opens, so filtered/timeout on one address
+/// is never hidden behind a refused answer from another.
+fn check_tcp_on_addresses(
+    target: &UptimeTarget,
+    addrs: &[std::net::SocketAddr],
+    now: i64,
+    attempts: u32,
+    started: Instant,
+) -> Heartbeat {
+    let mut results = Vec::with_capacity(addrs.len());
+    for &addr in addrs {
+        let (hb, outcome) = match unified_core::net::connect_timeout(&addr, target.timeout()) {
+            Ok(_) => (
+                heartbeat(
+                    target, now, true, started, None,
+                    format!("tcp {addr} open"), attempts,
+                ),
+                AddrOutcome::Up,
+            ),
+            Err(e) => {
+                let outcome = connect_outcome(&e);
+                (
+                    heartbeat(
+                        target, now, false, started, None,
+                        format!("connect {addr}: {e}"), attempts,
+                    ),
+                    outcome,
                 )
             }
-        },
-        Err(e) => {
-            return heartbeat(target, now, false, started, None, format!("dns {host}: {e}"), attempts)
+        };
+        let up = hb.up;
+        results.push((addr, hb, outcome));
+        if up {
+            break;
         }
-    };
-    match unified_core::net::connect_timeout(&addr, target.timeout()) {
-        Ok(_) => heartbeat(
-            target, now, true, started, None,
-            format!("tcp {addr} open"), attempts,
-        ),
-        Err(e) => heartbeat(
-            target, now, false, started, None,
-            format!("connect {addr}: {e}"), attempts,
-        ),
     }
+    merge_addr_heartbeats(target, now, started, attempts, results)
 }
 
 fn check_dns_once(
@@ -1667,7 +1847,7 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0]["operation"], "uptime_watch");
         assert_eq!(events[0]["cause"]["code"], "SCANNER_UPTIME_DOWN");
-        assert_eq!(events[0]["next_step"]["fa"], events[0]["next_step"]["en"], "next step English-only");
+        assert!(events[0]["next_step"]["fa"].is_null() || events[0]["next_step"]["fa"] == events[0]["next_step"]["en"], "next step English-only");
         // Cert alert particle via observe + record.
         let alerts = engine.observe_cert(snapshot(2, "AA"), NOW);
         record_alerts(Some(&monitor), &alerts);
@@ -1741,6 +1921,68 @@ mod tests {
         let mut engine = WatchEngine::new();
         let report = engine.run_uptime(&many, NOW, None);
         assert!(report.heartbeats.is_empty() && report.invalid.len() == 1);
+    }
+
+    #[test]
+    fn http_and_tcp_checks_probe_every_address_not_only_first() {
+        // Service listens only on IPv4 loopback; the address list
+        // puts ::1 first (as `localhost` commonly resolves).
+        // First-address-only checks reported this live service down.
+        let port = spawn_http_server("service ok", "200 OK");
+        let addrs: Vec<std::net::SocketAddr> = vec![
+            format!("[::1]:{port}").parse().unwrap(),
+            format!("127.0.0.1:{port}").parse().unwrap(),
+        ];
+        let target = UptimeTarget::http("site", "localhost", port, "/", Some("service ok"));
+        let hb = check_http_on_addresses(
+            &target, &addrs, "localhost", port, "/", &[], Some("service ok"),
+            NOW, 1, Instant::now(),
+        );
+        assert!(hb.up, "{hb:?}");
+        assert_eq!(hb.status, Some(200));
+        let target = UptimeTarget::tcp("tcp", "localhost", port);
+        let hb = check_tcp_on_addresses(&target, &addrs, NOW, 1, Instant::now());
+        assert!(hb.up, "{hb:?}");
+        assert!(hb.detail.contains("127.0.0.1"), "{hb:?}");
+        // Public path: `localhost` itself, whichever order the
+        // resolver returns, must find the IPv4-only service.
+        let target = UptimeTarget::tcp("tcp", "localhost", port);
+        let hb = run_check(&target, NOW).unwrap();
+        assert!(hb.up, "{hb:?}");
+    }
+
+    #[test]
+    fn merged_failure_names_every_address_filtered_first() {
+        let target = UptimeTarget::tcp("tcp", "localhost", 9);
+        let mk = |addr: &str, detail: &str, outcome: AddrOutcome| {
+            (
+                addr.parse::<std::net::SocketAddr>().unwrap(),
+                heartbeat(&target, NOW, false, Instant::now(), None, detail.into(), 1),
+                outcome,
+            )
+        };
+        // Closed first in resolved order, filtered second: the
+        // merged detail must lead with the filtered address, not
+        // read as plain closed.
+        let hb = merge_addr_heartbeats(
+            &target, NOW, Instant::now(), 1,
+            vec![
+                mk("127.0.0.1:9", "connect 127.0.0.1:9: connection refused", AddrOutcome::Closed),
+                mk("[::1]:9", "connect [::1]:9: timed out", AddrOutcome::Filtered),
+            ],
+        );
+        assert!(!hb.up);
+        assert!(hb.detail.starts_with("[::1]:9:"), "{hb:?}");
+        assert!(hb.detail.contains("127.0.0.1:9:"), "{hb:?}");
+        // An HTTP answer outranks filtered and keeps its status.
+        let mut answered = mk("127.0.0.1:9", "unexpected HTTP status 500", AddrOutcome::Answered);
+        answered.1.status = Some(500);
+        let hb = merge_addr_heartbeats(
+            &target, NOW, Instant::now(), 1,
+            vec![mk("[::1]:9", "connect [::1]:9: timed out", AddrOutcome::Filtered), answered],
+        );
+        assert!(!hb.up && hb.status == Some(500), "{hb:?}");
+        assert!(hb.detail.contains("timed out"), "{hb:?}");
     }
 
     /// Live proof (ignored by default): localhost HTTP/TCP/DNS plus,

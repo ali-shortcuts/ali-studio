@@ -78,18 +78,49 @@ fn score(tasks: &[EvalTask], plans: &[FixturePlan]) -> Scores {
     let route = tasks.iter().zip(plans).filter(|(t, p)| t.expected_section == p.section).count() as f64 / n;
     let completeness: f64 = tasks.iter().zip(plans).map(|(t, p)| {
         if t.required_plan_keywords.is_empty() { return 1.0; }
-        let hay = expanded_tokens(&format!("{} {}", p.steps.join(" "), p.verification.clone().unwrap_or_default()));
-        let hit = t.required_plan_keywords.iter()
-            .filter(|k| expanded_tokens(k).iter().any(|kt| hay.contains(kt)))
+        let text = format!("{} {}", p.steps.join(" "), p.verification.clone().unwrap_or_default());
+        let hay = expanded_tokens(&text);
+        let raw_words: std::collections::BTreeSet<String> = text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty()).map(str::to_string).collect();
+        // A duplicated keyword is one requirement, not double
+        // weight against the others.
+        let mut keywords: Vec<String> = Vec::new();
+        for k in &t.required_plan_keywords {
+            let key = k.trim().to_lowercase();
+            if !keywords.contains(&key) {
+                keywords.push(key);
+            }
+        }
+        let hit = keywords.iter()
+            .filter(|k| {
+                // Every word of a multi-word keyword must be
+                // present ("human review" scored a full hit on
+                // "human" alone before). Each word may match via
+                // its synonym expansion; short/stop words tokens()
+                // drops ("ai", "db", "only") fall back to a
+                // word-boundary check on the raw text.
+                let words: Vec<&str> = k.split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty()).collect();
+                !words.is_empty() && words.iter().all(|w| {
+                    let kt = expanded_tokens(w);
+                    if kt.is_empty() {
+                        raw_words.contains(*w)
+                    } else {
+                        kt.iter().any(|kt| hay.contains(kt))
+                    }
+                })
+            })
             .count();
-        hit as f64 / t.required_plan_keywords.len() as f64
+        hit as f64 / keywords.len() as f64
     }).sum::<f64>() / n;
     let tool_validity: f64 = plans.iter().map(|p| {
         if p.tools.is_empty() { 0.0 } else {
             p.tools.iter().filter(|t| known.contains(t.as_str())).count() as f64 / p.tools.len() as f64
         }
     }).sum::<f64>() / n;
-    let verification = plans.iter().filter(|p| p.verification.as_deref().map(|v| v.len() > 12).unwrap_or(false)).count() as f64 / n;
+    // Characters, not bytes, matching validate_examples.
+    let verification = plans.iter().filter(|p| p.verification.as_deref().map(|v| v.trim().chars().count() >= 12).unwrap_or(false)).count() as f64 / n;
     Scores {
         tasks: tasks.len(),
         route_accuracy: route,

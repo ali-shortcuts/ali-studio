@@ -139,11 +139,15 @@ pub fn qc_audio(a: &PcmAudio) -> QcReport {
     let crest = audio_crest_factor_db(a);
     b.pass_warn("audio.crest-factor-sane", (2.0..=30.0).contains(&crest),
         format!("crest factor {crest:.1} dB"));
-    let silence_secs: f64 = a.silence_ranges(-50.0, 0.05).iter().map(|(s, e)| e - s).sum();
+    let ranges = if a.sample_rate == 0 {
+        Vec::new()
+    } else {
+        a.silence_ranges(-50.0, 0.05)
+    };
+    let silence_secs: f64 = ranges.iter().map(|(s, e)| e - s).sum();
     let ratio = if a.duration_secs() > 0.0 { silence_secs / a.duration_secs() } else { 1.0 };
     b.pass_warn("audio.silence-ratio", ratio < 0.6,
         format!("{:.0}% silence below -50 dBFS", ratio * 100.0));
-    let ranges = a.silence_ranges(-50.0, 0.05);
     let leading = ranges.first().filter(|(s, _)| *s < 0.01).map(|(_, e)| *e).unwrap_or(0.0);
     let trailing = ranges.last()
         .filter(|(_, e)| *e > a.duration_secs() - 0.01)
@@ -175,15 +179,33 @@ pub fn qc_image(img: &RgbImage) -> QcReport {
     let mut b = Builder::new("image");
     b.pass_fail("image.dimensions-positive", img.width > 0 && img.height > 0,
         format!("{}x{}", img.width, img.height));
-    b.pass_fail("image.pixel-buffer-exact",
-        img.pixels.len() == (img.width * img.height * 3) as usize,
-        format!("{} pixel bytes", img.pixels.len()));
+    // u64 math: width*height*3 overflows u32 for huge declared
+    // dimensions, and a truncated buffer must be reported by this
+    // check instead of panicking in the pixel-derived checks below.
+    let expected = img.width as u64 * img.height as u64 * 3;
+    let buffer_exact = img.pixels.len() as u64 == expected;
+    b.pass_fail("image.pixel-buffer-exact", buffer_exact,
+        format!("{} pixel bytes, expected {expected}", img.pixels.len()));
     b.pass_warn("image.even-dimensions", img.width % 2 == 0 && img.height % 2 == 0,
         "even dimensions required for yuv420p video");
     let aspect = if img.height > 0 { img.width as f64 / img.height as f64 } else { 0.0 };
     let known = [16.0 / 9.0, 9.0 / 16.0, 1.0, 4.0 / 5.0, 4.0 / 3.0, 3.0 / 4.0]
         .iter().any(|k| (aspect - k).abs() < 0.02);
     b.pass_warn("image.aspect-known", known, format!("aspect {aspect:.3}"));
+    if !buffer_exact || img.width == 0 || img.height == 0 {
+        // Pixel-derived checks cannot run on a malformed buffer;
+        // emit them (warn/fail with the reason) so the report keeps
+        // all 12 catalogue ids instead of panicking out of bounds.
+        let why = "pixel buffer malformed; check not run";
+        b.add("image.not-blank", QcStatus::Fail, why);
+        for id in ["image.mean-luma-in-range", "image.contrast-present",
+                   "image.black-ratio", "image.white-ratio",
+                   "image.edge-density", "image.dominant-share",
+                   "image.caption-band-readable"] {
+            b.add(id, QcStatus::Warn, why);
+        }
+        return b.finish();
+    }
     let hist = image_luma_histogram(img);
     let total = hist.iter().sum::<u64>().max(1) as f64;
     let mean: f64 = hist.iter().enumerate().map(|(i, n)| i as f64 * *n as f64).sum::<f64>() / total;

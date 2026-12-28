@@ -79,33 +79,60 @@ impl Recurrence {
         match *self {
             Recurrence::Once { at_unix } => (at_unix >= from).then_some(at_unix),
             Recurrence::Interval { start_unix, interval_secs } => {
-                let step = interval_secs.max(min_interval).max(60);
+                // i128 throughout: extreme start/from values from a
+                // tampered state must not overflow-panic the slot
+                // math (debug) or wrap to a bogus past slot (release).
+                let step = i128::from(interval_secs.max(min_interval).max(60));
                 if from <= start_unix {
                     Some(start_unix)
                 } else {
-                    let k = (from - start_unix + step - 1) / step;
-                    start_unix.checked_add(k.checked_mul(step)?)
+                    let k = (i128::from(from) - i128::from(start_unix) + step - 1) / step;
+                    i64::try_from(i128::from(start_unix) + k * step).ok()
                 }
             }
             Recurrence::Daily { start_unix, minute_of_day_utc } => {
-                let base = from.max(start_unix);
-                let day = base.div_euclid(DAY) * DAY;
-                let slot = day + minute_of_day_utc.min(1439) as i64 * 60;
-                let slot = if slot >= base { slot } else { slot + DAY };
+                let base = i128::from(from.max(start_unix));
+                let day = base.div_euclid(i128::from(DAY)) * i128::from(DAY);
+                let slot = day + i128::from(minute_of_day_utc.min(1439)) * 60;
+                let slot = if slot >= base { slot } else { slot + i128::from(DAY) };
                 // A daily send respects the hourly floor trivially.
-                Some(slot.max(start_unix))
+                i64::try_from(slot.max(i128::from(start_unix))).ok()
             }
             Recurrence::Weekly { start_unix, weekday_utc, minute_of_day_utc } => {
-                let base = from.max(start_unix);
-                let day = base.div_euclid(DAY) * DAY;
+                let base = i128::from(from.max(start_unix));
+                let day = base.div_euclid(i128::from(DAY)) * i128::from(DAY);
                 // 1970-01-01 was a Thursday (weekday 4 with Sunday=0).
-                let current_wd = ((day / DAY) + 4).rem_euclid(7);
-                let delta_days = (weekday_utc.min(6) as i64 - current_wd).rem_euclid(7);
-                let slot = day + delta_days * DAY + minute_of_day_utc.min(1439) as i64 * 60;
-                let slot = if slot >= base { slot } else { slot + 7 * DAY };
-                Some(slot)
+                let current_wd = ((day / i128::from(DAY)) + 4).rem_euclid(7);
+                let delta_days =
+                    (i128::from(weekday_utc.min(6)) - current_wd).rem_euclid(7);
+                let slot = day + delta_days * i128::from(DAY)
+                    + i128::from(minute_of_day_utc.min(1439)) * 60;
+                let slot = if slot >= base { slot } else { slot + 7 * i128::from(DAY) };
+                i64::try_from(slot).ok()
             }
         }
+    }
+    /// Latest slot in `[from, now]`, computed arithmetically.
+    /// Walking slot-by-slot with a step cap silently killed
+    /// short-interval rules after a long offline gap: the walk
+    /// stopped thousands of slots before the fresh one, so the
+    /// fresh slot was never proposed (or stale slots trickled out
+    /// one per call as catch-ups).
+    fn latest_slot(&self, from: i64, now: i64, min_interval: i64) -> Option<i64> {
+        let first = self.next_slot(from, min_interval)?;
+        if first > now {
+            return None;
+        }
+        let period: i128 = match *self {
+            Recurrence::Once { .. } => return Some(first),
+            Recurrence::Interval { interval_secs, .. } => {
+                i128::from(interval_secs.max(min_interval).max(60))
+            }
+            Recurrence::Daily { .. } => i128::from(DAY),
+            Recurrence::Weekly { .. } => i128::from(7 * DAY),
+        };
+        let steps = (i128::from(now) - i128::from(first)) / period;
+        i64::try_from(i128::from(first) + steps * period).ok()
     }
 }
 
@@ -137,20 +164,7 @@ impl ScheduleRule {
         if self.chat_id == 0 {
             return Err("schedule rule chat_id must not be 0".into());
         }
-        match &self.action {
-            ScheduledAction::Announcement { text } => {
-                if text.trim().is_empty() || text.chars().count() > 4096 {
-                    return Err("announcement text must be 1..=4096 characters".into());
-                }
-                if redact_tokens(text) != *text {
-                    return Err("announcement text must not contain a bot token".into());
-                }
-            }
-            ScheduledAction::PinMessage { message_id } if *message_id <= 0 => {
-                return Err("pin message_id must be positive".into());
-            }
-            _ => {}
-        }
+        validate_action(&self.action)?;
         match self.recurrence {
             Recurrence::Interval { interval_secs, .. } if interval_secs < 60 => {
                 return Err("interval must be at least 60 seconds".into());
@@ -173,6 +187,24 @@ impl ScheduleRule {
     fn min_interval(&self) -> i64 {
         if self.action.is_send() { MIN_SEND_INTERVAL_SECS } else { 60 }
     }
+}
+
+fn validate_action(action: &ScheduledAction) -> Result<(), String> {
+    match action {
+        ScheduledAction::Announcement { text } => {
+            if text.trim().is_empty() || text.chars().count() > 4096 {
+                return Err("announcement text must be 1..=4096 characters".into());
+            }
+            if redact_tokens(text) != *text {
+                return Err("announcement text must not contain a bot token".into());
+            }
+        }
+        ScheduledAction::PinMessage { message_id } if *message_id <= 0 => {
+            return Err("pin message_id must be positive".into());
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +243,49 @@ pub struct Occurrence {
     pub outcome_code: Option<String>,
     #[serde(default)]
     pub attempts: u32,
+}
+
+/// Consistency checks for an occurrence loaded from saved state.
+/// The deterministic id must match its parts, the action must pass
+/// the same validation as a rule's, and a status that implies a
+/// human decision (or an execution) must carry that record —
+/// otherwise a hand-edited state file could send without approval.
+fn validate_occurrence(occ: &Occurrence) -> Result<(), String> {
+    if occ.rule_id.trim().is_empty() || occ.rule_id.len() > 64 {
+        return Err("occurrence rule_id must be 1..=64 characters".into());
+    }
+    if occ.id != format!("{}@{}", occ.rule_id, occ.scheduled_at_unix) {
+        return Err(format!("occurrence id {} does not match its rule/slot", occ.id));
+    }
+    if occ.chat_id == 0 {
+        return Err("occurrence chat_id must not be 0".into());
+    }
+    validate_action(&occ.action)?;
+    let decided = occ.decided_at_unix.is_some();
+    if decided
+        && occ.decided_by.as_deref().map(|b| b.trim().is_empty() || b.chars().count() > 128).unwrap_or(true)
+    {
+        return Err(format!(
+            "occurrence {} has a decision time but no named decider",
+            occ.id
+        ));
+    }
+    let consistent = match occ.status {
+        OccurrenceStatus::PendingApproval => !decided && occ.executed_at_unix.is_none(),
+        OccurrenceStatus::Approved | OccurrenceStatus::Rejected | OccurrenceStatus::Failed => {
+            decided && occ.executed_at_unix.is_none()
+        }
+        OccurrenceStatus::Executed => decided && occ.executed_at_unix.is_some(),
+        // Expired: approval TTL (decided) or stale proposal (not).
+        OccurrenceStatus::Expired => occ.executed_at_unix.is_none(),
+    };
+    if !consistent {
+        return Err(format!(
+            "occurrence {} status does not match its decision/execution record",
+            occ.id
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,18 +353,27 @@ impl Schedule {
         ScheduleState { rules: self.rules.clone(), occurrences: self.occurrences.clone() }
     }
     pub fn import_state(state: ScheduleState) -> Result<Schedule, String> {
+        // Fail closed on a tampered/corrupt state file: execute()
+        // trusts an occurrence's status, so an imported "approved"
+        // occurrence with no recorded human decision, a
+        // token-bearing announcement, a mismatched deterministic
+        // id, or duplicate ids must never load. Silently truncating
+        // rules past the cap would lose owner rules without a word.
+        if state.rules.len() > MAX_RULES {
+            return Err("too many schedule rules in saved state".into());
+        }
         let mut schedule = Schedule::new();
-        for rule in state.rules.into_iter().take(MAX_RULES) {
+        for rule in state.rules {
             schedule.add_rule(rule)?;
         }
-        // Dedup occurrences by deterministic id on load (tampered or
-        // double-written state can never double-execute).
         let mut seen = std::collections::HashSet::new();
-        schedule.occurrences = state
-            .occurrences
-            .into_iter()
-            .filter(|o| seen.insert(o.id.clone()))
-            .collect();
+        for occ in state.occurrences {
+            validate_occurrence(&occ)?;
+            if !seen.insert(occ.id.clone()) {
+                return Err(format!("duplicate occurrence {} in saved state", occ.id));
+            }
+            schedule.occurrences.push(occ);
+        }
         schedule.prune_occurrences();
         Ok(schedule)
     }
@@ -323,13 +407,16 @@ impl Schedule {
     pub fn propose_due(&mut self, now_unix: i64) -> Vec<Occurrence> {
         for occ in self.occurrences.iter_mut() {
             if occ.status == OccurrenceStatus::Approved
-                && occ.decided_at_unix.map(|d| now_unix > d + APPROVAL_TTL_SECS).unwrap_or(false)
+                && occ
+                    .decided_at_unix
+                    .map(|d| now_unix > d.saturating_add(APPROVAL_TTL_SECS))
+                    .unwrap_or(false)
             {
                 occ.status = OccurrenceStatus::Expired;
                 occ.outcome_code = Some("approval_expired".into());
             }
             if occ.status == OccurrenceStatus::PendingApproval
-                && now_unix > occ.scheduled_at_unix + 7 * DAY
+                && now_unix > occ.scheduled_at_unix.saturating_add(7 * DAY)
             {
                 occ.status = OccurrenceStatus::Expired;
                 occ.outcome_code = Some("proposal_stale".into());
@@ -345,27 +432,22 @@ impl Schedule {
             if rule.max_occurrences > 0 && proposed_count >= rule.max_occurrences {
                 continue;
             }
-            // Latest slot at or before now: walk from the last
-            // proposed slot (or start) forward, bounded.
+            // Latest slot at or before now, after the last proposed
+            // slot (or from the rule start), computed arithmetically
+            // so a long offline gap cannot strand the rule.
             let last_proposed = self
                 .occurrences
                 .iter()
                 .filter(|o| o.rule_id == rule.id)
                 .map(|o| o.scheduled_at_unix)
                 .max();
-            let from = last_proposed.map(|t| t + 1).unwrap_or_else(|| rule.recurrence.start());
-            let mut slot = rule.recurrence.next_slot(from, rule.min_interval());
-            let mut latest_due: Option<i64> = None;
-            let mut steps = 0;
-            while let Some(t) = slot {
-                if t > now_unix || steps > 10_000 {
-                    break;
-                }
-                latest_due = Some(t);
-                steps += 1;
-                slot = rule.recurrence.next_slot(t + 1, rule.min_interval());
-            }
-            let Some(due) = latest_due else { continue };
+            let from = last_proposed
+                .map(|t| t.saturating_add(1))
+                .unwrap_or_else(|| rule.recurrence.start());
+            let Some(due) = rule.recurrence.latest_slot(from, now_unix, rule.min_interval())
+            else {
+                continue;
+            };
             if rule.expires_at_unix > 0 && due > rule.expires_at_unix {
                 continue;
             }
@@ -378,7 +460,7 @@ impl Schedule {
                 Recurrence::Once { .. } => 7 * DAY,
                 _ => DAY,
             };
-            if now_unix - due > fresh_window && !rule.catch_up_once {
+            if now_unix.saturating_sub(due) > fresh_window && !rule.catch_up_once {
                 continue;
             }
             let id = format!("{}@{}", rule.id, due);
@@ -408,8 +490,19 @@ impl Schedule {
 
     /// Human approval of one exact occurrence.
     pub fn approve(&mut self, occurrence_id: &str, approved_by: &str, now_unix: i64) -> bool {
+        if approved_by.trim().is_empty() || approved_by.chars().count() > 128 {
+            return false;
+        }
         match self.occurrences.iter_mut().find(|o| o.id == occurrence_id) {
             Some(occ) if occ.status == OccurrenceStatus::PendingApproval => {
+                // A proposal that went stale without a propose_due
+                // sweep in between must not be resurrectable by a
+                // late approval; expire it exactly as the sweep does.
+                if now_unix > occ.scheduled_at_unix.saturating_add(7 * DAY) {
+                    occ.status = OccurrenceStatus::Expired;
+                    occ.outcome_code = Some("proposal_stale".into());
+                    return false;
+                }
                 occ.status = OccurrenceStatus::Approved;
                 occ.decided_by = Some(redact_tokens(approved_by));
                 occ.decided_at_unix = Some(now_unix);
@@ -419,6 +512,9 @@ impl Schedule {
         }
     }
     pub fn reject(&mut self, occurrence_id: &str, rejected_by: &str, now_unix: i64) -> bool {
+        if rejected_by.trim().is_empty() || rejected_by.chars().count() > 128 {
+            return false;
+        }
         match self.occurrences.iter_mut().find(|o| o.id == occurrence_id) {
             Some(occ) if occ.status == OccurrenceStatus::PendingApproval => {
                 occ.status = OccurrenceStatus::Rejected;
@@ -456,14 +552,23 @@ impl Schedule {
             }
             _ => return ExecuteOutcome::Refused { code: "not_executable" },
         }
-        if occ.decided_at_unix.map(|d| now_unix > d + APPROVAL_TTL_SECS).unwrap_or(true) {
+        if now_unix < occ.scheduled_at_unix {
+            // Approved early (or imported/clock-skewed): a slot must
+            // never execute before its scheduled time.
+            return ExecuteOutcome::Refused { code: "not_due_yet" };
+        }
+        if occ
+            .decided_at_unix
+            .map(|d| now_unix > d.saturating_add(APPROVAL_TTL_SECS))
+            .unwrap_or(true)
+        {
             self.occurrences[index].status = OccurrenceStatus::Expired;
             self.occurrences[index].outcome_code = Some("approval_expired".into());
             return ExecuteOutcome::Refused { code: "approval_expired" };
         }
         if occ.action.is_send() {
-            if let Err(wait_ms) = self.limiter.check(occ.chat_id, now_unix * 1_000) {
-                let retry_at = now_unix + (wait_ms + 999) / 1_000;
+            if let Err(wait_ms) = self.limiter.check(occ.chat_id, now_unix.saturating_mul(1_000)) {
+                let retry_at = now_unix.saturating_add((wait_ms + 999) / 1_000);
                 self.occurrences[index].outcome_code =
                     Some(format!("flood_guard_deferred:{retry_at}"));
                 return ExecuteOutcome::Deferred { retry_at_unix: retry_at };
@@ -513,11 +618,11 @@ impl Schedule {
             }
         };
         let entry = &mut self.occurrences[index];
-        entry.attempts += 1;
+        entry.attempts = entry.attempts.saturating_add(1);
         match result {
             Ok(()) => {
                 if occ.action.is_send() {
-                    self.limiter.record(occ.chat_id, now_unix * 1_000);
+                    self.limiter.record(occ.chat_id, now_unix.saturating_mul(1_000));
                 }
                 entry.status = OccurrenceStatus::Executed;
                 entry.executed_at_unix = Some(now_unix);
@@ -683,6 +788,48 @@ mod tests {
     }
 
     #[test]
+    fn long_offline_interval_rule_still_proposes_latest_slot() {
+        // Regression: the due-slot search used to walk slot by slot
+        // with a 10_000-step cap. A 60-second (non-send) interval
+        // rule offline for 30 days never reached its fresh slot:
+        // with catch-up off it proposed nothing ever again, and
+        // with catch-up on it proposed one stale slot per call.
+        for catch_up_once in [false, true] {
+            let mut s = Schedule::new();
+            s.add_rule(ScheduleRule {
+                id: "snapshot".into(),
+                chat_id: -1001,
+                action: ScheduledAction::MemberCountSnapshot,
+                recurrence: Recurrence::Interval { start_unix: 1_000_000, interval_secs: 60 },
+                enabled: true,
+                expires_at_unix: 0,
+                max_occurrences: 0,
+                catch_up_once,
+                created_at_unix: 1_000_000,
+            })
+            .unwrap();
+            let now = 1_000_000 + 30 * DAY;
+            let created = s.propose_due(now);
+            assert_eq!(created.len(), 1, "catch_up_once={catch_up_once}");
+            assert_eq!(created[0].scheduled_at_unix, now, "latest slot, not a stale one");
+            assert!(s.propose_due(now).is_empty(), "no duplicate / no stale burst");
+            // And it keeps working afterwards.
+            let created = s.propose_due(now + 60);
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].scheduled_at_unix, now + 60);
+        }
+        // Hourly send floor, offline ~500 days (>10_000 hourly slots).
+        let mut rule = announcement_rule();
+        rule.recurrence = Recurrence::Interval { start_unix: 1_000_000, interval_secs: 60 };
+        let mut s = Schedule::new();
+        s.add_rule(rule).unwrap();
+        let now = 1_000_000 + 500 * DAY;
+        let created = s.propose_due(now);
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].scheduled_at_unix, now);
+    }
+
+    #[test]
     fn validation_rejects_token_text_and_bad_bounds() {
         let mut rule = announcement_rule();
         rule.action = ScheduledAction::Announcement {
@@ -703,5 +850,126 @@ mod tests {
             minute_of_day_utc: 540,
         };
         assert_eq!(rec.next_slot(1_699_920_000, 60), Some(1_700_384_400));
+    }
+
+    fn occurrence(status: OccurrenceStatus) -> Occurrence {
+        Occurrence {
+            id: "rules-reminder@1700000000".into(),
+            rule_id: "rules-reminder".into(),
+            chat_id: -1001,
+            action: ScheduledAction::Announcement { text: "hello".into() },
+            scheduled_at_unix: 1_700_000_000,
+            proposed_at_unix: 1_700_000_000,
+            status,
+            decided_by: None,
+            decided_at_unix: None,
+            executed_at_unix: None,
+            outcome_code: None,
+            attempts: 0,
+        }
+    }
+
+    #[test]
+    fn import_state_fails_closed_on_tampered_occurrences() {
+        // A state file must not smuggle in an "approved" occurrence
+        // no human approved, a token-bearing announcement, a
+        // mismatched deterministic id, or duplicate ids that
+        // disagree — execute() trusts the status it is handed.
+        let approved_no_decision = ScheduleState {
+            rules: vec![],
+            occurrences: vec![occurrence(OccurrenceStatus::Approved)],
+        };
+        assert!(Schedule::import_state(approved_no_decision).is_err());
+
+        let mut token = occurrence(OccurrenceStatus::PendingApproval);
+        token.action = ScheduledAction::Announcement {
+            text: "token 123456789:AAEabcdefghijklmnopqrstuvwxyz0123456789".into(),
+        };
+        assert!(Schedule::import_state(ScheduleState {
+            rules: vec![],
+            occurrences: vec![token],
+        })
+        .is_err());
+
+        let mut mismatched = occurrence(OccurrenceStatus::PendingApproval);
+        mismatched.id = "other@1700000000".into();
+        assert!(Schedule::import_state(ScheduleState {
+            rules: vec![],
+            occurrences: vec![mismatched],
+        })
+        .is_err());
+
+        let dup = occurrence(OccurrenceStatus::PendingApproval);
+        assert!(Schedule::import_state(ScheduleState {
+            rules: vec![],
+            occurrences: vec![dup.clone(), dup],
+        })
+        .is_err());
+
+        // More rules than the cap is an error, never silent loss.
+        let rules: Vec<ScheduleRule> = (0..=MAX_RULES)
+            .map(|i| {
+                let mut rule = announcement_rule();
+                rule.id = format!("rule-{i}");
+                rule
+            })
+            .collect();
+        assert!(Schedule::import_state(ScheduleState { rules, occurrences: vec![] }).is_err());
+
+        // A consistent state still round-trips.
+        let mut ok = occurrence(OccurrenceStatus::Approved);
+        ok.decided_by = Some("owner".into());
+        ok.decided_at_unix = Some(1_700_000_060);
+        assert!(Schedule::import_state(ScheduleState {
+            rules: vec![announcement_rule()],
+            occurrences: vec![ok],
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn stale_proposal_cannot_be_approved_and_extreme_times_do_not_overflow() {
+        let mut s = Schedule::new();
+        s.add_rule(ScheduleRule {
+            id: "once".into(),
+            chat_id: -1001,
+            action: ScheduledAction::Announcement { text: "hello".into() },
+            recurrence: Recurrence::Once { at_unix: 2_000_000 },
+            enabled: true,
+            expires_at_unix: 0,
+            max_occurrences: 0,
+            catch_up_once: false,
+            created_at_unix: 2_000_000,
+        })
+        .unwrap();
+        let created = s.propose_due(2_000_000);
+        let id = created[0].id.clone();
+        // Approving long after the proposal went stale (without a
+        // propose_due sweep in between) must not resurrect it.
+        assert!(!s.approve(&id, "owner", 2_000_000 + 8 * DAY));
+        assert_eq!(s.occurrences()[0].status, OccurrenceStatus::Expired);
+        // Extreme timestamps from a tampered state / clock must not
+        // panic on overflow in the sweeps or slot math.
+        let mut extreme = occurrence(OccurrenceStatus::Approved);
+        extreme.decided_at_unix = Some(i64::MAX - 10);
+        extreme.decided_by = Some("owner".into());
+        extreme.scheduled_at_unix = i64::MAX - 10;
+        extreme.id = format!("rules-reminder@{}", i64::MAX - 10);
+        let mut s2 = Schedule::import_state(ScheduleState {
+            rules: vec![],
+            occurrences: vec![extreme],
+        })
+        .unwrap();
+        let _ = s2.propose_due(i64::MAX);
+        let rec = Recurrence::Interval { start_unix: i64::MIN, interval_secs: 60 };
+        let _ = rec.next_slot(i64::MAX, 60);
+        let rec = Recurrence::Daily { start_unix: i64::MAX - 10, minute_of_day_utc: 1439 };
+        let _ = rec.next_slot(i64::MAX - 10, 60);
+        let rec = Recurrence::Weekly {
+            start_unix: i64::MAX - 10,
+            weekday_utc: 6,
+            minute_of_day_utc: 1439,
+        };
+        let _ = rec.next_slot(i64::MAX - 10, 60);
     }
 }

@@ -17,9 +17,9 @@ use std::collections::BTreeSet;
 pub fn curriculum_stages() -> Vec<(u8, &'static str)> {
     vec![
         (1, "positive"),
-        (2, "paraphrase_en+paraphrase_fa+tool_args+paraphrase_en_v2+tool_args_v2"),
-        (3, "hard_negative+error_driven+multi_step+error_recovery+multi_step_fa+multi_step_v2+recovery_v2+natural_scenario_v2_fa"),
-        (4, "ambiguous+refusal_safety+hard_negative_v2+ambiguity_v2+refusal_safety_v4"),
+        (2, "paraphrase_en+paraphrase_fa+tool_args+paraphrase_en_v2+tool_args_v2+wide_specialist+wide_args+wide_tool_route"),
+        (3, "hard_negative+error_driven+multi_step+error_recovery+multi_step_fa+multi_step_v2+recovery_v2+natural_scenario_v2_fa+wide_protocol+wide_recovery+wide_trajectory"),
+        (4, "ambiguous+refusal_safety+hard_negative_v2+ambiguity_v2+refusal_safety_v4+wide_lawful+wide_hard_negative+wide_safety+wide_clarify"),
     ]
 }
 
@@ -34,7 +34,11 @@ pub fn credit_assignment(
     final_reward: f64,
     gamma: f64,
 ) -> Vec<f64> {
-    let gamma = gamma.clamp(0.0, 1.0);
+    // f64::clamp propagates NaN, so a NaN gamma/final reward used
+    // to break the documented [0.1, 2.5] bound with NaN weights.
+    // Non-finite magnitude is treated as neutral, never invented.
+    let gamma = if gamma.is_nan() { 0.0 } else { gamma.clamp(0.0, 1.0) };
+    let final_reward = if final_reward.is_nan() { 0.0 } else { final_reward };
     let final_scale = 1.0 + 0.5 * final_reward.clamp(-1.0, 1.0).abs();
     let n = steps.len();
     steps.iter().enumerate().map(|(i, (success, reward))| {
@@ -48,11 +52,17 @@ pub fn credit_assignment(
 /// id for determinism. Cumulative: a stage's training set is every
 /// example with difficulty <= stage max (replay, no forgetting).
 pub fn curriculum_order(examples: &[RoutingExample]) -> Vec<RoutingExample> {
+    // Sanitise like retrieval scoring: a NaN weight compared
+    // Equal to everything, so the order depended on the input
+    // permutation; an infinite weight is not a curriculum signal.
+    fn weight(e: &RoutingExample) -> f64 {
+        if e.weight.is_nan() { 1.0 } else { e.weight.clamp(0.1, 3.0) }
+    }
     let mut out = examples.to_vec();
     out.sort_by(|a, b| {
         a.difficulty
             .cmp(&b.difficulty)
-            .then(b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal))
+            .then(weight(b).partial_cmp(&weight(a)).unwrap_or(std::cmp::Ordering::Equal))
             .then(a.id.cmp(&b.id))
     });
     out
@@ -70,7 +80,7 @@ pub fn stage_examples(examples: &[RoutingExample], max_difficulty: u8) -> Vec<Ro
 /// failure is the most valuable training signal and weighs most;
 /// reward alone never creates a label.
 pub fn reward_weight(verified_success: bool, reward: f64) -> f64 {
-    let r = reward.clamp(-1.0, 1.0);
+    let r = if reward.is_nan() { 0.0 } else { reward.clamp(-1.0, 1.0) };
     if verified_success {
         1.0 + r.max(0.0)
     } else {
@@ -95,7 +105,8 @@ pub fn error_driven_examples(
     seeds: &[RoutingExample],
 ) -> Result<Vec<RoutingExample>, String> {
     let mut out = Vec::new();
-    for (i, f) in failures.iter().enumerate() {
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    for f in failures {
         if !crate::routing::SECTIONS.contains(&f.expected_section.as_str()) {
             return Err(format!("unknown expected section: {}", f.expected_section));
         }
@@ -105,25 +116,88 @@ pub fn error_driven_examples(
         if f.expected_section == f.predicted_section {
             continue;
         }
-        let seed = seeds
-            .iter()
-            .find(|e| e.section == f.expected_section)
-            .ok_or_else(|| format!("no seed example for section {}", f.expected_section))?;
-        out.push(RoutingExample {
-            id: format!("error-driven-{}-{}", f.expected_section, i + 1),
-            section: f.expected_section.clone(),
-            request: f.request.clone(),
-            plan: seed.plan.clone(),
-            skills: seed.skills.clone(),
-            tools: seed.tools.clone(),
-            verification: seed.verification.clone(),
-            ask_first: seed.ask_first,
-            stop_rules: seed.stop_rules.clone(),
-            mode: "error_driven".into(),
-            difficulty: 3,
-            weight: 1.8,
-            lang: if f.request.is_ascii() { "en".into() } else { "fa".into() },
-        });
+        // A generated row must pass validate_examples; a
+        // too-short request never can, so refuse it here.
+        if f.request.trim().chars().count() < 8 {
+            return Err(format!("failure request too short: {:?}", f.request));
+        }
+        // The same failure recorded twice (retry, replay) must
+        // not duplicate the training row and double its weight.
+        if !seen.insert((normalize_request(&f.request), f.expected_section.clone())) {
+            continue;
+        }
+        // Borrow the plan of the nearest plain positive seed
+        // (token overlap with the failure request): a refusal/
+        // clarify/hard-negative teacher's plan and ask_first
+        // teach the opposite of routing this failure to its true
+        // section, and the first positive row may be an unrelated
+        // subtype. A seed that cannot yield a row passing
+        // validate_examples (dead tool, foreign skill, blank
+        // plan) is skipped, never copied into training data.
+        let request_tokens: BTreeSet<String> = normalize_request(&f.request)
+            .split(' ').filter(|t| !t.is_empty()).map(str::to_string).collect();
+        let overlap = |e: &RoutingExample| {
+            normalize_request(&e.request).split(' ')
+                .filter(|t| request_tokens.contains(*t)).count()
+        };
+        let mut candidates: Vec<&RoutingExample> = seeds.iter()
+            .filter(|e| e.section == f.expected_section && e.mode == "positive")
+            .collect();
+        if candidates.is_empty() {
+            candidates = seeds.iter()
+                .filter(|e| e.section == f.expected_section
+                    && !matches!(e.mode.as_str(),
+                        "ambiguous" | "refusal_safety" | "refusal_safety_v4"
+                        | "wide_clarify" | "wide_safety" | "hard_negative"
+                        | "hard_negative_v2" | "wide_hard_negative"))
+                .collect();
+        }
+        if candidates.is_empty() {
+            return Err(format!("no seed example for section {}", f.expected_section));
+        }
+        // Stable sort: nearest first, original order breaks ties.
+        candidates.sort_by_key(|e| std::cmp::Reverse(overlap(e)));
+        // Content-derived id: positional ids collided across
+        // batches ("error-driven-news-1" for two requests).
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in [&f.expected_section, &normalize_request(&f.request)] {
+            for byte in part.bytes().chain(std::iter::once(0)) {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let lang = if f.request.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c)) {
+            "fa"
+        } else {
+            "en"
+        };
+        let mut generated = None;
+        for seed in candidates {
+            let row = RoutingExample {
+                id: format!("error-driven-{}-{hash:08x}", f.expected_section),
+                section: f.expected_section.clone(),
+                request: f.request.clone(),
+                plan: seed.plan.clone(),
+                skills: seed.skills.clone(),
+                tools: seed.tools.clone(),
+                verification: seed.verification.clone(),
+                ask_first: seed.ask_first,
+                stop_rules: seed.stop_rules.clone(),
+                mode: "error_driven".into(),
+                difficulty: 3,
+                weight: 1.8,
+                // fa only for Arabic-script requests: an accented
+                // Latin request is not Persian training data.
+                lang: lang.into(),
+            };
+            if crate::routing::validate_examples(std::slice::from_ref(&row)).is_empty() {
+                generated = Some(row);
+                break;
+            }
+        }
+        out.push(generated.ok_or_else(|| {
+            format!("no valid seed example for section {}", f.expected_section)
+        })?);
     }
     Ok(out)
 }

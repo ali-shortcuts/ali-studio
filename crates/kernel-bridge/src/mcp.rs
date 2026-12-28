@@ -134,6 +134,14 @@ pub fn dispatch(
     ctx: &mut dyn CallContext,
 ) -> Option<JsonRpcResponse> {
     let id = request.id.clone()?;
+    // Requests built directly (not via JsonRpcRequest::parse) must get
+    // the same envelope validation; dispatch is the trust boundary.
+    if request.jsonrpc != "2.0" || request.method.trim().is_empty() {
+        return Some(JsonRpcResponse::err(
+            id,
+            JsonRpcError::new(-32600, "invalid request: jsonrpc must be \"2.0\" and method must not be empty"),
+        ));
+    }
     let result = match request.method.as_str() {
         "initialize" => initialize(host, request.params.clone()),
         "ping" => Ok(json!({})),
@@ -186,8 +194,13 @@ fn tools_call(
 ) -> Result<Value, JsonRpcError> {
     let params: ToolsCallParams = serde_json::from_value(params.unwrap_or_else(|| json!({})))
         .map_err(|e| JsonRpcError::invalid_params(format!("tools/call params: {e}")))?;
-    if params.name.is_empty() {
+    if params.name.trim().is_empty() {
         return Err(JsonRpcError::invalid_params("tools/call name must not be empty"));
+    }
+    // MCP arguments is an object (absent/null means no arguments); an
+    // array or scalar would reach the tool as a shape it never declared.
+    if !params.arguments.is_object() && !params.arguments.is_null() {
+        return Err(JsonRpcError::invalid_params("tools/call arguments must be an object"));
     }
     let call = ToolCall { name: params.name, arguments: params.arguments, call_id: None };
     match host.call_tool(&call, ctx) {
@@ -208,5 +221,30 @@ fn tools_call(
             "isError": true,
             "code": e.code,
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::CollectingContext;
+
+    #[test]
+    fn dispatch_validates_envelope_and_arguments() {
+        let mut host = KernelHost::new();
+        // Built directly, bypassing parse(): wrong jsonrpc version.
+        let req = JsonRpcRequest {
+            jsonrpc: "1.0".into(),
+            id: Some(RequestId::Number(1)),
+            method: "ping".into(),
+            params: None,
+        };
+        assert_eq!(dispatch(&mut host, &req, &mut CollectingContext::default()).unwrap().error.unwrap().code, -32600);
+        // Non-object arguments are invalid params, not a tool call.
+        let req = JsonRpcRequest::parse(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"x","arguments":[1,2]}}"#,
+        )
+        .unwrap();
+        assert_eq!(dispatch(&mut host, &req, &mut CollectingContext::default()).unwrap().error.unwrap().code, -32602);
     }
 }

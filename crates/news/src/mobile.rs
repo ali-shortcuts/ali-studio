@@ -36,7 +36,8 @@
 use crate::api::{
     categories, etag_for, feed_pack_version, get_article, home, if_none_match_matches,
     list_articles, notifications, provinces, push_topic_for, related_articles, search_articles,
-    server_config, sources, trending, ApiError, PushRegisterRequest, PushRegistry,
+    opportunities, server_config_for, sources, trending, ApiError, PushRegisterRequest,
+    PushRegistry,
 };
 use crate::store::{ArticleQuery, NewsDb};
 use crate::webpush::{WebPushRegistry, WebPushSubscription};
@@ -90,12 +91,23 @@ impl MobileResponse {
 /// `province-{id}`; the catalogue names the pattern, provinces
 /// themselves come from `GET /v1/mobile/provinces`).
 pub fn push_topic_catalogue() -> Value {
-    json!([
-        { "id": "breaking", "label": "Breaking news" },
-        { "id": "jobs", "label": "Jobs" },
-        { "id": "tenders", "label": "Tenders" },
-        { "id": "province-{provinceId}", "label": "Province news (replace {provinceId})" },
-    ])
+    // Exactly the topics validate_push_topics accepts: breaking,
+    // jobs, tenders, every other category id, province-{id}.
+    let mut topics = vec![
+        json!({ "id": "breaking", "label": "Breaking news" }),
+        json!({ "id": "jobs", "label": "Jobs" }),
+        json!({ "id": "tenders", "label": "Tenders" }),
+    ];
+    for (id, label, _fa, _ps) in crate::classify::category_refs() {
+        if !matches!(*id, "breaking" | "jobs" | "tender") {
+            topics.push(json!({ "id": id, "label": label }));
+        }
+    }
+    topics.push(json!({
+        "id": "province-{provinceId}",
+        "label": "Province news (replace {provinceId})"
+    }));
+    json!(topics)
 }
 
 fn percent_decode(text: &str) -> String {
@@ -173,10 +185,10 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl MobileApi {
-    pub fn bootstrap(&self, webpush: &WebPushRegistry, fcm: &PushRegistry) -> Value {
+    pub fn bootstrap(&self, db: &NewsDb, webpush: &WebPushRegistry, fcm: &PushRegistry) -> Value {
         json!({
             "apiVersion": 1,
-            "server": server_config(self.feed_pack_version.as_deref()),
+            "server": server_config_for(db, self.feed_pack_version.as_deref()),
             "feedPack": feed_pack_version(self.feed_pack_version.as_deref(), self.feed_count),
             "languages": ["fa", "ps", "en"],
             "push": self.push_status(webpush, fcm),
@@ -245,6 +257,7 @@ impl MobileApi {
             ["v1", "mobile", "sources"] => Some(&["GET"]),
             ["v1", "mobile", "trending"] => Some(&["GET"]),
             ["v1", "mobile", "notifications"] => Some(&["GET"]),
+            ["v1", "mobile", "opportunities"] => Some(&["GET"]),
             ["v1", "mobile", "push", "status"] => Some(&["GET"]),
             ["v1", "mobile", "push", "subscribe"] => Some(&["POST"]),
             ["v1", "mobile", "push", "subscribe", _] => Some(&["DELETE"]),
@@ -272,7 +285,7 @@ impl MobileApi {
         let result: Result<(Value, &'static str), ApiError> = (|| {
             match segments.as_slice() {
                 ["v1", "mobile", "bootstrap"] => {
-                    Ok((self.bootstrap(webpush, fcm), "public, max-age=300"))
+                    Ok((self.bootstrap(db, webpush, fcm), "public, max-age=300"))
                 }
                 ["v1", "mobile", "health"] => {
                     let stats = db.stats();
@@ -353,6 +366,10 @@ impl MobileApi {
                     notifications(db, query.u128_param("since", 0)?, query.limit(20)?),
                     "no-store",
                 )),
+                ["v1", "mobile", "opportunities"] => Ok((
+                    opportunities(db, query.get("kind"), query.get("language"), query.limit(30)?)?,
+                    "public, max-age=60",
+                )),
                 ["v1", "mobile", "push", "status"] => {
                     Ok((self.push_status(webpush, fcm), "no-store"))
                 }
@@ -420,16 +437,30 @@ impl MobileApi {
         }
         let value: Value = serde_json::from_slice(body)
             .map_err(|_| ApiError::invalid("request body must be JSON"))?;
-        let topics: Vec<String> = value["topics"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let language = value["language"].as_str();
+        // Topics, when present, must be an array of strings: a
+        // malformed shape is a 400, not a silent default-to-breaking
+        // subscription the user never asked for.
+        let topics: Vec<String> = match value.get("topics") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut topics = Vec::with_capacity(items.len());
+                for item in items {
+                    match item.as_str() {
+                        Some(topic) => topics.push(topic.to_string()),
+                        None => {
+                            return Err(ApiError::invalid("topics must be an array of strings"));
+                        }
+                    }
+                }
+                topics
+            }
+            Some(_) => return Err(ApiError::invalid("topics must be an array of strings")),
+        };
+        let language = match value.get("language") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(lang)) => Some(lang.as_str()),
+            Some(_) => return Err(ApiError::invalid("language must be a string (fa|ps|en)")),
+        };
         match value["channel"].as_str() {
             Some("web-push") => {
                 if self.vapid_public_key.is_none() {
@@ -643,5 +674,42 @@ mod tests {
             call(&api, &db, &mut wp, &mut fcm, "GET", "/v1/mobile/articles/..%2Fsecret", None).status,
             400
         );
+    }
+
+    #[test]
+    fn wave21_bogus_push_topic_rejected_and_opportunities_route() {
+        let (db, api, mut wp, mut fcm) = setup();
+        for body in [
+            json!({"channel": "fcm", "token": "device-token-1234567890",
+                   "topics": ["breaking", "bogus-topic-xyz"]}),
+            json!({"channel": "web-push",
+                   "subscription": {"endpoint": "https://push.example.net/push/abc123",
+                       "keys": {"p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+                                "auth": "BTBZMqHH6r4Tts7J_aSIgg"}},
+                   "topics": ["bogus-topic-xyz"]}),
+            json!({"channel": "fcm", "token": "device-token-1234567890",
+                   "topics": "breaking"}),
+            json!({"channel": "fcm", "token": "device-token-1234567890",
+                   "topics": [42]}),
+        ] {
+            let resp = call(&api, &db, &mut wp, &mut fcm, "POST",
+                            "/v1/mobile/push/subscribe", Some(body.to_string().as_bytes()));
+            assert_eq!(resp.status, 400, "{body}: {}", resp.body);
+        }
+        assert_eq!(wp.len(), 0);
+        assert_eq!(fcm.len(), 0);
+        // Catalogue names exactly what validation accepts.
+        let status = call(&api, &db, &mut wp, &mut fcm, "GET", "/v1/mobile/push/status", None);
+        let ids: Vec<&str> = status.body["topics"].as_array().unwrap().iter()
+            .map(|t| t["id"].as_str().unwrap()).collect();
+        assert!(ids.contains(&"tenders") && ids.contains(&"economy"), "{ids:?}");
+        // Opportunities route answers honestly (seeded fixtures have
+        // no open postings: total 0, not an error or a fake list).
+        let opps = call(&api, &db, &mut wp, &mut fcm, "GET",
+                        "/v1/mobile/opportunities?kind=tenders", None);
+        assert_eq!(opps.status, 200, "{}", opps.body);
+        assert_eq!(opps.body["kind"], "tenders");
+        let boot = call(&api, &db, &mut wp, &mut fcm, "GET", "/v1/mobile/bootstrap", None);
+        assert!(boot.body["server"]["counts"]["jobs"].is_number(), "{}", boot.body);
     }
 }

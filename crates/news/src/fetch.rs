@@ -221,6 +221,14 @@ pub fn parse_url(url: &str) -> Result<UrlParts, String> {
 /// Validate scheme/host/port and IP literals without touching DNS.
 /// Returns the parsed parts on success.
 pub fn check_url(url: &str, allow_private: bool) -> Result<UrlParts, String> {
+    // A fragment is never sent to the server; silently dropping
+    // one would fetch a different URL than the one registered
+    // (same rule as the proxy URL below). OPML import strips
+    // fragments before this guard; a stored/typed feed URL that
+    // still carries one is refused, not quietly rewritten.
+    if url.contains('#') {
+        return Err("fetcher: feed URL must not carry a fragment".into());
+    }
     // Credentials in a feed URL are never legitimate here and the
     // userinfo form is a classic host-confusion trick
     // (http://trusted.example@127.0.0.1/).
@@ -462,14 +470,38 @@ fn base64_encode(data: &[u8]) -> String {
 
 /// Parse `http://[user:pass@]host[:port]`. Error messages never echo
 /// the raw value (it may carry credentials).
+/// Validate an operator-supplied proxy URL without connecting
+/// (settings UIs / config checks). Same rules as the fetch path.
+pub fn validate_proxy_url(raw: &str) -> Result<(), String> {
+    parse_proxy(raw).map(|_| ())
+}
+
 fn parse_proxy(raw: &str) -> Result<ProxyConfig, String> {
     let raw = raw.trim();
+    // Whitespace/control anywhere is header-injection or a
+    // copy-paste accident; a proxy URL is authority-only (an
+    // optional trailing "/" and nothing else — a path/query/
+    // fragment silently ignored would connect somewhere other
+    // than what the operator wrote).
+    if raw.chars().any(|c| c.is_control() || c == ' ' || c == '\\') {
+        return Err("fetcher: invalid proxy URL".into());
+    }
     let rest = raw.strip_prefix("http://")
         .ok_or("fetcher: proxy must be an http:// URL (CONNECT proxy)")?;
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = match rest.split_once('/') {
+        Some((authority, "")) => authority,
+        Some(_) => return Err("fetcher: proxy URL must not carry a path".into()),
+        None => rest,
+    };
+    if authority.contains(['?', '#']) {
+        return Err("fetcher: proxy URL must not carry a query or fragment".into());
+    }
     let (auth_b64, hostport) = match authority.rsplit_once('@') {
         Some((userinfo, hp)) => {
-            if userinfo.is_empty() || userinfo.contains(['\r', '\n', ' ']) {
+            if userinfo.is_empty()
+                || userinfo.starts_with(':')
+                || userinfo.contains(['\r', '\n', ' '])
+            {
                 return Err("fetcher: invalid proxy credentials".into());
             }
             (Some(base64_encode(userinfo.as_bytes())), hp)
@@ -479,10 +511,15 @@ fn parse_proxy(raw: &str) -> Result<ProxyConfig, String> {
     let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
         let (h, tail) = stripped.split_once(']')
             .ok_or("fetcher: invalid proxy host")?;
-        let p = tail.strip_prefix(':')
-            .map(|p| p.parse::<u16>().map_err(|_| "fetcher: invalid proxy port"))
-            .transpose()?
-            .unwrap_or(8080);
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("fetcher: invalid proxy host".into());
+        }
+        let p = match tail {
+            "" => 8080,
+            _ => tail.strip_prefix(':')
+                .ok_or("fetcher: invalid proxy host")?
+                .parse::<u16>().map_err(|_| "fetcher: invalid proxy port")?,
+        };
         (h.to_string(), p)
     } else {
         match hostport.rsplit_once(':') {
@@ -491,10 +528,74 @@ fn parse_proxy(raw: &str) -> Result<ProxyConfig, String> {
             None => (hostport.to_string(), 8080),
         }
     };
-    if host.is_empty() || host.contains(['\r', '\n', ' ', '@']) || port == 0 {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains(['\r', '\n', ' ', '@', '/', '?', '#', '%']) || port == 0 {
         return Err("fetcher: invalid proxy host/port".into());
     }
+    // A proxy is operator configuration, so loopback/LAN proxies
+    // (Clash/Surge-style, the common filtered-network setup) stay
+    // legal — but cloud metadata endpoints never are: a proxy
+    // value pointing there is config injection, not egress.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let metadata_ip = bare.parse::<IpAddr>().ok()
+        .or_else(|| parse_numeric_ipv4(bare).map(IpAddr::V4))
+        .is_some_and(|ip| match ip {
+            IpAddr::V4(v4) => v4.octets()[0] == 169 && v4.octets()[1] == 254,
+            IpAddr::V6(v6) => v6.to_string() == "fd00:ec2::254"
+                || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        });
+    if metadata_ip
+        || matches!(bare, "metadata" | "metadata.google.internal" | "instance-data")
+    {
+        return Err("fetcher: proxy host is not permitted".into());
+    }
+    // Hostname shape: labels of letters/digits/hyphen/dot (IDN
+    // kept), IP literals exempt. Underscore/empty labels are
+    // resolver-confusion shapes.
+    if bare.parse::<IpAddr>().is_err()
+        && parse_numeric_ipv4(bare).is_none()
+        && (bare.len() > 253
+            || bare.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label.chars().all(|c| c.is_alphanumeric() || c == '-')
+            }))
+    {
+        return Err("fetcher: invalid proxy host".into());
+    }
     Ok(ProxyConfig { host, port, auth_b64 })
+}
+
+/// SSRF verdict for a target about to be fetched *through* a
+/// proxy. The proxy resolves the name, so without this a public
+/// name whose DNS answer is private (`127.0.0.1.nip.io`-style, or
+/// a rebinding publisher) would make a local/LAN proxy connect to
+/// internal services — the direct path's resolved-IP guard must
+/// not evaporate just because a proxy is configured. Local
+/// resolution failure is not a verdict (on filtered networks local
+/// DNS may be poisoned/dead while the proxy resolves fine; the
+/// name already passed `check_url`), but a successful local
+/// resolution to a blocked address is refused.
+fn proxy_target_verdict(host_is_name: bool, addrs: Option<&[SocketAddr]>) -> Result<(), String> {
+    match addrs {
+        Some(addrs) if !addrs.is_empty() => validate_resolved(host_is_name, addrs),
+        _ => Ok(()),
+    }
+}
+
+fn validate_target_for_proxy(parts: &UrlParts) -> Result<(), String> {
+    let bare = parts.host.trim_start_matches('[').trim_end_matches(']');
+    // IP literals (incl. numeric spellings) were judged by check_url.
+    if bare.parse::<IpAddr>().is_ok() || parse_numeric_ipv4(bare).is_some() {
+        return Ok(());
+    }
+    let addrs: Option<Vec<SocketAddr>> = (bare, parts.port)
+        .to_socket_addrs()
+        .ok()
+        .map(|iter| iter.collect());
+    proxy_target_verdict(true, addrs.as_deref())
 }
 
 fn no_proxy_matches(host: &str, list: &str) -> bool {
@@ -718,6 +819,10 @@ fn decode_chunked(body: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
 }
 
 fn resolve_redirect(base: &UrlParts, location: &str) -> String {
+    // The server chose this target; a fragment on it is client-side
+    // only and is stripped, never sent back (and check_url refuses
+    // fragments on registered feed URLs).
+    let location = location.split('#').next().unwrap_or(location);
     if location.contains("://") {
         location.to_string()
     } else if let Some(rest) = location.strip_prefix("//") {
@@ -820,6 +925,16 @@ fn fetch_url_inner(url: &str, opts: &FetchOptions) -> Result<FetchResponse, Stri
         let tcp: BufferedTcp = match proxy_for(&parts, opts) {
             Some(proxy) => {
                 let proxy = proxy?;
+                // SSRF: re-validate the target's resolved addresses
+                // locally before asking the proxy to connect (see
+                // validate_target_for_proxy).
+                validate_target_for_proxy(&parts).map_err(|e| {
+                    if e.starts_with("ssrf:") {
+                        format!("fetcher: target blocked: {e}")
+                    } else {
+                        e
+                    }
+                })?;
                 if parts.scheme == "https" {
                     connect_via_proxy(&proxy, &parts, deadline)?
                 } else {
@@ -1531,6 +1646,34 @@ mod tests {
     }
 
     #[test]
+    fn feed_url_fragment_rejected() {
+        // A fragment is never sent to the server; silently dropping
+        // it would fetch a different URL than the one registered
+        // (same rule as the proxy URL). Percent-encoded # is data.
+        for url in [
+            "https://example.com/feed#section",
+            "https://example.com/feed?x=1#frag",
+            "https://example.com#@127.0.0.1/feed",
+            "https://example.com/feed#",
+        ] {
+            assert!(check_url(url, false).is_err(), "{url} must be refused");
+            assert!(check_url(url, true).is_err(), "{url} must be refused");
+        }
+        assert!(check_url("https://example.com/feed%23x", false).is_ok());
+        // A redirect Location fragment is stripped instead (the
+        // server chose it; clients never send it back).
+        let base = parse_url("https://example.com/old").unwrap();
+        assert_eq!(
+            resolve_redirect(&base, "/feed#section"),
+            "https://example.com/feed"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "https://other.example/feed#x"),
+            "https://other.example/feed"
+        );
+    }
+
+    #[test]
     fn wave14_fake_ip_proxy_dns_allowed_narrowly() {
         let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
         // Fake-IP proxy signature: a DNS name whose every answer is
@@ -1555,6 +1698,45 @@ mod tests {
         assert!(!is_fake_ip_proxy_addr("198.17.255.255".parse().unwrap()));
         assert!(!is_fake_ip_proxy_addr("198.20.0.1".parse().unwrap()));
         assert!(is_fake_ip_proxy_addr("198.19.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn wave21_proxy_ssrf_validation() {
+        // Local/LAN proxies stay legal; metadata/link-local never.
+        assert!(validate_proxy_url("http://127.0.0.1:7890").is_ok());
+        assert!(validate_proxy_url("http://192.168.1.1:3128").is_ok());
+        assert!(validate_proxy_url("http://[::1]:3128").is_ok());
+        for bad in [
+            "http://169.254.169.254:80",
+            "http://2852039166:80",            // numeric metadata IP
+            "http://metadata.google.internal:80",
+            "http://[fd00:ec2::254]:80",
+            "http://[fe80::1]:3128",
+            "http://127.0.0.1:3128/path",      // path silently ignored before
+            "http://127.0.0.1:3128?x=1",
+            "http://127.0.0.1:3128#frag",
+            "http://user name@127.0.0.1:3128",
+            "http://:pass@127.0.0.1:3128",
+            "http://bad_host:3128",
+            "http://127.0.0.1:0",
+            "socks5://127.0.0.1:1080",
+        ] {
+            assert!(validate_proxy_url(bad).is_err(), "{bad} must be refused");
+        }
+        assert!(validate_proxy_url("http://127.0.0.1:3128/").is_ok());
+        // Target verdict through a proxy: a name resolving private
+        // is blocked exactly like the direct path; fake-IP proxy
+        // DNS and unresolvable-locally names still pass.
+        let private: Vec<SocketAddr> = vec!["127.0.0.1:443".parse().unwrap()];
+        assert!(proxy_target_verdict(true, Some(&private)).is_err());
+        let mixed: Vec<SocketAddr> =
+            vec!["93.184.216.34:443".parse().unwrap(), "10.0.0.5:443".parse().unwrap()];
+        assert!(proxy_target_verdict(true, Some(&mixed)).is_err());
+        let fake_ip: Vec<SocketAddr> = vec!["198.18.0.7:443".parse().unwrap()];
+        assert!(proxy_target_verdict(true, Some(&fake_ip)).is_ok());
+        assert!(proxy_target_verdict(true, None).is_ok());
+        let public: Vec<SocketAddr> = vec!["93.184.216.34:443".parse().unwrap()];
+        assert!(proxy_target_verdict(true, Some(&public)).is_ok());
     }
 
     #[test]
@@ -1798,7 +1980,7 @@ mod tests {
         assert_eq!(ssrf["site"], "127.0.0.1");
         assert_eq!(ssrf["cause"]["code"], "NEWS_SSRF_TARGET_BLOCKED");
         assert_eq!(ssrf["cause"]["retryable"], false);
-        assert_eq!(ssrf["next_step"]["fa"], ssrf["next_step"]["en"], "next step must be English-only");
+        assert!(ssrf["next_step"]["fa"].is_null() && ssrf["next_step"]["en"].as_str().is_some_and(|t| !t.is_empty()), "next step must be English-only");
         assert!(!ssrf["next_step"]["en"].as_str().unwrap().is_empty());
         assert!(ssrf["details"]["feed_url"]["sha256_16"].is_string());
         let bad = find(&events, "feed_fetch");
@@ -1864,7 +2046,7 @@ mod tests {
         assert_eq!(exhausted["cause"]["code"], "NEWS_FEED_TIMEOUT");
         assert_eq!(exhausted["outcome"], "timeout");
         assert_eq!(exhausted["details"]["attempts"], 2);
-        assert_eq!(exhausted["next_step"]["fa"], exhausted["next_step"]["en"], "next step must be English-only");
+        assert!(exhausted["next_step"]["fa"].is_null() && exhausted["next_step"]["en"].as_str().is_some_and(|t| !t.is_empty()), "next step must be English-only");
         let _ = std::fs::remove_file(&path);
     }
 

@@ -99,6 +99,15 @@ folder; it is removed as a whole. Files you deliberately pointed
 elsewhere (a custom `UNIFIED_HOME` or profile directory) are not
 touched.
 
+If the whole Linux prefix was moved after install, the uninstaller
+detects that the manifest records the old location, rebases the owned
+paths onto the new location, and still removes everything (a recorded
+binary hash must match, so a foreign or replaced `bin/unified` is
+never deleted). If the original install still exists — a copy or a
+partial move — or an owned path cannot be removed, uninstall refuses
+or fails with an explicit error naming what remains; it never claims
+complete removal while `bin/unified` or the tree is still there.
+
 ## Honest state
 
 Version is exactly **v0.1**. The Linux install/uninstall flow is proven;

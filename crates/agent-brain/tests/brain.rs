@@ -960,3 +960,104 @@ fn wave20_scenarios_and_held_out_v10_eval() {
         assert!(reports.iter().any(|r| r.domain == domain), "{domain}");
     }
 }
+
+#[test]
+fn nonfinite_inputs_never_poison_the_brain() {
+    // Regression: f32::clamp passes NaN through, so a NaN reward /
+    // weight / lr / beta / gamma / decay / tolerance used to flow
+    // into gradients and silently turn every parameter NaN (the
+    // brain then failed its own from_bytes non-finite check), and
+    // a NaN gate tolerance made `after + tol < before` always
+    // false, bypassing every gated rollback.
+    assert_eq!(agent_brain::reward_weight(true, f32::NAN), 1.0);
+    assert_eq!(agent_brain::reward_weight(false, f32::NAN), 1.5);
+    assert!(agent_brain::reward_weight(true, f32::INFINITY).is_finite());
+
+    let roundtrip_ok = |b: &Brain| {
+        Brain::from_bytes(&b.to_bytes()).is_ok()
+            && b.predict("make a video").confidence.is_finite()
+    };
+
+    // Online update with non-finite / negative learning rates.
+    for lr in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+        let mut brain = Brain::new_seeded(7);
+        let loss = brain
+            .update_from_outcome("make a video", Some("video"), &[], &[], true, lr)
+            .expect("online update");
+        assert!(loss.is_finite(), "lr {lr} loss {loss}");
+        assert!(roundtrip_ok(&brain), "lr {lr} poisoned params");
+    }
+
+    // Rewarded update with a NaN reward.
+    let mut brain = Brain::new_seeded(7);
+    let outcome = agent_brain::Outcome {
+        request: "make a video".into(),
+        correct_section: "video".into(),
+        correct_tools: vec![],
+        correct_skills: vec![],
+        success: false,
+        reward: f32::NAN,
+    };
+    let loss = brain.update_from_outcome_rewarded(&outcome, 0.01).expect("rewarded");
+    assert!(loss.is_finite() && roundtrip_ok(&brain));
+
+    // Batch training: NaN example weight + NaN / infinite lr.
+    let mut examples: Vec<data::Example> =
+        data::train_set().into_iter().take(64).collect();
+    for ex in &mut examples {
+        ex.weight = f32::NAN;
+    }
+    for lr in [f32::NAN, f32::INFINITY, -0.5] {
+        let mut brain = Brain::new_seeded(7);
+        let report = brain.train(&examples, 1, lr);
+        assert!(report.first_epoch_loss.is_finite(), "lr {lr}");
+        assert!(report.last_epoch_loss.is_finite(), "lr {lr}");
+        assert!(roundtrip_ok(&brain), "train lr {lr} poisoned params");
+    }
+
+    // Trajectory credit assignment with NaN gamma / rewards.
+    let traj = agent_brain::TrajectoryOutcome {
+        steps: vec![agent_brain::StepOutcome {
+            request: "make a video".into(),
+            correct_section: "video".into(),
+            correct_tools: vec![],
+            correct_skills: vec![],
+            success: false,
+            reward: f32::NAN,
+        }],
+        final_reward: f32::NAN,
+    };
+    let weighted = agent_brain::trajectory_examples(&traj, f32::NAN).expect("trajectory");
+    assert!(weighted.iter().all(|e| e.weight.is_finite()
+        && (0.1..=2.5).contains(&e.weight)));
+
+    // Replay buffer export with NaN decay + NaN stored reward.
+    let mut buffer = agent_brain::ReplayBuffer::new(4);
+    buffer.add(outcome.clone());
+    let exported = buffer.to_examples(f32::NAN).expect("buffer export");
+    assert!(exported.iter().all(|e| e.weight.is_finite()
+        && (0.1..=2.5).contains(&e.weight)));
+
+    // Preference training: NaN pair weight, beta and lr.
+    let mut brain = Brain::new_seeded(7);
+    let pairs = vec![agent_brain::PreferencePair {
+        request: "make a video".into(),
+        chosen_section: "video".into(),
+        rejected_section: "media".into(),
+        weight: f32::NAN,
+    }];
+    let report = brain
+        .train_preferences(&pairs, 1, f32::NAN, f32::NAN)
+        .expect("preference training");
+    assert!(report.last_epoch_loss.is_finite());
+    assert!(roundtrip_ok(&brain), "preference NaN poisoned params");
+
+    // Gated update with NaN tolerance + NaN lr must not poison or
+    // panic; the gate treats NaN tolerance as zero (strictest).
+    let mut brain = Brain::new_seeded(7);
+    let gate: Vec<data::Example> = data::held_out_set().into_iter().take(32).collect();
+    brain
+        .update_from_outcome_gated(&outcome, &gate, f32::NAN, f32::NAN)
+        .expect("gated update");
+    assert!(roundtrip_ok(&brain), "gated NaN poisoned params");
+}

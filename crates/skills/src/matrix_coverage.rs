@@ -218,15 +218,19 @@ fn descriptor_index(registry: &Registry) -> DescriptorIndex {
 pub fn resolve(registry: &Registry, matrix_id: &str) -> Option<MatrixManifest> {
     use std::cell::RefCell;
     thread_local! {
-        static CACHE: RefCell<Option<(usize, usize, DescriptorIndex)>> =
+        static CACHE: RefCell<Option<((u64, usize), DescriptorIndex)>> =
             const { RefCell::new(None) };
     }
-    let key = (registry as *const Registry as usize, registry.len());
+    // Keyed on the registry's process-unique instance id + length,
+    // never its address: a dropped registry and a new one allocated
+    // at the same address with the same length must not reuse the
+    // old index and resolve to the wrong skills.
+    let key = registry.cache_key();
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        let stale = !matches!(&*c, Some((ptr, len, _)) if (*ptr, *len) == key);
-        if stale { *c = Some((key.0, key.1, descriptor_index(registry))); }
-        resolve_indexed(matrix_id, &c.as_ref().unwrap().2)
+        let stale = !matches!(&*c, Some((fingerprint, _)) if *fingerprint == key);
+        if stale { *c = Some((key, descriptor_index(registry))); }
+        resolve_indexed(matrix_id, &c.as_ref().unwrap().1)
     })
 }
 
@@ -254,14 +258,25 @@ fn resolve_indexed(matrix_id: &str, index: &DescriptorIndex) -> Option<MatrixMan
             for &i in idxs { *scores.entry(i).or_insert(0) += 1; }
         }
     }
-    let mut best: Option<(usize, String)> = None;
+    // Deterministic winner: highest score, ties broken by earliest
+    // registration. Iterating the scores HashMap with a strict `>`
+    // made tie winners depend on hash iteration order, so the same
+    // Matrix id could resolve to different skills between runs.
+    let mut best: Option<(usize, usize, String)> = None;
     for (i, mut score) in scores {
         let native_id = &index.entries[i];
         if leaf.len() >= 4 && native_id.replace('.', "-").contains(leaf) { score += 2; }
-        if score >= 2 && best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
-            best = Some((score, native_id.clone()));
+        let better = match &best {
+            None => score >= 2,
+            Some((best_score, best_i, _)) => {
+                score > *best_score || (score == *best_score && i < *best_i)
+            }
+        };
+        if better {
+            best = Some((score, i, native_id.clone()));
         }
     }
+    let best = best.map(|(score, _, id)| (score, id));
     let (coverage, equivalent_id, token_score) = match best {
         Some((score, id)) => (CoverageClass::StrongToken, Some(id), score),
         None => (CoverageClass::DomainEquivalent, Some(fallback.to_string()), 0),
@@ -384,8 +399,18 @@ pub fn execute_equivalent(
     };
     let skill = registry.get(eq)
         .ok_or_else(|| SkillError::new("equivalent_missing", format!("equivalent '{eq}' not in registry")))?;
+    // A non-object caller input must refuse, not silently run the
+    // example input as if the caller's data had been used.
+    let Some(src) = input.as_object() else {
+        return Err(SkillError::invalid_input(
+            "execute_equivalent input must be a JSON object keyed by port name",
+        ));
+    };
     let mut merged = skill.descriptor().example_input.clone().unwrap_or_else(|| json!({}));
-    if let (Some(dst), Some(src)) = (merged.as_object_mut(), input.as_object()) {
+    if !merged.is_object() {
+        merged = json!({});
+    }
+    if let Some(dst) = merged.as_object_mut() {
         for (k, v) in src { dst.insert(k.clone(), v.clone()); }
     }
     let output = registry.call(eq, &merged)?;

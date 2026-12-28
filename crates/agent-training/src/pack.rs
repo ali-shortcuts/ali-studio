@@ -56,18 +56,25 @@ pub fn render_system_prompt() -> String {
 }
 
 pub fn render_system_prompt_with_examples(examples: &[crate::routing::RoutingExample]) -> String {
+    // Example fields are data (a distilled skill's request summary
+    // is user text), never pack structure: flatten control
+    // characters so a newline in an example cannot forge a new
+    // "## ..." section heading inside the system prompt.
+    fn one_line(text: &str) -> String {
+        text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+    }
     let mut out = render_system_prompt();
     if !examples.is_empty() {
         out.push_str("\n## Worked examples (retrieved for this request)\n");
         for e in examples {
             out.push_str(&format!(
                 "\nRequest: {}\nSection: {}\nPlan:\n{}\nSkills: {}\nTools: {}\nVerification: {}\n",
-                e.request,
-                e.section,
-                e.plan.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"),
-                e.skills.join(", "),
-                e.tools.join(", "),
-                e.verification
+                one_line(&e.request),
+                one_line(&e.section),
+                e.plan.iter().map(|p| format!("- {}", one_line(p))).collect::<Vec<_>>().join("\n"),
+                e.skills.iter().map(|s| one_line(s)).collect::<Vec<_>>().join(", "),
+                e.tools.iter().map(|t| one_line(t)).collect::<Vec<_>>().join(", "),
+                one_line(&e.verification)
             ));
         }
     }

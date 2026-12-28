@@ -1,7 +1,8 @@
 //! Bounded TCP port scan of one explicitly named host.
 //!
 //! Safety bounds are structural, not advisory: the port list is capped
-//! ([`MAX_PORTS_PER_SCAN`]), concurrency is capped
+//! ([`MAX_PORTS_PER_SCAN`]), the resolved addresses probed per port
+//! are capped ([`MAX_ADDRESSES_PER_SCAN`]), concurrency is capped
 //! ([`MAX_SCAN_CONCURRENCY`]), every connect has a clamped timeout, and an
 //! optional rate limit paces connection starts. Only the single host the
 //! caller named is probed — there is no range/CIDR sweep here (CIDR
@@ -19,6 +20,13 @@ use std::time::{Duration, Instant};
 use crate::checks::{fingerprint_banner, ServiceFingerprint};
 
 pub const MAX_PORTS_PER_SCAN: usize = 1024;
+/// Maximum resolved addresses probed per port. Every resolved
+/// address up to this bound is probed (a dual-stack host whose
+/// first answer is ::1 must not hide a service listening only on
+/// 127.0.0.1, or the reverse); the bound keeps a many-address DNS
+/// answer from multiplying the port cap without limit. The full
+/// resolved list is still reported in `resolved`.
+pub const MAX_ADDRESSES_PER_SCAN: usize = 16;
 pub const MAX_SCAN_CONCURRENCY: usize = 32;
 pub const DEFAULT_CONCURRENCY: usize = 8;
 
@@ -67,7 +75,12 @@ pub struct PortScanResult {
     pub open: bool,
     pub banner: Option<String>,
     pub fingerprint: Option<ServiceFingerprint>,
+    /// Connect latency, rounded up to whole ms (never 0 for a
+    /// probe that ran); `latency_us` is exact. Banner-grab waiting
+    /// time is not counted as latency.
     pub latency_ms: u128,
+    #[serde(default)]
+    pub latency_us: u128,
     pub error: Option<String>,
 }
 
@@ -80,10 +93,21 @@ pub struct PortScanReport {
     pub concurrency: usize,
     pub rate_limit_per_sec: Option<u32>,
     pub elapsed_ms: u128,
+    #[serde(default)]
+    pub elapsed_us: u128,
 }
 
-fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
-    let started = Instant::now();
+/// Shared connection-start pacer: each probe reserves the next
+/// start slot, so the rate limit holds for individual starts, not
+/// just for chunk starts (a full chunk used to burst at once).
+type Pacer = std::sync::Mutex<Instant>;
+
+fn probe_one(
+    ip: &str,
+    port: u16,
+    options: &PortScanOptions,
+    pacer: Option<(&Pacer, Duration)>,
+) -> PortScanResult {
     let timeout = options.timeout.clamp(Duration::from_millis(50), Duration::from_secs(10));
     // IpAddr parse (not "ip:port") so IPv6 literals scan correctly.
     let addr: std::net::SocketAddr = match ip
@@ -98,13 +122,28 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
                 open: false,
                 banner: None,
                 fingerprint: None,
-                latency_ms: 0,
+                latency_ms: 1,
+                latency_us: 1,
                 error: Some(format!("bad address {ip}:{port}: {e}")),
             }
         }
     };
+    if let Some((pacer, interval)) = pacer {
+        let slot = {
+            let mut next = pacer.lock().unwrap();
+            let slot = (*next).max(Instant::now());
+            *next = slot + interval;
+            slot
+        };
+        if let Some(wait) = slot.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+    }
+    // Latency counts from the actual connect start, after pacing.
+    let started = Instant::now();
     match unified_core::net::connect_timeout(&addr, timeout) {
         Ok(mut stream) => {
+            let (latency_ms, latency_us) = crate::latency_pair(started);
             let banner = if options.grab_banner {
                 grab_banner(&mut stream, port, Duration::from_millis(600))
             } else {
@@ -117,7 +156,8 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
                 open: true,
                 banner,
                 fingerprint,
-                latency_ms: started.elapsed().as_millis(),
+                latency_ms,
+                latency_us,
                 error: None,
             }
         }
@@ -129,17 +169,88 @@ fn probe_one(ip: &str, port: u16, options: &PortScanOptions) -> PortScanResult {
             } else {
                 PortState::FilteredOrTimeout
             };
+            let (latency_ms, latency_us) = crate::latency_pair(started);
             PortScanResult {
                 port,
                 state,
                 open: false,
                 banner: None,
                 fingerprint: None,
-                latency_ms: started.elapsed().as_millis(),
+                latency_ms,
+                latency_us,
                 error: Some(e.to_string()),
             }
         }
     }
+}
+
+/// Merge per-address results for one port into the single
+/// schema row for that port (one row per port, unchanged JSON):
+///
+/// * OPEN if any address is open; banner/fingerprint/latency come
+///   from the first open address in resolved order.
+/// * Else FILTERED_OR_TIMEOUT if any address filtered/timed out
+///   (that path may still hide a listener, so CLOSED would
+///   overclaim), with each address's error named.
+/// * Else CLOSED, likewise naming each address's error when more
+///   than one address was probed. A single-address result is
+///   returned exactly as probed.
+fn merge_address_results(results: Vec<(String, PortScanResult)>) -> PortScanResult {
+    debug_assert!(!results.is_empty());
+    if results.len() == 1 {
+        return results.into_iter().next().unwrap().1;
+    }
+    if let Some((_, open)) = results.iter().find(|(_, r)| r.open) {
+        return open.clone();
+    }
+    let filtered = results
+        .iter()
+        .any(|(_, r)| r.state == PortState::FilteredOrTimeout);
+    let mut merged = results
+        .iter()
+        .find(|(_, r)| {
+            if filtered {
+                r.state == PortState::FilteredOrTimeout
+            } else {
+                r.state == PortState::Closed
+            }
+        })
+        .map(|(_, r)| r.clone())
+        .unwrap_or_else(|| results[0].1.clone());
+    merged.error = Some(
+        results
+            .iter()
+            .map(|(addr, r)| {
+                format!("{addr}: {}", r.error.as_deref().unwrap_or("no error recorded"))
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    merged
+}
+
+/// Probe one port on every address in `addrs` (already bounded by
+/// the caller), in resolved order. All addresses are probed even
+/// after an open one is found; only the first open address gets a
+/// banner grab, later opens are connect-only.
+fn probe_port_all_addresses(
+    addrs: &[String],
+    port: u16,
+    options: &PortScanOptions,
+    pacer: Option<(&Pacer, Duration)>,
+) -> PortScanResult {
+    let mut found_open = false;
+    let mut results = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        let mut opts = options.clone();
+        if found_open {
+            opts.grab_banner = false;
+        }
+        let result = probe_one(addr, port, &opts, pacer);
+        found_open |= result.open;
+        results.push((addr.clone(), result));
+    }
+    merge_address_results(results)
 }
 
 /// Grab a service banner without losing it to TCP segmentation or a
@@ -195,8 +306,18 @@ pub(crate) fn grab_banner(stream: &mut TcpStream, port: u16, budget: Duration) -
     }
 
     read_until_line(stream, &mut buf, passive_until, MAX_BANNER_BYTES);
-    if buf.is_empty() && matches!(port, 80 | 8000 | 8080 | 8888) {
-        // Silent web port: probe, then read the response line.
+    // Wave 21: plain HTTP on a non-standard port (the common
+    // localhost/dev-server shape) was never fingerprinted, because
+    // only 80/8000/8080/8888 got the HEAD probe and an HTTP server
+    // says nothing until spoken to. Probe any silent port that is
+    // not a known non-HTTP service port; a greeting service has
+    // already identified itself passively by this point.
+    let known_non_http = matches!(
+        crate::checks::port_hint(port),
+        Some(kind) if kind != crate::checks::ServiceKind::Http
+    );
+    if buf.is_empty() && !known_non_http {
+        // Silent possibly-web port: probe, then read the response.
         let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
         if stream
             .write_all(b"HEAD / HTTP/1.0\r\nHost: scan\r\n\r\n")
@@ -210,20 +331,56 @@ pub(crate) fn grab_banner(stream: &mut TcpStream, port: u16, budget: Duration) -
         read_until_line(stream, &mut buf, deadline, MAX_BANNER_BYTES);
     }
 
-    let line: String = String::from_utf8_lossy(&buf)
+    // Wave 21: an HTTP status line alone fingerprints as "Http,
+    // product unknown" — the Server header that names the product
+    // is on the next line, which the old first-line-only grab
+    // discarded. Keep reading the (capped) header block so
+    // fingerprint_banner can extract product/version.
+    if buf.starts_with(b"HTTP/") && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let mut chunk = [0u8; 256];
+        while buf.len() < MAX_BANNER_BYTES {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+                break;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let take = n.min(MAX_BANNER_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                        || buf.windows(2).any(|w| w == b"\n\n")
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let banner: String = text
         .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
+        .take(16)
+        .map(|l| l.trim().chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
         .chars()
-        .take(200)
+        .take(512)
         .collect();
-    (!line.is_empty()).then_some(line)
+    (!banner.is_empty()).then_some(banner)
 }
 
 /// Scan `ports` on the single explicitly named `host`. Ports are sorted and
 /// deduplicated; more than [`MAX_PORTS_PER_SCAN`] distinct ports is an
-/// error, never a silent truncation.
+/// error, never a silent truncation. Each port is probed on every
+/// resolved address (up to [`MAX_ADDRESSES_PER_SCAN`]) and reported
+/// as one row: OPEN if open on any address (first open address's
+/// banner/fingerprint), else FILTERED_OR_TIMEOUT if any address
+/// filtered, else CLOSED.
 pub fn scan_ports(
     host: &str,
     ports: &[u16],
@@ -332,51 +489,66 @@ fn scan_ports_inner(
     if ports.is_empty() {
         return Err("portscan: no ports given".into());
     }
+    if ports.contains(&0) {
+        return Err("portscan: port 0 is not a valid target port".into());
+    }
     if ports.len() > MAX_PORTS_PER_SCAN {
         return Err(format!(
             "portscan: {} ports exceeds cap of {MAX_PORTS_PER_SCAN}",
             ports.len()
         ));
     }
+    // "[::1]" resolves as the bare IPv6 literal it denotes.
+    let host = host.trim();
+    let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(inner) if inner.parse::<std::net::Ipv6Addr>().is_ok() => inner,
+        _ => host,
+    };
     let host = crate::validate_host(host)?;
-    let resolved: Vec<String> = (host, 80)
+    let mut resolved: Vec<String> = Vec::new();
+    for addr in (host, 80)
         .to_socket_addrs()
         .map_err(|e| format!("dns {host}: {e}"))?
-        .map(|a| a.ip().to_string())
-        .collect();
-    let ip = resolved
-        .first()
+    {
+        let ip = addr.ip().to_string();
+        if !resolved.contains(&ip) {
+            resolved.push(ip);
+        }
+    }
+    if resolved.is_empty() {
+        return Err(format!("dns {host}: no addresses"));
+    }
+    // Probe every resolved address (bounded), not only the first:
+    // on a dual-stack name the first answer is often ::1 while the
+    // service listens only on IPv4 (or the reverse), and probing
+    // one address reported such open ports CLOSED.
+    let probed: Vec<String> = resolved
+        .iter()
+        .take(MAX_ADDRESSES_PER_SCAN)
         .cloned()
-        .ok_or_else(|| format!("dns {host}: no addresses"))?;
+        .collect();
 
     let concurrency = options.concurrency.clamp(1, MAX_SCAN_CONCURRENCY);
     let rate = options.rate_limit_per_sec.map(|r| r.max(1));
-    // Pace chunk starts so connection starts stay under the rate limit:
-    // a chunk of `concurrency` starts needs concurrency/rate seconds.
-    let chunk_interval = rate.map(|r| Duration::from_secs_f64(concurrency as f64 / r as f64));
+    let pacer = rate.map(|r| {
+        (Pacer::new(Instant::now()), Duration::from_secs_f64(1.0 / r as f64))
+    });
 
     let mut results = Vec::with_capacity(ports.len());
-    let mut next_chunk_at: Option<Instant> = None;
     for chunk in ports.chunks(concurrency) {
-        if let (Some(interval), Some(at)) = (chunk_interval, next_chunk_at) {
-            let now = Instant::now();
-            if at > now {
-                std::thread::sleep(at - now);
-            }
-            let _ = interval;
-        }
-        let chunk_start = Instant::now();
         let chunk_results: Vec<PortScanResult> = std::thread::scope(|s| {
             let handles: Vec<_> = chunk
                 .iter()
-                .map(|p| s.spawn(|| probe_one(&ip, *p, options)))
+                .map(|p| {
+                    s.spawn(|| {
+                        probe_port_all_addresses(&probed, *p, options,
+                            pacer.as_ref().map(|(m, i)| (m, *i)))
+                    })
+                })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         results.extend(chunk_results);
-        if let Some(interval) = chunk_interval {
-            next_chunk_at = Some(chunk_start + interval);
-        }
     }
     let open_ports = results.iter().filter(|r| r.open).map(|r| r.port).collect();
     Ok(PortScanReport {
@@ -386,7 +558,11 @@ fn scan_ports_inner(
         open_ports,
         concurrency,
         rate_limit_per_sec: rate,
-        elapsed_ms: started.elapsed().as_millis(),
+        elapsed_ms: {
+            let us = started.elapsed().as_micros();
+            (us + 999) / 1000
+        },
+        elapsed_us: started.elapsed().as_micros(),
     })
 }
 
@@ -485,7 +661,7 @@ mod tests {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nServer: test\r\n\r\n");
         });
         let banner = grab_banner(&mut stream, 8080, Duration::from_millis(900));
-        assert_eq!(banner.as_deref(), Some("HTTP/1.1 200 OK"));
+        assert_eq!(banner.as_deref(), Some("HTTP/1.1 200 OK\nServer: test"));
     }
 
     #[test]
@@ -495,6 +671,143 @@ mod tests {
         });
         let banner = grab_banner(&mut stream, 25, Duration::from_millis(600));
         assert_eq!(banner.as_deref(), Some("220 mail ready"));
+    }
+
+    #[test]
+    fn wave21_plain_http_on_ephemeral_port_fingerprinted() {
+        // Silent-until-spoken-to HTTP server on a non-standard port:
+        // must be probed (HEAD) and fingerprinted with product +
+        // version from the Server header, not "unknown".
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                assert!(String::from_utf8_lossy(&buf).starts_with("HEAD /"));
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nServer: nginx/1.25.4\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+        });
+        let report = scan_ports(
+            "127.0.0.1",
+            &[port],
+            &PortScanOptions { timeout: Duration::from_secs(2), ..Default::default() },
+        )
+        .unwrap();
+        let row = &report.ports[0];
+        assert!(row.open, "{row:?}");
+        let fp = row.fingerprint.as_ref().unwrap();
+        assert_eq!(fp.service, crate::checks::ServiceKind::Http, "{fp:?}");
+        assert_eq!(fp.product.as_deref(), Some("nginx"), "{fp:?}");
+        assert_eq!(fp.version.as_deref(), Some("1.25.4"), "{fp:?}");
+        assert!(fp.confidence >= 0.9, "{fp:?}");
+        // Latency measured in µs, ms rounded up — never a bare 0.
+        assert!(row.latency_us > 0 && row.latency_ms >= 1, "{row:?}");
+        assert!(report.elapsed_us > 0);
+    }
+
+    #[test]
+    fn scan_probes_every_resolved_address_not_only_first() {
+        // Listener only on IPv4 loopback. Where "localhost" also
+        // resolves to ::1 (often first), probing only the first
+        // resolved address reported this open port CLOSED.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.write_all(b"SSH-2.0-OpenSSH_9.6\r\n");
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let report = scan_ports(
+            "localhost",
+            &[port],
+            &PortScanOptions { timeout: Duration::from_secs(1), ..Default::default() },
+        )
+        .unwrap();
+        if report.resolved.iter().any(|a| a == "127.0.0.1") {
+            assert_eq!(report.open_ports, vec![port], "{report:?}");
+            assert_eq!(report.ports.len(), 1, "one row per port, schema unchanged");
+            assert_eq!(report.ports[0].state, PortState::Open);
+        }
+    }
+
+    fn result(state: PortState, error: Option<&str>) -> PortScanResult {
+        PortScanResult {
+            port: 443,
+            state,
+            open: state == PortState::Open,
+            banner: (state == PortState::Open).then(|| "banner".to_string()),
+            fingerprint: None,
+            latency_ms: 1,
+            latency_us: 1,
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn merge_address_results_first_open_filtered_dominates_closed() {
+        // Open on the second address wins over closed on the first.
+        let merged = merge_address_results(vec![
+            ("::1".into(), result(PortState::Closed, Some("refused"))),
+            ("127.0.0.1".into(), result(PortState::Open, None)),
+        ]);
+        assert!(merged.open && merged.state == PortState::Open);
+        assert_eq!(merged.banner.as_deref(), Some("banner"));
+        assert!(merged.error.is_none());
+        // No open: a filtered address dominates closed (that path
+        // may hide a listener), and every address is named.
+        let merged = merge_address_results(vec![
+            ("127.0.0.1".into(), result(PortState::Closed, Some("refused"))),
+            ("::1".into(), result(PortState::FilteredOrTimeout, Some("timed out"))),
+        ]);
+        assert_eq!(merged.state, PortState::FilteredOrTimeout);
+        let error = merged.error.unwrap();
+        assert!(error.contains("127.0.0.1: refused"), "{error}");
+        assert!(error.contains("::1: timed out"), "{error}");
+        // All closed stays closed, still naming each address.
+        let merged = merge_address_results(vec![
+            ("127.0.0.1".into(), result(PortState::Closed, Some("refused"))),
+            ("::1".into(), result(PortState::Closed, Some("refused"))),
+        ]);
+        assert_eq!(merged.state, PortState::Closed);
+        assert!(merged.error.unwrap().contains("::1: refused"));
+        // Single address is returned exactly as probed.
+        let merged = merge_address_results(vec![
+            ("127.0.0.1".into(), result(PortState::Closed, Some("refused"))),
+        ]);
+        assert_eq!(merged.error.as_deref(), Some("refused"));
+    }
+
+    #[test]
+    fn probe_all_addresses_open_only_on_second() {
+        // Deterministic form of the localhost case: nothing on
+        // ::1, listener on 127.0.0.1, probed in that order.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.write_all(b"SSH-2.0-OpenSSH_9.6\r\n");
+            }
+        });
+        let addrs = vec!["::1".to_string(), "127.0.0.1".to_string()];
+        let merged = probe_port_all_addresses(
+            &addrs,
+            port,
+            &PortScanOptions { timeout: Duration::from_secs(1), ..Default::default() },
+            None,
+        );
+        assert!(merged.open, "{merged:?}");
+        assert_eq!(
+            merged.fingerprint.as_ref().unwrap().service,
+            crate::checks::ServiceKind::Ssh
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! chat the bot belongs to, exactly like `send_message`.
 
 use crate::bot_api::{ApiError, BotApi, Transport};
-use crate::model::{redact_token_like, Message};
+use crate::model::{host_is_nonpublic, redact_token_like, Message};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,13 +149,45 @@ fn validate_source(source: &MediaSource) -> Result<String, ApiError> {
                 ApiError::InvalidRequest("media URL must be https://".into())
             })?;
             let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-            if authority.is_empty()
+            // Telegram fetches this URL itself: only a plain public
+            // host with a sane port, never credentials, backslash
+            // authority tricks, percent-encoded hosts, or a
+            // private/loopback address in any spelling.
+            let mut authority_ok = true;
+            let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+                match v6.split_once(']') {
+                    Some((h, "")) => (h, None),
+                    Some((h, p)) => match p.strip_prefix(':') {
+                        Some(port) => (h, Some(port)),
+                        None => { authority_ok = false; (h, None) }
+                    },
+                    None => { authority_ok = false; ("", None) }
+                }
+            } else {
+                match authority.rsplit_once(':') {
+                    Some((h, p)) => (h, Some(p)),
+                    None => (authority, None),
+                }
+            };
+            let port_ok = port
+                .map(|p| {
+                    !p.is_empty()
+                        && p.chars().all(|c| c.is_ascii_digit())
+                        && matches!(p.parse::<u32>(), Ok(1..=65535))
+                })
+                .unwrap_or(true);
+            if !authority_ok
+                || authority.is_empty()
                 || authority.contains('@')
+                || host_is_nonpublic(host)
+                || !port_ok
+                || url.len() > 2048
+                || url.contains('\\')
                 || url.chars().any(|c| c.is_control() || c.is_whitespace())
                 || redact_token_like(url) != url
             {
                 return Err(ApiError::InvalidRequest(
-                    "media URL must be a plain https URL without credentials".into(),
+                    "media URL must be a plain public https URL without credentials".into(),
                 ));
             }
             Ok(url.to_string())
@@ -264,7 +296,7 @@ impl<T: Transport> BotApi<T> {
         let content_type = content_type.trim().to_ascii_lowercase();
         if !kind.content_types().contains(&content_type.as_str()) {
             return Err(ApiError::InvalidRequest(format!(
-                "content type {content_type:?} is not allowed for {} (allowed: {})",
+                "content type is not allowed for {} (allowed: {})",
                 kind.field(),
                 kind.content_types().join(", ")
             )));
@@ -395,18 +427,26 @@ impl<T: Transport> BotApi<T> {
     pub fn get_file(&self, file_id: &str) -> Result<FileInfo, ApiError> {
         let file_id = validate_source(&MediaSource::FileId(file_id.to_string()))?;
         let result: Value = self.call_json("getFile", json!({ "file_id": file_id }))?;
+        // Server-supplied ids are untrusted: only carry values that
+        // pass the same shape checks as a caller-supplied file_id,
+        // and never a negative size.
+        let clean_id = |v: Option<&str>, min_len: usize| -> Option<String> {
+            v.filter(|id| {
+                (min_len..=512).contains(&id.len())
+                    && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && redact_token_like(id) == *id
+            })
+            .map(str::to_string)
+        };
         Ok(FileInfo {
-            file_id: result
-                .get("file_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&file_id)
-                .to_string(),
-            file_unique_id: result
-                .get("file_unique_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            file_size: result.get("file_size").and_then(Value::as_i64),
+            file_id: clean_id(result.get("file_id").and_then(Value::as_str), 10)
+                .unwrap_or_else(|| file_id.clone()),
+            file_unique_id: clean_id(result.get("file_unique_id").and_then(Value::as_str), 1)
+                .unwrap_or_default(),
+            file_size: result
+                .get("file_size")
+                .and_then(Value::as_i64)
+                .filter(|n| *n >= 0),
             has_file_path: result
                 .get("file_path")
                 .and_then(Value::as_str)
@@ -522,6 +562,15 @@ mod tests {
         assert!(api.send_media_upload(MediaKind::Photo, -1, "a.jpg", "image/jpeg", b"", &opts).is_err());
         assert!(api.send_media_upload(MediaKind::Photo, -1, "a.exe", "application/x-msdownload", b"MZ", &opts).is_err());
         assert!(api.send_media_upload(MediaKind::Document, -1, "a\"b.pdf", "application/pdf", b"%PDF", &opts).is_err());
+        // Private/loopback hosts, bad ports and backslash authorities
+        // are refused locally too.
+        for bad in ["https://127.0.0.1/a.jpg", "https://10.0.0.5/a.jpg",
+                    "https://[::1]/a.jpg", "https://localhost/a.jpg",
+                    "https://example.com:99999/a.jpg",
+                    "https://example.com\\@evil.example/a.jpg"] {
+            assert!(api.send_media(MediaKind::Photo, -1,
+                &MediaSource::Url(bad.into()), &opts).is_err(), "{bad}");
+        }
         assert_eq!(api.transport().call_count(), 0);
         assert_eq!(api.transport().multipart_calls.lock().unwrap().len(), 0);
         assert_eq!(sanitize_filename("C:\\Users\\ali\\report.pdf").unwrap(), "report.pdf");

@@ -27,7 +27,7 @@ use crate::ingestion::{
     IngestConfig, IngestSource, IngestStats, IngestStore, Ingestor, MemoryStore, VecMonitorSink,
     WEBHOOK_SECRET_ENV,
 };
-use crate::model::{BotToken, Update, TOKEN_ENV};
+use crate::model::{redact_token_like, BotToken, Update, TOKEN_ENV};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
@@ -313,6 +313,58 @@ fn api_failure_detail(context: &str, error: &ApiError) -> (CheckStatus, String, 
     }
 }
 
+/// Write-and-remove one uniquely named probe file in `dir`,
+/// creating the directory first like FileStore does. Refuses a
+/// symlinked directory, matching FileStore.
+fn probe_journal_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "journal directory is not a plain directory (symlink refused)",
+            ));
+        }
+    }
+    std::fs::create_dir_all(dir)?;
+    static PROBE_COUNTER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let n = PROBE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let probe = dir.join(format!(
+            ".readiness-probe-{}-{n}-{nanos}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&probe) {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(b"readiness")
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                let removed = std::fs::remove_file(&probe);
+                return result.and(removed);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique readiness probe file",
+    ))
+}
+
 /// Run the readiness self-check. `api`/`ingestor` are optional so the
 /// same command works before the token exists (honest unknowns) and
 /// in mock mode. This function only reads: `getMe`,
@@ -350,7 +402,12 @@ pub fn readiness_report<T: Transport, S: IngestStore>(
     match api {
         Some(api) => match api.get_me() {
             Ok(me) if me.is_bot => {
-                bot_username = me.username.clone();
+                // Server-supplied username is untrusted free text:
+                // only a plain Telegram username shape is carried.
+                bot_username = me.username.clone().filter(|u| {
+                    (5..=32).contains(&u.chars().count())
+                        && u.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
                 bot_user_id = Some(me.id);
                 checks.push(ReadinessCheck::new(
                     "bot_identity",
@@ -359,7 +416,7 @@ pub fn readiness_report<T: Transport, S: IngestStore>(
                     format!(
                         "bot id {}{}",
                         me.id,
-                        me.username
+                        bot_username
                             .as_deref()
                             .map(|u| format!(", @{u}"))
                             .unwrap_or_default()
@@ -508,14 +565,14 @@ pub fn readiness_report<T: Transport, S: IngestStore>(
     }
 
     // 5. Journal writability probe (creates the directory like
-    // FileStore does, writes and removes one probe file).
+    // FileStore does, writes and removes one probe file). The
+    // probe name is unique per call and created with create_new:
+    // the old predictable `.readiness-probe-<pid>` name let a
+    // pre-planted symlink redirect the probe write onto another
+    // file (truncating it) in a shared journal directory.
     match &inputs.journal_dir {
         Some(dir) => {
-            let probe = dir.join(format!(".readiness-probe-{}", std::process::id()));
-            let result = std::fs::create_dir_all(dir).and_then(|()| {
-                std::fs::write(&probe, b"readiness")?;
-                std::fs::remove_file(&probe)
-            });
+            let result = probe_journal_dir(dir);
             match result {
                 Ok(()) => checks.push(ReadinessCheck::new(
                     "journal_writable",
@@ -638,20 +695,32 @@ pub fn readiness_report<T: Transport, S: IngestStore>(
             Some("Create a private test group you own, add the bot, promote it to administrator, then register the chat."),
         ));
     } else if let (Some(api), Some(bot_id)) = (api, bot_user_id) {
+        if inputs.registered_chat_ids.len() > 20 {
+            checks.push(ReadinessCheck::new(
+                "chat_admin",
+                "Registered chats",
+                CheckStatus::Warn,
+                format!(
+                    "{} chats registered; only the first 20 are checked",
+                    inputs.registered_chat_ids.len()
+                ),
+                Some("Run readiness again after trimming the registered list to verify the rest."),
+            ));
+        }
         for chat_id in inputs.registered_chat_ids.iter().take(20) {
             match api.get_chat_member(*chat_id, bot_id) {
                 Ok(member) if member.is_admin() => checks.push(ReadinessCheck::new(
                     "chat_admin",
                     "Bot admin in chat",
                     CheckStatus::Pass,
-                    format!("chat {chat_id}: bot is {}", member.status),
+                    format!("chat {chat_id}: bot is {}", redact_token_like(&member.status).chars().filter(|c| !c.is_control()).take(32).collect::<String>()),
                     None,
                 )),
                 Ok(member) => checks.push(ReadinessCheck::new(
                     "chat_admin",
                     "Bot admin in chat",
                     CheckStatus::Fail,
-                    format!("chat {chat_id}: bot is only '{}'", member.status),
+                    format!("chat {chat_id}: bot is only '{}'", redact_token_like(&member.status).chars().filter(|c| !c.is_control()).take(32).collect::<String>()),
                     Some("Promote the bot to administrator in that chat (grant Delete messages / Ban users only if wanted)."),
                 )),
                 Err(e) => {
@@ -700,9 +769,15 @@ pub fn readiness_report<T: Transport, S: IngestStore>(
         Some("Follow the wave-12 real-bot checklist; keep real_telegram_proven false until it passes."),
     ));
 
+    // Unknown areas (other than the always-unknown real-Telegram
+    // proof) count as warnings: a check that never ran must not
+    // produce a ready verdict.
     let verdict = if checks.iter().any(|c| c.status == CheckStatus::Fail) {
         ReadinessVerdict::NotReady
-    } else if checks.iter().any(|c| c.status == CheckStatus::Warn) {
+    } else if checks.iter().any(|c| {
+        c.status == CheckStatus::Warn
+            || (c.status == CheckStatus::Unknown && c.id != "real_telegram_proof")
+    }) {
         ReadinessVerdict::ReadyWithWarnings
     } else {
         ReadinessVerdict::ReadyForRealBotTest
@@ -786,10 +861,28 @@ pub fn mock_readiness_report() -> ReadinessReport {
         let _ = ingestor.ingest(&update, IngestSource::Replay, now);
     }
 
-    let journal_dir = std::env::temp_dir().join(format!(
-        "unified-telegram-readiness-mock-{}",
-        std::process::id()
-    ));
+    // Unique mock journal directory, created exclusively: the old
+    // predictable pid-only name in the shared temp directory let a
+    // pre-planted symlink redirect the probe (and the cleanup)
+    // onto another directory.
+    static MOCK_COUNTER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let journal_dir = loop {
+        let n = MOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = std::env::temp_dir().join(format!(
+            "unified-telegram-readiness-mock-{}-{n}-{nanos}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break candidate,
+        }
+    };
     let inputs = ReadinessInputs {
         mode: ReadinessMode::Polling,
         token_present: true,
@@ -959,5 +1052,54 @@ mod tests {
         assert_eq!(report.verdict, ReadinessVerdict::NotReady, "missing token fails");
         assert!(report.count(CheckStatus::Unknown) >= 3);
         assert!(!report.real_telegram_proven);
+    }
+
+    #[test]
+    fn unchecked_areas_do_not_yield_ready_verdict() {
+        // Token flag set and a chat registered, but nothing was
+        // actually checked (no API, no ingestor, no journal): the
+        // verdict must not claim ready-for-test.
+        let inputs = ReadinessInputs {
+            token_present: true,
+            registered_chat_ids: vec![-1001],
+            ..Default::default()
+        };
+        let report = readiness_report::<MockTransport, MemoryStore>(None, None, &inputs);
+        assert_eq!(report.verdict, ReadinessVerdict::ReadyWithWarnings);
+    }
+
+    #[test]
+    fn journal_probe_never_follows_a_planted_symlink() {
+        // A symlink planted at the old predictable probe name must
+        // not be truncated by the probe, and the probe still passes.
+        let dir = std::env::temp_dir().join(format!(
+            "unified-telegram-readiness-probe-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep me").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            &victim,
+            dir.join(format!(".readiness-probe-{}", std::process::id())),
+        )
+        .unwrap();
+        let mut inputs = base_inputs();
+        inputs.journal_dir = Some(dir.clone());
+        let report = report_with(MockTransport::new(), inputs);
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.id == "journal_writable")
+            .expect("journal check present");
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me",
+            "probe must not write through a planted symlink");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

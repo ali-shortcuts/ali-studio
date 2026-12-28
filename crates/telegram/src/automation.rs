@@ -62,6 +62,10 @@ pub struct Rule {
 pub const MAX_RULES: usize = 200;
 /// Most keywords one keyword rule may hold.
 pub const MAX_KEYWORDS_PER_RULE: usize = 64;
+/// Most (chat, sender) warning counters tracked. Past the cap the
+/// lowest counter is evicted for a new sender, so a flood of
+/// distinct warned senders cannot grow the map without bound.
+pub const MAX_TRACKED_WARNING_SENDERS: usize = 10_000;
 
 impl Rule {
     /// Wave-16 fail-safe validation. An invalid rule is *skipped* by
@@ -75,12 +79,18 @@ impl Rule {
         if self.id.trim().is_empty() || self.id.len() > 64 {
             out.push("rule id must be 1..=64 characters".to_string());
         }
+        if self.id.chars().any(|c| c.is_control()) || redact_token_like(&self.id) != self.id {
+            out.push("rule id must not contain control characters or a bot token".to_string());
+        }
         if self.chat_id == 0 {
             out.push("rule chat_id must be a real chat id, not 0".to_string());
         }
         match &self.trigger {
             Trigger::Keyword(words) => {
-                if words.is_empty() || words.iter().all(|w| w.trim().is_empty()) {
+                // Any blank keyword invalidates the rule: a lone
+                // " " beside a real keyword would otherwise match
+                // every message containing a space.
+                if words.is_empty() || words.iter().any(|w| w.trim().is_empty()) {
                     out.push("keyword rule needs at least one non-empty keyword".to_string());
                 }
                 if words.len() > MAX_KEYWORDS_PER_RULE {
@@ -98,6 +108,9 @@ impl Rule {
             Trigger::SpamScoreAtLeast(0) => {
                 out.push("spam-score threshold must be at least 1".to_string())
             }
+            Trigger::SpamScoreAtLeast(n) if *n > 100 => {
+                out.push("spam-score threshold must be at most 100 (the score range)".to_string())
+            }
             _ => {}
         }
         out
@@ -112,8 +125,25 @@ impl Rule {
         }
         match &self.trigger {
             Trigger::Keyword(words) => {
+                // Plain substring alone is trivially evaded by
+                // spacing, punctuation, leetspeak, look-alike
+                // letters or letter-stretching; match through the
+                // same normalization antispam/reporting use, so a
+                // keyword rule and the scorers cannot disagree.
+                // A punctuation-only keyword normalizes to empty
+                // and keeps plain matching only (an empty needle
+                // would match every message).
                 let lower = message.body().to_lowercase();
-                words.iter().any(|w| !w.is_empty() && lower.contains(&w.to_lowercase()))
+                let normalized = crate::antispam::normalize_scam_text(message.body());
+                let collapsed = crate::antispam::collapse_repeats(&normalized);
+                words.iter().any(|w| {
+                    let w = w.trim();
+                    !w.is_empty()
+                        && (lower.contains(&w.to_lowercase())
+                            || crate::antispam::scam_phrase_matches(
+                                &normalized, &collapsed, w,
+                            ))
+                })
             }
             Trigger::LinkCount(min) => {
                 let raw = message.body().to_lowercase();
@@ -128,6 +158,14 @@ impl Rule {
 
 /// What the engine decided for one message. In dry-run every variant is
 /// reported as `would_*` and nothing is executed or queued as approved.
+///
+/// Wave 21: [`Decision::WouldQueueForReview`] is the preview-only
+/// form ([`AutomationEngine::preview`]): a dry-run preview queues
+/// nothing, so it must never report `QueuedForReview` or a pending
+/// count the persistent review list will not show. A live ingestion
+/// run still queues proposals for a human even in dry-run (dry-run
+/// there means warn/delete are not executed), and reports the real
+/// `QueuedForReview` with its journaled id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
@@ -135,6 +173,50 @@ pub enum Decision {
     Warn { chat_id: i64, user_id: i64, rule_id: String },
     Delete { chat_id: i64, message_id: i64, rule_id: String },
     QueuedForReview { review_id: u64, rule_id: String },
+    WouldQueueForReview { rule_id: String },
+}
+
+impl Decision {
+    /// True only when an item really entered the review queue.
+    pub fn is_queued(&self) -> bool {
+        matches!(self, Decision::QueuedForReview { .. })
+    }
+    /// True for the preview-only would-queue outcome.
+    pub fn would_queue(&self) -> bool {
+        matches!(self, Decision::WouldQueueForReview { .. })
+    }
+    /// One-line English wording that cannot be misread as applied
+    /// or queued when it was only previewed.
+    pub fn summary_en(&self, dry_run: bool) -> String {
+        match self {
+            Decision::NoMatch => {
+                "No rule matched; nothing was applied or queued.".to_string()
+            }
+            Decision::Warn { rule_id, .. } if dry_run => format!(
+                "Dry-run preview: rule {rule_id} would warn the sender; \
+                 no warning was sent or counted."
+            ),
+            Decision::Warn { rule_id, .. } => {
+                format!("Rule {rule_id} warned the sender.")
+            }
+            Decision::Delete { rule_id, .. } if dry_run => format!(
+                "Dry-run preview: rule {rule_id} would delete the message; \
+                 nothing was deleted."
+            ),
+            Decision::Delete { rule_id, .. } => {
+                format!("Rule {rule_id} deleted the message.")
+            }
+            Decision::QueuedForReview { review_id, rule_id } => format!(
+                "Rule {rule_id} queued review item {review_id} for a human; \
+                 nothing was auto-applied."
+            ),
+            Decision::WouldQueueForReview { rule_id } => format!(
+                "Dry-run preview: rule {rule_id} would queue this for human \
+                 review in a live ingestion run; this preview queued \
+                 nothing, so the review list will not show it."
+            ),
+        }
+    }
 }
 
 /// One item awaiting a human decision. Carries ids and signal codes
@@ -164,10 +246,16 @@ pub enum ReviewStatus {
 /// Human review queue. Approving a destructive proposal returns the
 /// action plus a confirmation bound to it, ready for
 /// `BotApi::moderate`; rejecting simply closes the item.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct ReviewQueue {
     items: Vec<ReviewItem>,
     next_id: u64,
+}
+
+impl Default for ReviewQueue {
+    fn default() -> Self {
+        ReviewQueue::new()
+    }
 }
 
 impl ReviewQueue {
@@ -189,7 +277,7 @@ impl ReviewQueue {
     }
     /// Restore queue state rebuilt from the ingestion journal/snapshot.
     pub fn restore(&mut self, items: Vec<ReviewItem>, next_id: u64) {
-        self.next_id = next_id.max(items.iter().map(|i| i.id + 1).max().unwrap_or(1));
+        self.next_id = next_id.max(items.iter().map(|i| i.id.saturating_add(1)).max().unwrap_or(1)).max(1);
         self.items = items;
     }
     /// Insert one already-journaled item during replay/apply. Returns
@@ -198,13 +286,13 @@ impl ReviewQueue {
         if self.items.iter().any(|i| i.id == item.id) {
             return false;
         }
-        self.next_id = self.next_id.max(item.id + 1);
+        self.next_id = self.next_id.max(item.id.saturating_add(1));
         self.items.push(item);
         true
     }
     fn push(&mut self, mut item: ReviewItem) -> u64 {
-        item.id = self.next_id;
-        self.next_id += 1;
+        item.id = self.next_id.max(1);
+        self.next_id = item.id.saturating_add(1);
         let id = item.id;
         self.items.push(item);
         id
@@ -218,7 +306,7 @@ impl ReviewQueue {
             match i.status {
                 ReviewStatus::Pending => {
                     st.pending += 1;
-                    let age = (now - i.created_at).max(0);
+                    let age = now.saturating_sub(i.created_at).max(0);
                     st.oldest_pending_age_secs = st.oldest_pending_age_secs.max(age);
                     if age > 86_400 { st.pending_over_24h += 1; }
                     match i.proposed {
@@ -236,7 +324,7 @@ impl ReviewQueue {
     /// Ids of pending items older than `secs`, oldest first.
     pub fn pending_older_than(&self, now: i64, secs: i64) -> Vec<u64> {
         let mut v: Vec<&ReviewItem> = self.items.iter()
-            .filter(|i| i.status == ReviewStatus::Pending && now - i.created_at > secs)
+            .filter(|i| i.status == ReviewStatus::Pending && now.saturating_sub(i.created_at) > secs)
             .collect();
         v.sort_by_key(|i| i.created_at);
         v.iter().map(|i| i.id).collect()
@@ -262,6 +350,9 @@ impl ReviewQueue {
         approved_by: &str,
         now: i64,
     ) -> Result<Option<(ModerationAction, HumanConfirmation)>, String> {
+        if approved_by.trim().is_empty() || approved_by.chars().count() > 128 {
+            return Err("approver identity must be a non-empty name".to_string());
+        }
         let item = self
             .items
             .iter_mut()
@@ -269,6 +360,16 @@ impl ReviewQueue {
             .ok_or_else(|| format!("review item {id} not found"))?;
         if item.status != ReviewStatus::Pending {
             return Err(format!("review item {id} is not pending"));
+        }
+        // A restored/crafted item whose proposal targets a different
+        // chat/user than the item itself must never be approved as if
+        // it were the proposal the human reviewed.
+        if let Some(action) = item.proposed {
+            if action.chat_id() != item.chat_id || action.user_id() != item.user_id {
+                return Err(format!(
+                    "review item {id} proposal does not match its chat/user; refusing to approve"
+                ));
+            }
         }
         item.status = ReviewStatus::Approved;
         Ok(item
@@ -378,13 +479,38 @@ impl AutomationEngine {
         warnings: Vec<(i64, i64, u32)>,
     ) {
         self.queue.restore(items, next_id);
+        // Saved state is untrusted: keep the highest counters.
+        let mut warnings = warnings;
+        warnings.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        warnings.dedup_by_key(|w| (w.0, w.1));
+        warnings.truncate(MAX_TRACKED_WARNING_SENDERS);
         self.warnings = warnings.into_iter().map(|(c, u, n)| ((c, u), n)).collect();
+    }
+
+    /// Make room for one new warning counter, evicting the lowest
+    /// existing counter (deterministic tie-break) at the cap.
+    fn make_warning_room(&mut self, key: (i64, i64)) {
+        if self.warnings.contains_key(&key)
+            || self.warnings.len() < MAX_TRACKED_WARNING_SENDERS
+        {
+            return;
+        }
+        if let Some(victim) = self
+            .warnings
+            .iter()
+            .min_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+            .map(|(k, _)| *k)
+        {
+            self.warnings.remove(&victim);
+        }
     }
 
     /// Count one journaled warning during replay (live path counts via
     /// `evaluate`; replay must not re-evaluate rules).
     pub fn record_warning(&mut self, chat_id: i64, user_id: i64) {
-        *self.warnings.entry((chat_id, user_id)).or_default() += 1;
+        self.make_warning_room((chat_id, user_id));
+        let e = self.warnings.entry((chat_id, user_id)).or_default();
+        *e = e.saturating_add(1);
     }
 
 
@@ -400,10 +526,10 @@ impl AutomationEngine {
         let mut seen = std::collections::HashSet::new();
         for r in &self.rules {
             for problem in r.validate() {
-                out.push(format!("rule {} (chat {}): {problem}", r.id, r.chat_id));
+                out.push(format!("rule {} (chat {}): {problem}", redact_token_like(&r.id), r.chat_id));
             }
             if !seen.insert((r.chat_id, r.id.clone())) {
-                out.push(format!("duplicate rule id {} for chat {}", r.id, r.chat_id));
+                out.push(format!("duplicate rule id {} for chat {}", redact_token_like(&r.id), r.chat_id));
             }
         }
         out
@@ -439,7 +565,12 @@ impl AutomationEngine {
                     RuleAction::QueueReview => "queue the message for human review",
                 };
                 if self.dry_run {
-                    format!("Dry-run: rule {} would {verb}; nothing is applied.", r.id)
+                    format!(
+                        "Dry-run preview: rule {} would {verb} in a live run; \
+                         this preview applies and queues nothing, so the \
+                         review list will not show it.",
+                        r.id
+                    )
                 } else {
                     format!("Rule {} would {verb}.", r.id)
                 }
@@ -456,7 +587,7 @@ impl AutomationEngine {
             sender_warnings,
             next_warning_escalates: self.warn_escalation_threshold > 0
                 && matches!(chosen.map(|r| r.action), Some(RuleAction::Warn))
-                && (sender_warnings + 1) % self.warn_escalation_threshold == 0,
+                && sender_warnings.saturating_add(1) % self.warn_escalation_threshold == 0,
         }
     }
 
@@ -482,8 +613,9 @@ impl AutomationEngine {
             RuleAction::Warn => {
                 if !self.dry_run {
                     let count = {
+                        self.make_warning_room((message.chat.id, user_id));
                         let e = self.warnings.entry((message.chat.id, user_id)).or_default();
-                        *e += 1;
+                        *e = e.saturating_add(1);
                         *e
                     };
                     // Wave-16 escalation: every Nth warning proposes
@@ -507,7 +639,7 @@ impl AutomationEngine {
                                 proposed: Some(ModerationAction::Restrict {
                                     chat_id: message.chat.id,
                                     user_id,
-                                    until_date: now + 86_400,
+                                    until_date: now.saturating_add(86_400),
                                 }),
                                 spam_score: score.value,
                                 signal_codes: score.signals.iter()
@@ -530,7 +662,7 @@ impl AutomationEngine {
                     RuleAction::ProposeRestrict => Some(ModerationAction::Restrict {
                         chat_id: message.chat.id,
                         user_id,
-                        until_date: now + 86_400,
+                        until_date: now.saturating_add(86_400),
                     }),
                     RuleAction::ProposeBan => Some(ModerationAction::Ban {
                         chat_id: message.chat.id,
@@ -555,6 +687,65 @@ impl AutomationEngine {
             }
         };
         (decision, score)
+    }
+
+    /// Wave-21 dry-run preview: exactly what `evaluate` would
+    /// decide, with zero state change — no warning counted, nothing
+    /// queued. Queue outcomes come back as
+    /// [`Decision::WouldQueueForReview`], never `QueuedForReview`,
+    /// so a preview cannot claim a pending item the persistent
+    /// review list will not show.
+    pub fn preview(
+        &self,
+        message: &Message,
+        ctx: &ScoreContext,
+        now: i64,
+    ) -> (Decision, SpamScore) {
+        let mut clone = self.clone();
+        clone.dry_run = true;
+        let (decision, score) = clone.evaluate(message, ctx, now);
+        let decision = match decision {
+            Decision::QueuedForReview { rule_id, .. } => {
+                Decision::WouldQueueForReview { rule_id }
+            }
+            other => other,
+        };
+        (decision, score)
+    }
+
+    /// JSON shape for the automation dry-run command: applied and
+    /// queued are explicit booleans, `review_queue_pending` is the
+    /// real (unchanged) queue, and the wording says a preview item
+    /// will not appear in the review list.
+    pub fn preview_json(
+        &self,
+        message: &Message,
+        ctx: &ScoreContext,
+        now: i64,
+    ) -> serde_json::Value {
+        let explanation = self.explain(message, ctx);
+        let (decision, score) = self.preview(message, ctx, now);
+        serde_json::json!({
+            "dry_run": true,
+            "applied": false,
+            "queued": false,
+            "would_queue": decision.would_queue(),
+            "decision": decision,
+            "decision_wording_en": decision.summary_en(true),
+            "spam_score": score.value,
+            "spam_band": score.band(),
+            "spam_summary_en": score.summary_en(),
+            "spam_signals": score.signals.iter().map(|s| serde_json::json!({
+                "code": s.code, "points": s.points, "note": s.note,
+            })).collect::<Vec<_>>(),
+            "review_queue_pending": self.queue.pending().len(),
+            "rule_validation_problems": self.validate_rules(),
+            "explanation": explanation,
+            "note": "dry-run preview only: nothing was warned, deleted, queued, \
+                     reported or sent, and the review list will not show this \
+                     preview; destructive actions are only ever proposed for \
+                     human review in a live ingestion run",
+        })
     }
 }
 
@@ -665,10 +856,15 @@ pub fn normalize_target(value: &str) -> String {
 
 /// In-memory Reporting Center store (persistence belongs to the unified
 /// tool's store; this is the validated domain logic).
-#[derive(Default)]
 pub struct ReportingCenter {
     reports: Vec<Report>,
     next_id: u64,
+}
+
+impl Default for ReportingCenter {
+    fn default() -> Self {
+        ReportingCenter::new()
+    }
 }
 
 impl ReportingCenter {
@@ -702,16 +898,30 @@ impl ReportingCenter {
         if normalize_target(&target_value).is_empty() {
             return Err("report target must not be empty".to_string());
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        if category == ReportCategory::Other
+            && category_detail.as_deref().map(str::trim).unwrap_or("").is_empty()
+        {
+            return Err("category Other must name the exact genuine category".to_string());
+        }
+        let title = title.into();
+        let description = description.into();
+        if target_value.chars().count() > 512
+            || category_detail.as_deref().map(|d| d.chars().count() > 200).unwrap_or(false)
+            || title.chars().count() > 500 || description.chars().count() > 10_000 {
+            return Err("report title or description is too long".to_string());
+        }
+        let id = self.next_id.max(1);
+        self.next_id = id.saturating_add(1);
+        // Token-shaped text is redacted on the way in, exactly like
+        // evidence bundles: it must never reach storage or exports.
         self.reports.push(Report {
             id,
             target_type,
-            target_value,
+            target_value: redact_token_like(&target_value),
             category,
-            category_detail,
-            title: title.into(),
-            description: description.into(),
+            category_detail: category_detail.map(|d| redact_token_like(&d)),
+            title: redact_token_like(&title),
+            description: redact_token_like(&description),
             evidence: Vec::new(),
             status: ReportStatus::Draft,
             created_at: now,
@@ -733,6 +943,16 @@ impl ReportingCenter {
         if item.content.trim().is_empty() {
             return Err("evidence content must not be empty".to_string());
         }
+        if item.content.chars().count() > 4096 || report.evidence.len() >= 200 {
+            return Err("evidence item is too long or the bundle is full".to_string());
+        }
+        // Once submitted, the bundle Telegram received is fixed;
+        // late evidence belongs in a new draft, not this record.
+        if !matches!(report.status, ReportStatus::Draft | ReportStatus::Ready) {
+            return Err("evidence can only be added before submission".to_string());
+        }
+        let mut item = item;
+        item.content = redact_token_like(&item.content);
         report.evidence.push(item);
         report.updated_at = now;
         Ok(())
@@ -1038,5 +1258,61 @@ mod tests {
         dry.evaluate(&msg("prize"), &ScoreContext::default(), 0);
         assert_eq!(dry.warning_count(-1001, 42), 0);
         assert!(dry.queue.pending().is_empty());
+    }
+
+    #[test]
+    fn whitespace_keyword_never_matches_and_report_store_guards() {
+        // A whitespace-only keyword beside a real one must not turn
+        // the rule into "matches every message with a space".
+        let rules = vec![Rule {
+            id: "kw".into(), chat_id: -1001,
+            trigger: Trigger::Keyword(vec!["prize".into(), " ".into()]),
+            action: RuleAction::Delete, enabled: true,
+        }];
+        assert!(!rules[0].is_valid());
+        let mut engine = AutomationEngine::new(rules, false);
+        let (decision, _) = engine.evaluate(&msg("hello world"), &ScoreContext::default(), 0);
+        assert_eq!(decision, Decision::NoMatch);
+        // Reporting store: token-shaped text is redacted on the way
+        // in, Other needs its exact category, and a submitted report
+        // no longer accepts new evidence.
+        let mut center = ReportingCenter::default();
+        assert!(center.create(ReportTargetType::Username, "@suspect",
+            ReportCategory::Other, None, "t", "d", 100).is_err());
+        let id = center.create(ReportTargetType::Username, "@suspect",
+            ReportCategory::ScamFraud, None,
+            "leak 123456789:AAEexampleTokenValue_1234567890abc", "d", 100).unwrap();
+        assert_eq!(id, 1, "default store ids start at 1");
+        assert!(!center.get(id).unwrap().title.contains("AAEexample"));
+        center.add_evidence(id, EvidenceItem {
+            kind: EvidenceKind::Quote, content: "quote".into(), observed_at: 100,
+        }, 101).unwrap();
+        center.set_status(id, ReportStatus::Ready, 102).unwrap();
+        center.set_status(id, ReportStatus::Submitted, 103).unwrap();
+        assert!(center.add_evidence(id, EvidenceItem {
+            kind: EvidenceKind::Quote, content: "late".into(), observed_at: 104,
+        }, 104).is_err());
+    }
+
+    #[test]
+    fn warning_counters_are_capped_and_keyword_evasion_matches() {
+        let mut engine = AutomationEngine::new(vec![], true);
+        for user in 0..(MAX_TRACKED_WARNING_SENDERS as i64 + 5) {
+            engine.record_warning(-1001, user);
+        }
+        assert!(engine.warnings_snapshot().len() <= MAX_TRACKED_WARNING_SENDERS);
+        // Keyword rules match through spacing/leetspeak/stretching.
+        let rule = Rule {
+            id: "kw".into(), chat_id: -1001,
+            trigger: Trigger::Keyword(vec!["guaranteed profit".into()]),
+            action: RuleAction::QueueReview, enabled: true,
+        };
+        let mut engine = AutomationEngine::new(vec![rule], true);
+        for text in ["guaranteed-profit", "gu4ranteed pr0fit", "guaranteeeed profit"] {
+            let (decision, _) = engine.evaluate(
+                &msg(text), &ScoreContext::default(), 1_700_000_000);
+            assert!(decision.is_queued() || decision.would_queue(),
+                "{text} evaded the keyword rule: {decision:?}");
+        }
     }
 }

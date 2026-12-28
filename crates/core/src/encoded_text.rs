@@ -25,7 +25,13 @@ use std::sync::{Mutex, OnceLock};
 const XOR_KEY: u8 = 0xA5;
 
 fn decode_hex_xor(hex: &str) -> String {
+    // Fail closed: a typo'd table entry (odd length, non-hex)
+    // used to decode nibble-by-nibble into a garbage keyword
+    // that silently never matches. Empty is visible in tests.
     let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 || !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
+    }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     let mut i = 0;
     while i + 1 < bytes.len() {
@@ -35,6 +41,15 @@ fn decode_hex_xor(hex: &str) -> String {
         i += 2;
     }
     String::from_utf8(out).unwrap_or_default()
+}
+
+fn split_words(text: &'static str) -> &'static [&'static str] {
+    let words: Vec<&'static str> = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').collect()
+    };
+    Box::leak(words.into_boxed_slice())
 }
 
 /// Decode one encoded data-table string (see module docs). Cached:
@@ -68,17 +83,14 @@ pub fn dwords(hex: &'static str) -> &'static [&'static str] {
             return words;
         }
         let text: &'static str = Box::leak(decode_hex_xor(hex).into_boxed_str());
-        let words: Vec<&'static str> = if text.is_empty() {
-            Vec::new()
-        } else {
-            text.split('\n').collect()
-        };
-        let leaked: &'static [&'static str] = Box::leak(words.into_boxed_slice());
+        let leaked = split_words(text);
         map.insert(hex, leaked);
         return leaked;
     }
+    // Poisoned lock: same empty-text rule as the cached path
+    // (this path used to yield [""] for an empty table).
     let text: &'static str = Box::leak(decode_hex_xor(hex).into_boxed_str());
-    Box::leak(text.split('\n').collect::<Vec<_>>().into_boxed_slice())
+    split_words(text)
 }
 
 #[cfg(test)]

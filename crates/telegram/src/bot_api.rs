@@ -16,8 +16,8 @@
 //!   scraping, unban/limit bypass. There is no code path for them.
 
 use crate::model::{
-    redact_token_like, BotToken, Chat, ChatMember, HumanConfirmation, Message,
-    ModerationAction, Update, User,
+    host_is_nonpublic, redact_token_like, BotToken, Chat, ChatMember, HumanConfirmation,
+    Message, ModerationAction, Update, User,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -159,18 +159,20 @@ impl BackoffPolicy {
             return Some(asked.min(self.max_retry_after.max(Duration::from_secs(1))));
         }
         let shift = consecutive_failures.saturating_sub(1).min(16);
+        // The cap is a cap: a base above it, or jitter on top of it,
+        // must not produce a delay beyond the configured maximum.
         let grown = self
             .base
             .checked_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX))
             .unwrap_or(self.cap)
-            .min(self.cap.max(self.base));
+            .min(self.cap);
         let jitter = if jitter_unit.is_finite() {
             jitter_unit.clamp(0.0, 1.0)
         } else {
             0.0
         };
         let extra = grown.mul_f64(0.25 * jitter);
-        Some(grown + extra)
+        Some((grown + extra).min(self.cap.max(grown)))
     }
 }
 
@@ -212,8 +214,13 @@ pub(crate) fn multipart_body(
     bytes: &[u8],
 ) -> Result<Vec<u8>, ApiError> {
     let clean = |v: &str| !v.chars().any(|c| c == '"' || c == '\r' || c == '\n');
-    if !clean(boundary) || !clean(file_field) || !clean(filename) || !clean(content_type)
-        || fields.iter().any(|(k, _)| !clean(k))
+    // Field *values* (e.g. a caption) must not be able to forge extra
+    // form fields: no boundary delimiter anywhere in a value.
+    let delimiter = format!("--{boundary}");
+    if boundary.is_empty()
+        || !clean(boundary) || !clean(file_field) || !clean(filename) || !clean(content_type)
+        || fields.iter().any(|(k, v)| !clean(k) || v.contains(&delimiter))
+        || content_type.contains(';')
     {
         return Err(ApiError::InvalidRequest(
             "multipart field/filename contains a quote or line break".into(),
@@ -301,13 +308,51 @@ impl HttpTransport {
     pub fn with_base(base: impl Into<String>) -> Result<HttpTransport, String> {
         let base = base.into();
         let trimmed = base.trim_end_matches('/').to_string();
-        if let Some(rest) = trimmed.strip_prefix("http://") {
-            let host = rest.split(['/', ':']).next().unwrap_or("");
-            if !matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
-                return Err("plain HTTP Bot API base is only allowed for loopback".to_string());
-            }
-        } else if !trimmed.starts_with("https://") {
+        // The token rides in the request path built from this base,
+        // so the base itself must be a plain origin (+ optional path
+        // prefix): no credentials, query, fragment, whitespace or
+        // control characters that could reshape the request line.
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            || trimmed.contains(['?', '#', '\\'])
+        {
+            return Err("Bot API base must be a plain https origin".to_string());
+        }
+        let (scheme, rest) = trimmed
+            .split_once("://")
+            .ok_or_else(|| "Bot API base must be https:// (http:// only for loopback)".to_string())?;
+        if scheme != "https" && scheme != "http" {
             return Err("Bot API base must be https:// (http:// only for loopback)".to_string());
+        }
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err("Bot API base must have a plain host without credentials".to_string());
+        }
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+            match v6.split_once(']') {
+                Some((h, "")) => (h, None),
+                Some((h, p)) => match p.strip_prefix(':') {
+                    Some(port) => (h, Some(port)),
+                    None => return Err("Bot API base host is malformed".to_string()),
+                },
+                None => return Err("Bot API base host is malformed".to_string()),
+            }
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (authority, None),
+            }
+        };
+        if host.is_empty() {
+            return Err("Bot API base host is malformed".to_string());
+        }
+        if let Some(port) = port {
+            match port.parse::<u32>() {
+                Ok(1..=65535) => {}
+                _ => return Err("Bot API base port must be 1..=65535".to_string()),
+            }
+        }
+        if scheme == "http" && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+            return Err("plain HTTP Bot API base is only allowed for loopback".to_string());
         }
         Ok(HttpTransport { base: trimmed, timeout: Duration::from_secs(35) })
     }
@@ -403,10 +448,15 @@ impl HttpTransport {
                 "Bot API response exceeds the 16 MiB safety cap".to_string(),
             ));
         }
-        let text = String::from_utf8_lossy(&raw).into_owned();
-        let (head, payload) = text
-            .split_once("\r\n\r\n")
+        // Split head/body on bytes: chunk sizes count bytes, so
+        // decoding first would corrupt any chunk that splits a
+        // multi-byte character (Persian text in updates).
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
             .ok_or_else(|| ApiError::Malformed("no HTTP header terminator".to_string()))?;
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let payload = &raw[split + 4..];
         let status = head
             .lines()
             .next()
@@ -422,9 +472,12 @@ impl HttpTransport {
             }
         });
         let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-            dechunk(payload)
+            let decoded = dechunk(payload).ok_or_else(|| {
+                ApiError::Malformed("chunked Bot API response is truncated or invalid".to_string())
+            })?;
+            String::from_utf8_lossy(&decoded).into_owned()
         } else {
-            payload.to_string()
+            String::from_utf8_lossy(payload).into_owned()
         };
         Ok((status, retry_after_header, body))
     }
@@ -434,26 +487,32 @@ trait ReadWrite: Read + Write {}
 impl ReadWrite for TcpStream {}
 impl ReadWrite for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {}
 
-fn dechunk(payload: &str) -> String {
-    let mut out = String::new();
+fn dechunk(payload: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
     let mut rest = payload;
     loop {
-        let Some(nl) = rest.find("\r\n") else { break };
-        let Ok(size) = usize::from_str_radix(rest[..nl].trim(), 16) else { break };
+        let nl = rest.windows(2).position(|w| w == b"\r\n")?;
+        // Chunk extensions ("a; name=value") are legal and ignored.
+        let size_text = String::from_utf8_lossy(&rest[..nl]);
+        let size_field = size_text.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_field, 16).ok()?;
         if size == 0 {
-            break;
+            return Some(out);
         }
         let start = nl + 2;
-        let mut end = (start + size).min(rest.len());
-        while end > start && !rest.is_char_boundary(end) { end -= 1; }
-        if start > rest.len() || !rest.is_char_boundary(start) { break; }
-        out.push_str(&rest[start..end]);
-        let mut next = (start + size + 2).min(rest.len());
-        while next < rest.len() && !rest.is_char_boundary(next) { next += 1; }
-        if next <= start { break; }
+        // Checked: a hostile chunk size near usize::MAX must be a
+        // malformed response, not an overflow panic / silent truncate.
+        let end = start.checked_add(size)?;
+        if end > rest.len() {
+            return None;
+        }
+        out.extend_from_slice(&rest[start..end]);
+        let next = end.checked_add(2)?;
+        if next > rest.len() || &rest[end..next] != b"\r\n" {
+            return None;
+        }
         rest = &rest[next..];
     }
-    out
 }
 
 impl Transport for HttpTransport {
@@ -520,13 +579,30 @@ impl Transport for HttpTransport {
             .unwrap_or(0);
         let boundary = format!("----unified-telegram-{:x}-{:x}", nanos, bytes.len());
         let body = multipart_body(&boundary, fields, file_field, filename, content_type, bytes)?;
-        let (_status, _retry, text) = self.round_trip_raw(
+        let (status, retry_after_header, text) = self.round_trip_raw(
             token,
             method,
             &format!("multipart/form-data; boundary={boundary}"),
             &body,
         )?;
-        parse_envelope(&text, token)
+        // Same bare-status classification as the JSON path: a proxy
+        // 429/5xx without an envelope is retryable flood/server
+        // trouble, not a malformed response.
+        match parse_envelope(&text, token) {
+            Err(ApiError::Malformed(_)) if status == 429 || (500..=599).contains(&status) => {
+                Err(ApiError::Telegram {
+                    error_code: i64::from(status),
+                    description: if status == 429 {
+                        "Too Many Requests (HTTP 429 without a Bot API envelope)".to_string()
+                    } else {
+                        format!("Telegram server error (HTTP {status} without a Bot API envelope)")
+                    },
+                    retry_after: retry_after_header
+                        .or_else(|| parse_retry_after_description(&text)),
+                })
+            }
+            other => other,
+        }
     }
 }
 
@@ -760,24 +836,45 @@ pub fn validate_webhook_registration(
         .strip_prefix("https://")
         .ok_or_else(|| invalid("webhook url must be https:// (Telegram requirement)"))?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty()
+    // Parse host/port for both name and IPv6-literal authorities:
+    // an IPv6 webhook previously skipped port validation entirely,
+    // and private/loopback hosts were accepted for Telegram to fetch.
+    let mut authority_ok = true;
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((h, "")) => (h, None),
+            Some((h, p)) => match p.strip_prefix(':') {
+                Some(port) => (h, Some(port)),
+                None => { authority_ok = false; (h, None) }
+            },
+            None => { authority_ok = false; ("", None) }
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if !authority_ok
+        || authority.is_empty()
         || authority.contains('@')
+        || host_is_nonpublic(host)
+        || url.len() > 2048
+        || url.contains('\\')
         || url.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(invalid(
-            "webhook url must have a plain host without credentials",
+            "webhook url must have a plain public host without credentials",
         ));
     }
-    // Explicit port (after the last ':' outside an IPv6 literal).
-    if !authority.starts_with('[') {
-        if let Some((host, port)) = authority.rsplit_once(':') {
-            if host.is_empty()
-                || !matches!(port.parse::<u32>(), Ok(443 | 80 | 88 | 8443))
-            {
-                return Err(invalid(
-                    "webhook url port must be one of 443, 80, 88, 8443 (Telegram requirement)",
-                ));
-            }
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.chars().all(|c| c.is_ascii_digit())
+            || !matches!(port.parse::<u32>(), Ok(443 | 80 | 88 | 8443))
+        {
+            return Err(invalid(
+                "webhook url port must be one of 443, 80, 88, 8443 (Telegram requirement)",
+            ));
         }
     }
     if secret_token.is_empty()
@@ -884,21 +981,21 @@ impl SendRateLimiter {
         let mut wait = 0i64;
         if let Some(times) = self.per_chat.get(&chat_id) {
             if let Some(last) = times.iter().max() {
-                wait = wait.max(last + self.per_chat_min_interval_ms - now_ms);
+                wait = wait.max(last.saturating_add(self.per_chat_min_interval_ms).saturating_sub(now_ms));
             }
             let in_minute: Vec<i64> =
-                times.iter().copied().filter(|t| *t > now_ms - 60_000).collect();
+                times.iter().copied().filter(|t| *t > now_ms.saturating_sub(60_000)).collect();
             if in_minute.len() >= self.per_chat_per_minute.max(1) {
                 if let Some(oldest) = in_minute.iter().min() {
-                    wait = wait.max(oldest + 60_000 - now_ms);
+                    wait = wait.max(oldest.saturating_add(60_000).saturating_sub(now_ms));
                 }
             }
         }
         let in_second: Vec<i64> =
-            self.global.iter().copied().filter(|t| *t > now_ms - 1_000).collect();
+            self.global.iter().copied().filter(|t| *t > now_ms.saturating_sub(1_000)).collect();
         if in_second.len() >= self.global_per_second.max(1) {
             if let Some(oldest) = in_second.iter().min() {
-                wait = wait.max(oldest + 1_000 - now_ms);
+                wait = wait.max(oldest.saturating_add(1_000).saturating_sub(now_ms));
             }
         }
         if wait > 0 { Err(wait) } else { Ok(()) }
@@ -907,13 +1004,44 @@ impl SendRateLimiter {
     /// or after a 429 the caller will retry — either way Telegram saw
     /// the attempt).
     pub fn record(&mut self, chat_id: i64, now_ms: i64) {
-        self.global.retain(|t| *t > now_ms - 60_000);
+        // Hard caps as well as time pruning: distinct chats (or a
+        // caller recording in a tight loop) inside one window must
+        // not grow these maps without bound. Evicting the oldest
+        // entry only ever makes the limiter stricter for that
+        // chat, never looser overall.
+        const MAX_TRACKED_CHATS: usize = 4_096;
+        const MAX_TIMESTAMPS: usize = 10_000;
+        let cutoff = now_ms.saturating_sub(60_000);
+        self.global.retain(|t| *t > cutoff);
         self.global.push(now_ms);
+        if self.global.len() > MAX_TIMESTAMPS {
+            self.global.drain(..self.global.len() - MAX_TIMESTAMPS);
+        }
+        if self.per_chat.len() > MAX_TRACKED_CHATS {
+            // Prune stale timestamps in *every* chat, not just the
+            // current one, or distinct-chat entries grow unbounded.
+            self.per_chat.retain(|_, t| {
+                t.retain(|x| *x > cutoff);
+                !t.is_empty()
+            });
+        }
+        if !self.per_chat.contains_key(&chat_id)
+            && self.per_chat.len() >= MAX_TRACKED_CHATS
+        {
+            if let Some(victim) = self
+                .per_chat
+                .iter()
+                .min_by_key(|(_, t)| t.iter().max().copied().unwrap_or(i64::MIN))
+                .map(|(id, _)| *id)
+            {
+                self.per_chat.remove(&victim);
+            }
+        }
         let times = self.per_chat.entry(chat_id).or_default();
-        times.retain(|t| *t > now_ms - 60_000);
+        times.retain(|t| *t > cutoff);
         times.push(now_ms);
-        if self.per_chat.len() > 4_096 {
-            self.per_chat.retain(|_, t| !t.is_empty());
+        if times.len() > MAX_TIMESTAMPS {
+            times.drain(..times.len() - MAX_TIMESTAMPS);
         }
     }
 }
@@ -989,6 +1117,9 @@ impl<T: Transport> BotApi<T> {
     }
 
     pub fn get_chat(&self, chat_id: i64) -> Result<Chat, ApiError> {
+        if chat_id == 0 {
+            return Err(ApiError::InvalidRequest("chat_id must not be 0".into()));
+        }
         self.call("getChat", json!({ "chat_id": chat_id }))
     }
 
@@ -1015,14 +1146,25 @@ impl<T: Transport> BotApi<T> {
     }
 
     pub fn get_chat_member_count(&self, chat_id: i64) -> Result<i64, ApiError> {
+        if chat_id == 0 {
+            return Err(ApiError::InvalidRequest("chat_id must not be 0".into()));
+        }
         self.call("getChatMemberCount", json!({ "chat_id": chat_id }))
     }
 
     pub fn get_chat_administrators(&self, chat_id: i64) -> Result<Vec<ChatMember>, ApiError> {
+        if chat_id == 0 {
+            return Err(ApiError::InvalidRequest("chat_id must not be 0".into()));
+        }
         self.call("getChatAdministrators", json!({ "chat_id": chat_id }))
     }
 
     pub fn get_chat_member(&self, chat_id: i64, user_id: i64) -> Result<ChatMember, ApiError> {
+        if chat_id == 0 || user_id <= 0 {
+            return Err(ApiError::InvalidRequest(
+                "getChatMember needs a chat and a positive user_id".into(),
+            ));
+        }
         self.call("getChatMember", json!({ "chat_id": chat_id, "user_id": user_id }))
     }
 
@@ -1095,8 +1237,14 @@ impl<T: Transport> BotApi<T> {
         callback_query_id: &str,
         text: Option<&str>,
     ) -> Result<bool, ApiError> {
-        if callback_query_id.trim().is_empty() {
-            return Err(ApiError::InvalidRequest("callback_query_id is empty".into()));
+        if callback_query_id.trim().is_empty()
+            || callback_query_id.chars().count() > 256
+            || callback_query_id.chars().any(|c| c.is_control())
+            || redact_token_like(callback_query_id) != callback_query_id
+        {
+            return Err(ApiError::InvalidRequest(
+                "callback_query_id is empty, too long, or unsafe".into(),
+            ));
         }
         if text.map(|t| redact_token_like(t) != t).unwrap_or(false) {
             return Err(ApiError::InvalidRequest(
@@ -1116,6 +1264,11 @@ impl<T: Transport> BotApi<T> {
     }
 
     pub fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<bool, ApiError> {
+        if chat_id == 0 || message_id <= 0 {
+            return Err(ApiError::InvalidRequest(
+                "delete needs a chat and a positive message_id".into(),
+            ));
+        }
         self.call("deleteMessage", json!({ "chat_id": chat_id, "message_id": message_id }))
     }
 
@@ -1276,6 +1429,17 @@ impl<T: Transport> BotApi<T> {
         if !confirmation.authorizes(action) {
             return Err(ApiError::NotConfirmed);
         }
+        let until_date = match action {
+            ModerationAction::Restrict { until_date, .. }
+            | ModerationAction::Ban { until_date, .. } => until_date,
+            ModerationAction::Unban { .. } => 0,
+        };
+        if action.chat_id() == 0 || action.user_id() <= 0 || until_date < 0 {
+            return Err(ApiError::InvalidRequest(
+                "moderation needs a real chat, a positive user_id and a non-negative until_date"
+                    .into(),
+            ));
+        }
         match action {
             ModerationAction::Restrict { chat_id, user_id, until_date } => self.call(
                 "restrictChatMember",
@@ -1320,6 +1484,13 @@ impl<T: Transport> BotApi<T> {
         offset: i64,
         timeout_secs: i64,
     ) -> Result<UpdatesBatch, ApiError> {
+        if offset < 0 {
+            // A negative offset tells Telegram to confirm/discard all
+            // but the last updates: never send one by accident.
+            return Err(ApiError::InvalidRequest(
+                "getUpdates offset must not be negative".into(),
+            ));
+        }
         let result: Value = self.call(
             "getUpdates",
             json!({
@@ -1327,7 +1498,10 @@ impl<T: Transport> BotApi<T> {
                 // Explicit Bot API maximum batch; the ingestor's
                 // batch normalization assumes a bounded round.
                 "limit": 100,
-                "timeout": timeout_secs,
+                // Clamped below the HTTP transport's 35s read
+                // timeout: a 50s long poll would otherwise die as a
+                // transport error whenever no update arrives.
+                "timeout": timeout_secs.clamp(0, 30),
                 "allowed_updates": ALLOWED_UPDATES
             }),
         )?;
@@ -1407,9 +1581,9 @@ impl<T: Transport> BotApi<T> {
         member_limit: i64,
         creates_join_request: bool,
     ) -> Result<String, ApiError> {
-        if redact_token_like(name) != name {
+        if redact_token_like(name) != name || name.chars().count() > 32 {
             return Err(ApiError::InvalidRequest(
-                "invite link name must not contain a bot token".into(),
+                "invite link name must be at most 32 characters and contain no bot token".into(),
             ));
         }
         if chat_id == 0 || expire_date < 0 || !(0..=99_999).contains(&member_limit) {
@@ -1433,10 +1607,20 @@ impl<T: Transport> BotApi<T> {
     }
 
     pub fn approve_join_request(&self, chat_id: i64, user_id: i64) -> Result<bool, ApiError> {
+        if chat_id == 0 || user_id <= 0 {
+            return Err(ApiError::InvalidRequest(
+                "join request needs a chat and a positive user_id".into(),
+            ));
+        }
         self.call("approveChatJoinRequest", json!({ "chat_id": chat_id, "user_id": user_id }))
     }
 
     pub fn decline_join_request(&self, chat_id: i64, user_id: i64) -> Result<bool, ApiError> {
+        if chat_id == 0 || user_id <= 0 {
+            return Err(ApiError::InvalidRequest(
+                "join request needs a chat and a positive user_id".into(),
+            ));
+        }
         self.call("declineChatJoinRequest", json!({ "chat_id": chat_id, "user_id": user_id }))
     }
 
@@ -1444,10 +1628,7 @@ impl<T: Transport> BotApi<T> {
     /// check for the owner's bot/community; never a gate bypass).
     pub fn is_member(&self, chat_id: i64, user_id: i64) -> Result<bool, ApiError> {
         let member = self.get_chat_member(chat_id, user_id)?;
-        Ok(matches!(
-            member.status.as_str(),
-            "creator" | "administrator" | "member" | "restricted"
-        ) && member.is_member != Some(false))
+        Ok(member.is_in_chat())
     }
 
     pub fn delete_webhook(&self) -> Result<bool, ApiError> {
@@ -1485,8 +1666,18 @@ impl<T: Transport> BotApi<T> {
             last_error_message: result
                 .get("last_error_message")
                 .and_then(Value::as_str)
-                .map(|m| self.token.redact(&redact_token_like(m))),
-            max_connections: result.get("max_connections").and_then(Value::as_i64),
+                .map(|m| {
+                    self.token
+                        .redact(&redact_token_like(m))
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(500)
+                        .collect()
+                }),
+            max_connections: result
+                .get("max_connections")
+                .and_then(Value::as_i64)
+                .filter(|n| (1..=100).contains(n)),
             allowed_updates: result
                 .get("allowed_updates")
                 .and_then(Value::as_array)
@@ -1494,6 +1685,8 @@ impl<T: Transport> BotApi<T> {
                     items
                         .iter()
                         .filter_map(Value::as_str)
+                        .filter(|a| ALLOWED_UPDATES.contains(a))
+                        .take(ALLOWED_UPDATES.len())
                         .map(str::to_string)
                         .collect()
                 })
@@ -1631,6 +1824,34 @@ mod tests {
         assert!(verify_webhook_secret("s3cret", Some("s3cret")));
         assert!(!verify_webhook_secret("s3cret", Some("s3creX")));
         assert!(!verify_webhook_secret("s3cret", None));
+        // IPv6 loopback works; credentials, query/fragment, bad ports
+        // and whitespace in the base are refused (the token rides in
+        // the request path built from this base).
+        assert!(HttpTransport::with_base("http://[::1]:8080").is_ok());
+        for bad in ["https://user:pass@api.telegram.org",
+                    "https://api.telegram.org?x=1",
+                    "https://api.telegram.org:99999",
+                    "https://api.telegram.org:abc",
+                    "https://api.telegram.org/\r\nInjected: 1"] {
+            assert!(HttpTransport::with_base(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn id_guards_and_poll_timeout_clamp() {
+        let api = BotApi::new(token(), MockTransport::new());
+        assert!(api.delete_message(0, 1).is_err());
+        assert!(api.delete_message(-1, 0).is_err());
+        assert!(api.get_chat(0).is_err());
+        assert!(api.get_chat_member(-1, 0).is_err());
+        assert!(api.approve_join_request(-1, -5).is_err());
+        assert_eq!(api.transport().call_count(), 0, "nothing sent");
+        // Long-poll timeout is clamped below the transport read
+        // timeout, so a 50s poll cannot die at 35s with no updates.
+        api.transport().expect_ok("getUpdates", json!([]));
+        api.get_updates_batch(0, 50).unwrap();
+        let calls = api.transport().calls.lock().unwrap();
+        assert_eq!(calls[0].1["timeout"], json!(30));
     }
 
     /// Live proof of the real HTTP transport against a local mock Bot

@@ -16,7 +16,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use crate::monitor;
-use crate::{probe_port_detailed, resolve_monitored};
+use crate::{probe_port_detailed, resolve_monitored, PortResult};
 
 // ---------------------------------------------------------------------------
 // DNS-over-HTTPS / DNS-over-TLS port checks (TCP probes)
@@ -61,7 +61,11 @@ impl DnsTransport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DnsTransportCheck {
-    /// IP literal that was probed.
+    /// IP literal that decided the result: the first open
+    /// address, else the representative failure's address
+    /// (filtered/timeout dominates closed). For a host check
+    /// every resolved address (bounded) is probed; `note`
+    /// names them all when more than one was probed.
     pub target: String,
     /// Provider name when the target came from [`KNOWN_RESOLVERS`].
     pub resolver: Option<String>,
@@ -71,6 +75,8 @@ pub struct DnsTransportCheck {
     pub open: bool,
     pub banner: Option<String>,
     pub latency_ms: u128,
+    #[serde(default)]
+    pub latency_us: u128,
     /// Always `false` here: a TCP probe cannot verify TLS or DNS answers.
     /// Kept as an explicit field so callers never over-claim a result.
     pub protocol_verified: bool,
@@ -83,24 +89,120 @@ fn transport_check(
     transport: DnsTransport,
     timeout: Duration,
 ) -> DnsTransportCheck {
-    transport_check_monitored(ip, resolver, transport, timeout, monitor::default_monitor().as_ref(), None)
+    transport_check_monitored(
+        &[ip.to_string()], resolver, transport, timeout,
+        monitor::default_monitor().as_ref(), None,
+    )
 }
 
+/// Failure rank for merging per-address probes: timeout
+/// dominates other filtered/unreachable errors, which dominate
+/// a refused/closed answer (the filtered path may still hide a
+/// listener, so closed would overclaim); a bad address only
+/// surfaces when every address was bad.
+fn transport_failure_rank(failure: &monitor::ScannerFailure) -> u8 {
+    match failure.code.as_str() {
+        "SCANNER_CONNECT_TIMEOUT" => 3,
+        "SCANNER_CONNECTION_REFUSED" => 1,
+        "SCANNER_BAD_ADDRESS_INVALID" => 0,
+        _ => 2,
+    }
+}
+
+/// Merge per-address probe results into the one schema row for
+/// a transport: the first open address wins (its banner and
+/// latency); otherwise the highest-ranked failure decides the
+/// row and the recorded particle, with every address's failure
+/// named in the particle detail. Returns the deciding address
+/// beside the merged result/failure.
+fn merge_transport_results(
+    results: Vec<(String, PortResult, Option<monitor::ScannerFailure>)>,
+) -> (String, PortResult, Option<monitor::ScannerFailure>) {
+    debug_assert!(!results.is_empty());
+    if results.len() == 1 {
+        let (ip, result, failure) = results.into_iter().next().unwrap();
+        return (ip, result, failure);
+    }
+    if let Some((ip, open, _)) = results.iter().find(|(_, r, _)| r.open) {
+        return (ip.clone(), open.clone(), None);
+    }
+    // Highest rank wins; ties keep the first such address, as
+    // in the portscan merge.
+    let (ip, result, failure) = results
+        .iter()
+        .reduce(|best, next| {
+            let rank = |f: &Option<monitor::ScannerFailure>| {
+                f.as_ref().map(transport_failure_rank).unwrap_or(0)
+            };
+            if rank(&next.2) > rank(&best.2) { next } else { best }
+        })
+        .unwrap();
+    let mut failure = failure.clone();
+    if let Some(f) = &mut failure {
+        f.detail = Some(
+            results
+                .iter()
+                .map(|(addr, _, f)| {
+                    format!(
+                        "{addr}: {}",
+                        f.as_ref()
+                            .and_then(|f| f.detail.as_deref())
+                            .unwrap_or("no error recorded")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
+    (ip.clone(), result.clone(), failure)
+}
+
+/// Probe one transport on every address in `addrs` (already
+/// bounded by the caller) until one opens; that first open
+/// wins. All addresses are probed when none opens, so a
+/// filtered/timeout address is never hidden behind a refused
+/// answer from another. One monitor particle per check, for
+/// the merged failure only.
 fn transport_check_monitored(
-    ip: &str,
+    addrs: &[String],
     resolver: Option<&str>,
     transport: DnsTransport,
     timeout: Duration,
     monitor: Option<&unified_core::bug_monitor::BugMonitor>,
     parent_correlation_id: Option<&str>,
 ) -> DnsTransportCheck {
-    let (result, failure) = probe_port_detailed(ip, transport.port(), timeout);
+    let bounded = crate::bounded_addresses(addrs);
+    if bounded.is_empty() {
+        return DnsTransportCheck {
+            target: String::new(),
+            resolver: resolver.map(str::to_string),
+            transport,
+            port: transport.port(),
+            open: false,
+            banner: None,
+            latency_ms: 0,
+            latency_us: 0,
+            protocol_verified: false,
+            note: format!("{} TCP port {} not reachable: no addresses to probe", transport.label(), transport.port()),
+        };
+    }
+    let mut results = Vec::with_capacity(bounded.len());
+    for ip in &bounded {
+        let (result, failure) = probe_port_detailed(ip, transport.port(), timeout);
+        let open = result.open;
+        results.push((ip.clone(), result, failure));
+        if open {
+            break;
+        }
+    }
+    let probed = results.len();
+    let (ip, result, failure) = merge_transport_results(results);
     if let Some(f) = &failure {
         // An unreachable DoH/DoT endpoint is a check failure with an
         // exact cause (refused vs timeout), recorded once here.
         let resolver_name = resolver.unwrap_or("").to_string();
         monitor::record_failure(
-            monitor, parent_correlation_id, "dns_transport_check", Some(ip), f,
+            monitor, parent_correlation_id, "dns_transport_check", Some(&ip), f,
             |ev| {
                 let ev = ev
                     .detail_text("transport", transport.label())
@@ -112,26 +214,51 @@ fn transport_check_monitored(
         );
     }
     let note = if result.open {
-        format!(
-            "{} TCP port {} reachable; TLS handshake and DNS answer not verified",
-            transport.label(),
-            transport.port()
-        )
-    } else {
+        if probed == 1 {
+            format!(
+                "{} TCP port {} reachable; TLS handshake and DNS answer not verified",
+                transport.label(),
+                transport.port()
+            )
+        } else {
+            format!(
+                "{} TCP port {} reachable via {ip}; TLS handshake and DNS answer not verified",
+                transport.label(),
+                transport.port()
+            )
+        }
+    } else if probed == 1 {
         format!(
             "{} TCP port {} not reachable",
             transport.label(),
             transport.port()
         )
+    } else {
+        let filtered = failure
+            .as_ref()
+            .map(transport_failure_rank)
+            .is_some_and(|rank| rank >= 2);
+        format!(
+            "{} TCP port {} not reachable on any of {probed} probed addresses [{}]{}",
+            transport.label(),
+            transport.port(),
+            bounded.join(", "),
+            if filtered {
+                "; at least one address filtered/timed out, so a refused answer elsewhere does not prove the port closed"
+            } else {
+                "; connection refused or invalid on every probed address"
+            }
+        )
     };
     DnsTransportCheck {
-        target: ip.to_string(),
+        target: ip,
         resolver: resolver.map(str::to_string),
         transport,
         port: transport.port(),
         open: result.open,
         banner: result.banner,
         latency_ms: result.latency_ms,
+        latency_us: result.latency_us,
         protocol_verified: false,
         note,
     }
@@ -153,14 +280,26 @@ pub fn check_dns_transports(ip: &str, timeout: Duration) -> Vec<DnsTransportChec
     vec![check_doh(ip, timeout), check_dot(ip, timeout)]
 }
 
-/// Resolve a hostname, then probe both DoH and DoT ports of its first
-/// address. The probed IP is recorded in each result's `target`.
+/// Resolve a hostname, then probe both DoH and DoT ports of
+/// every resolved address (bounded, deduplicated), never only
+/// the first: a resolver answering only on a later address
+/// (e.g. 127.0.0.1 behind ::1) was reported unreachable. The
+/// deciding IP is recorded in each result's `target`.
 pub fn check_dns_transports_for_host(
     host: &str,
     timeout: Duration,
 ) -> Result<Vec<DnsTransportCheck>, String> {
     let resolved = resolve_monitored(host, monitor::default_monitor().as_ref(), None, "dns_resolve")?;
-    Ok(check_dns_transports(&resolved[0], timeout))
+    Ok(vec![
+        transport_check_monitored(
+            &resolved, None, DnsTransport::Doh, timeout,
+            monitor::default_monitor().as_ref(), None,
+        ),
+        transport_check_monitored(
+            &resolved, None, DnsTransport::Dot, timeout,
+            monitor::default_monitor().as_ref(), None,
+        ),
+    ])
 }
 
 /// Probe DoH and DoT ports of every resolver in [`KNOWN_RESOLVERS`],
@@ -175,7 +314,7 @@ pub fn check_dot_with_monitor(
     timeout: Duration,
     monitor: &unified_core::bug_monitor::BugMonitor,
 ) -> DnsTransportCheck {
-    transport_check_monitored(ip, None, DnsTransport::Dot, timeout, Some(monitor), None)
+    transport_check_monitored(&[ip.to_string()], None, DnsTransport::Dot, timeout, Some(monitor), None)
 }
 
 /// [`check_doh`] recording into an explicit monitor.
@@ -184,7 +323,7 @@ pub fn check_doh_with_monitor(
     timeout: Duration,
     monitor: &unified_core::bug_monitor::BugMonitor,
 ) -> DnsTransportCheck {
-    transport_check_monitored(ip, None, DnsTransport::Doh, timeout, Some(monitor), None)
+    transport_check_monitored(&[ip.to_string()], None, DnsTransport::Doh, timeout, Some(monitor), None)
 }
 
 /// [`check_dns_transports`] recording into an explicit monitor.
@@ -194,8 +333,8 @@ pub fn check_dns_transports_with_monitor(
     monitor: &unified_core::bug_monitor::BugMonitor,
 ) -> Vec<DnsTransportCheck> {
     vec![
-        transport_check_monitored(ip, None, DnsTransport::Doh, timeout, Some(monitor), None),
-        transport_check_monitored(ip, None, DnsTransport::Dot, timeout, Some(monitor), None),
+        transport_check_monitored(&[ip.to_string()], None, DnsTransport::Doh, timeout, Some(monitor), None),
+        transport_check_monitored(&[ip.to_string()], None, DnsTransport::Dot, timeout, Some(monitor), None),
     ]
 }
 
@@ -206,7 +345,10 @@ pub fn check_dns_transports_for_host_with_monitor(
     monitor: &unified_core::bug_monitor::BugMonitor,
 ) -> Result<Vec<DnsTransportCheck>, String> {
     let resolved = resolve_monitored(host, Some(monitor), None, "dns_resolve")?;
-    Ok(check_dns_transports_with_monitor(&resolved[0], timeout, monitor))
+    Ok(vec![
+        transport_check_monitored(&resolved, None, DnsTransport::Doh, timeout, Some(monitor), None),
+        transport_check_monitored(&resolved, None, DnsTransport::Dot, timeout, Some(monitor), None),
+    ])
 }
 
 /// [`check_known_resolvers`] recording into an explicit monitor.
@@ -226,7 +368,7 @@ pub(crate) fn check_known_resolvers_monitored(
     for (name, ip) in KNOWN_RESOLVERS {
         for transport in [DnsTransport::Doh, DnsTransport::Dot] {
             checks.push(transport_check_monitored(
-                ip, Some(name), transport, timeout, monitor, parent_correlation_id,
+                &[ip.to_string()], Some(name), transport, timeout, monitor, parent_correlation_id,
             ));
         }
     }
@@ -262,16 +404,13 @@ pub struct HeaderAudit {
     pub missing: Vec<String>,
     pub findings: Vec<HeaderFinding>,
     /// 0..=100, deductions per finding as documented in `audit_http_headers`.
+    /// 0 with grade '-' means not graded (no final response to audit).
     pub score: u8,
-    /// A (>=90), B (>=75), C (>=60), D (>=40), otherwise F.
+    /// A (>=90), B (>=75), C (>=60), D (>=40), otherwise F;
+    /// '-' when not graded (interim-only / no final response).
     pub grade: char,
 }
 
-/// Parse a raw HTTP response into (status, headers). Header names are
-/// lowercased; values are trimmed. Parsing stops at the blank line, so a
-/// body that happens to contain `Name: value` lines is never audited.
-/// Folded continuation lines (starting with space/tab) are appended to the
-/// previous header value.
 /// Status code from an `HTTP/x.y NNN ...` line: exactly three
 /// digits, 100..=599. `HTTP/1.1 2000` is not a status (wave 12).
 pub(crate) fn parse_status_line(line: &str) -> Option<u16> {
@@ -286,69 +425,97 @@ pub(crate) fn parse_status_line(line: &str) -> Option<u16> {
     code.parse::<u16>().ok().filter(|c| (100..=599).contains(c))
 }
 
-fn parse_http_response(raw: &str) -> (Option<u16>, Vec<(String, String)>) {
-    // Wave 12: interim 1xx blocks (100 Continue, 103 Early Hints)
-    // precede the real response; grading the interim block missed
-    // the final response's headers entirely. Skip 1xx blocks
-    // (except 101 Switching Protocols, which is final) and audit
-    // the first final response. Bare header blocks still work.
+/// Skip interim 1xx response blocks (100 Continue, 103 Early
+/// Hints, ...) at the start of a raw capture. Returns the remainder
+/// starting at the FINAL response (101 Switching Protocols is final,
+/// never skipped), plus `Some(code)` when interim block(s) were seen
+/// but no final response follows -- an interim-only capture, whose
+/// interim status/headers must never be graded or reported as the
+/// final response. A capture with no interim block is returned
+/// unchanged with `None` (bare header blocks and garbage keep their
+/// existing handling in callers).
+pub(crate) fn skip_interim_blocks(raw: &[u8]) -> (&[u8], Option<u16>) {
     let mut rest = raw;
+    let mut interim: Option<u16> = None;
     loop {
-        let mut lines = rest.lines();
-        let Some(first) = lines.next() else {
-            return (None, Vec::new());
-        };
-        let first_trimmed = first.trim();
-        if first_trimmed.to_ascii_lowercase().starts_with("http/") {
-            let status = parse_status_line(first_trimmed);
-            if matches!(status, Some(100..=199)) && status != Some(101) {
-                // Skip to just past this block's blank line.
-                let mut offset = 0usize;
-                let mut skipped = false;
-                let mut seen_first = false;
-                for chunk in rest.split_inclusive('\n') {
-                    offset += chunk.len();
-                    if !seen_first {
-                        seen_first = true;
-                        continue;
-                    }
-                    if chunk.trim().is_empty() {
-                        skipped = true;
-                        break;
-                    }
-                }
-                if !skipped || offset >= rest.len() {
-                    return (status, Vec::new());
-                }
-                rest = &rest[offset..];
+        if rest.is_empty() {
+            return (rest, interim);
+        }
+        let first_end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+        let first = String::from_utf8_lossy(&rest[..first_end]);
+        let first = first.trim();
+        if !first.to_ascii_lowercase().starts_with("http/") {
+            // Bare header block / garbage: final only if no interim
+            // preceded it; after an interim it is not a final
+            // response, so the capture stays interim-only.
+            return (rest, interim);
+        }
+        let status = parse_status_line(first);
+        if !(matches!(status, Some(100..=199)) && status != Some(101)) {
+            return (rest, None);
+        }
+        interim = status;
+        // Skip to just past this block's blank line.
+        let mut offset = 0usize;
+        let mut seen_first = false;
+        let mut skipped = false;
+        for chunk in rest.split_inclusive(|b| *b == b'\n') {
+            offset += chunk.len();
+            if !seen_first {
+                seen_first = true;
                 continue;
             }
-            let mut headers: Vec<(String, String)> = Vec::new();
-            for line in lines {
-                if line.trim().is_empty() {
-                    break;
-                }
-                if line.starts_with(' ') || line.starts_with('\t') {
-                    if let Some((_, value)) = headers.last_mut() {
-                        value.push(' ');
-                        value.push_str(line.trim());
-                    }
-                    continue;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    headers.push((
-                        name.trim().to_ascii_lowercase(),
-                        value.trim().to_string(),
-                    ));
-                }
+            if chunk.iter().all(|b| b.is_ascii_whitespace()) {
+                skipped = true;
+                break;
             }
-            return (status, headers);
         }
-        // Bare header block with no status line.
+        if !skipped {
+            return (&[], interim);
+        }
+        rest = &rest[offset..];
+    }
+}
+
+/// [`skip_interim_blocks`] for text captures.
+pub(crate) fn skip_interim_blocks_str(raw: &str) -> (&str, Option<u16>) {
+    let (rest, interim) = skip_interim_blocks(raw.as_bytes());
+    // `rest` starts just past a '\n' (or is empty / the whole
+    // input), so the offset is always a char boundary.
+    (&raw[raw.len() - rest.len()..], interim)
+}
+
+/// True when `buf` holds a complete FINAL response header block:
+/// interim 1xx blocks are skipped first and never count, whichever
+/// line ending each block uses.
+pub(crate) fn final_header_block_complete(buf: &[u8]) -> bool {
+    let (rest, interim) = skip_interim_blocks(buf);
+    if interim.is_some() || rest.is_empty() {
+        return false;
+    }
+    rest.windows(4).any(|w| w == b"\r\n\r\n") || rest.windows(2).any(|w| w == b"\n\n")
+}
+
+/// Parse a raw HTTP response into (status, headers, interim_only).
+/// `interim_only` is `Some(code)` when only interim 1xx block(s)
+/// were present: status is then `None` and headers are empty, so
+/// nothing downstream can grade the interim block as final.
+/// Header names are lowercased; values are trimmed. Parsing stops
+/// at the blank line, so a body that happens to contain
+/// `Name: value` lines is never audited. Folded continuation lines
+/// (starting with space/tab) are appended to the previous value.
+fn parse_http_response(raw: &str) -> (Option<u16>, Vec<(String, String)>, Option<u16>) {
+    let (rest, interim) = skip_interim_blocks_str(raw);
+    if interim.is_some() {
+        return (None, Vec::new(), interim);
+    }
+    let mut lines = rest.lines();
+    let Some(first) = lines.next() else {
+        return (None, Vec::new(), None);
+    };
+    if first.trim().to_ascii_lowercase().starts_with("http/") {
+        let status = parse_status_line(first.trim());
         let mut headers: Vec<(String, String)> = Vec::new();
-        if let Some((name, value)) = first.split_once(':') {
-            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
-        }
         for line in lines {
             if line.trim().is_empty() {
                 break;
@@ -361,11 +528,35 @@ fn parse_http_response(raw: &str) -> (Option<u16>, Vec<(String, String)>) {
                 continue;
             }
             if let Some((name, value)) = line.split_once(':') {
-                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+                headers.push((
+                    name.trim().to_ascii_lowercase(),
+                    value.trim().to_string(),
+                ));
             }
         }
-        return (None, headers);
+        return (status, headers, None);
     }
+    // Bare header block with no status line.
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some((name, value)) = first.split_once(':') {
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+    for line in lines {
+        if line.trim().is_empty() {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some((_, value)) = headers.last_mut() {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    (None, headers, None)
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -385,7 +576,27 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 /// values (missing HSTS/CSP cost the most); it is a triage signal, not a
 /// compliance verdict.
 pub fn audit_http_headers(raw: &str) -> HeaderAudit {
-    let (status, headers) = parse_http_response(raw);
+    let (status, headers, interim_only) = parse_http_response(raw);
+    if let Some(code) = interim_only {
+        // Interim-only (e.g. a lone 103 Early Hints): there is no
+        // final response, so there is nothing to grade. Reporting
+        // the interim status with a full missing-header grade F
+        // invented findings against a response never received.
+        return HeaderAudit {
+            status: None,
+            present: Vec::new(),
+            missing: Vec::new(),
+            findings: vec![HeaderFinding {
+                header: "Status-Line".into(),
+                severity: Severity::Medium,
+                message: format!(
+                    "only interim HTTP {code} response received; no final response to audit"
+                ),
+            }],
+            score: 0,
+            grade: '-',
+        };
+    }
     let mut present: Vec<String> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     let mut findings: Vec<HeaderFinding> = Vec::new();
@@ -1283,6 +1494,76 @@ mod tests {
     }
 
     #[test]
+    fn dns_transport_merge_open_wins_timeout_dominates_closed() {
+        use std::io::ErrorKind;
+        let closed = |ip: &str| {
+            (
+                ip.to_string(),
+                PortResult { port: 853, open: false, banner: None, latency_ms: 1, latency_us: 1 },
+                Some(monitor::classify_connect_kind(
+                    ErrorKind::ConnectionRefused,
+                    format!("connect {ip}:853: connection refused"),
+                )),
+            )
+        };
+        let timed_out = |ip: &str| {
+            (
+                ip.to_string(),
+                PortResult { port: 853, open: false, banner: None, latency_ms: 1, latency_us: 1 },
+                Some(monitor::classify_connect_kind(
+                    ErrorKind::TimedOut,
+                    format!("connect {ip}:853: timed out"),
+                )),
+            )
+        };
+        // Refused first, timeout second: the timeout decides the
+        // row and the particle; both addresses are named.
+        let (ip, result, failure) =
+            merge_transport_results(vec![closed("::1"), timed_out("127.0.0.1")]);
+        assert_eq!(ip, "127.0.0.1");
+        assert!(!result.open);
+        let failure = failure.unwrap();
+        assert_eq!(failure.code, "SCANNER_CONNECT_TIMEOUT");
+        let detail = failure.detail.unwrap();
+        assert!(detail.contains("::1:"), "{detail}");
+        assert!(detail.contains("127.0.0.1:"), "{detail}");
+        // Open on a later address wins over a refused first one.
+        let open = (
+            "127.0.0.1".to_string(),
+            PortResult {
+                port: 853, open: true, banner: Some("banner".into()),
+                latency_ms: 2, latency_us: 1500,
+            },
+            None,
+        );
+        let (ip, result, failure) = merge_transport_results(vec![closed("::1"), open]);
+        assert_eq!(ip, "127.0.0.1");
+        assert!(result.open && result.banner.as_deref() == Some("banner"));
+        assert!(failure.is_none());
+        // All refused: a refused failure decides, never timeout.
+        let (_, _, failure) = merge_transport_results(vec![closed("::1"), closed("127.0.0.1")]);
+        assert_eq!(failure.unwrap().code, "SCANNER_CONNECTION_REFUSED");
+    }
+
+    #[test]
+    fn dns_transports_for_host_probes_resolved_addresses() {
+        // `localhost` may resolve ::1 and/or 127.0.0.1; whichever
+        // addresses exist, both transports are checked and the
+        // deciding target is one of them (ports 443/853 are not
+        // bound here, so open/closed itself is not asserted).
+        let checks =
+            check_dns_transports_for_host("localhost", Duration::from_millis(300)).unwrap();
+        assert_eq!(checks.len(), 2);
+        for check in &checks {
+            assert!(
+                check.target == "127.0.0.1" || check.target == "::1",
+                "{check:?}"
+            );
+            assert!(!check.protocol_verified);
+        }
+    }
+
+    #[test]
     fn header_audit_strong_response_scores_a() {
         let raw = "HTTP/1.1 200 OK\r\n\
                    Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n\
@@ -1348,6 +1629,40 @@ mod tests {
         let audit = audit_http_headers("not http at all");
         assert_eq!(audit.status, None);
         assert!(audit.score < 50);
+    }
+
+    #[test]
+    fn header_audit_interim_only_not_graded_101_is_final() {
+        for raw in [
+            // Terminated interim block, then close.
+            "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\nContent-Security-Policy: default-src 'none'\r\n\r\n",
+            // Unterminated interim block.
+            "HTTP/1.1 100 Continue\r\n",
+            // Two interim blocks, still no final response.
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n",
+            // Interim block followed by non-HTTP garbage.
+            "HTTP/1.1 103 Early Hints\r\n\r\nnot a final response\r\n\r\n",
+        ] {
+            let audit = audit_http_headers(raw);
+            assert_eq!(audit.status, None, "{raw:?}");
+            assert_eq!(audit.grade, '-', "{raw:?}");
+            assert_eq!(audit.score, 0, "{raw:?}");
+            assert!(audit.missing.is_empty() && audit.present.is_empty(), "{raw:?}");
+            assert_eq!(audit.findings.len(), 1, "{raw:?}");
+            assert!(audit.findings[0].message.contains("interim"), "{raw:?}");
+        }
+        // 101 Switching Protocols is a final response: graded as-is.
+        let audit = audit_http_headers(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+        );
+        assert_eq!(audit.status, Some(101));
+        assert_ne!(audit.grade, '-');
+        // Interim then final still grades the final response.
+        let audit = audit_http_headers(
+            "HTTP/1.1 103 Early Hints\nLink: </a.css>\n\nHTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'self'\r\n\r\n",
+        );
+        assert_eq!(audit.status, Some(200));
+        assert!(audit.present.iter().any(|p| p == "Content-Security-Policy"));
     }
 
     #[test]
@@ -1479,7 +1794,7 @@ mod tests {
         let e = find(&events, "cidr_expand");
         assert_eq!(e["cause"]["code"], "SCANNER_CIDR_INVALID_CONFIG");
         assert_eq!(e["details"]["cidr"], "10.0.0.0/8");
-        assert_eq!(e["next_step"]["fa"], e["next_step"]["en"], "next step must be English-only");
+        assert!(e["next_step"]["fa"].is_null() || e["next_step"]["fa"] == e["next_step"]["en"], "next step must be English-only");
         let _ = std::fs::remove_file(&path);
     }
 

@@ -132,7 +132,8 @@ impl FeedPack {
             // Strip characters XML 1.0 forbids outright.
             let v: String = v
                 .chars()
-                .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+                .filter(|c| (!c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+                        && !matches!(c, '\u{fffe}' | '\u{ffff}'))
                 .collect();
             v.replace('&', "&amp;")
                 .replace('<', "&lt;")
@@ -247,6 +248,12 @@ impl FeedPack {
         };
         for mut feed in incoming.feeds {
             report.seen += 1;
+            // A fragment is never sent to the server and the fetch
+            // guard refuses feed URLs carrying one; strip it on
+            // import so the stored URL is the URL actually fetched.
+            if let Some(hash) = feed.xml_url.find('#') {
+                feed.xml_url.truncate(hash);
+            }
             if crate::normalize::split_url(&feed.xml_url).is_err() {
                 report.invalid += 1;
                 report.invalid_urls.push(feed.xml_url.clone());
@@ -324,7 +331,7 @@ fn unescape_xml(s: &str) -> String {
             return out;
         };
         // Entities are short; a far-away ';' means a bare '&'.
-        if semi > 12 {
+        if semi > 32 {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -346,7 +353,20 @@ fn unescape_xml(s: &str) -> String {
                         .and_then(|dec| dec.parse::<u32>().ok())
                 })
                 .and_then(char::from_u32)
-                .map(|c| c.to_string()),
+                .map(|c| {
+                    // XML 1.0 forbids most controls and the
+                    // U+FFFE/U+FFFF noncharacters; a numeric ref
+                    // must not smuggle them into titles/URLs.
+                    if matches!(c, '\t' | '\n' | '\r')
+                        || ('\u{20}'..='\u{d7ff}').contains(&c)
+                        || ('\u{e000}'..='\u{fffd}').contains(&c)
+                        || c >= '\u{10000}'
+                    {
+                        c.to_string()
+                    } else {
+                        "\u{fffd}".to_string()
+                    }
+                }),
         };
         match decoded {
             Some(text) => out.push_str(&text),
@@ -397,24 +417,50 @@ fn parse_attrs(tag: &str) -> Vec<(String, String)> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+        if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let value_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let value = &tag[value_start..i.min(tag.len())];
+            if i < bytes.len() {
+                i += 1; // closing quote
+            }
+            if !name.is_empty() {
+                attrs.push((name.to_string(), unescape_xml(value)));
+            }
             continue;
         }
-        let quote = bytes[i];
-        i += 1;
+        // Unquoted value (HTML-style exporters emit these): runs to
+        // whitespace or the end of the tag body. A trailing '/' at
+        // the very end of the body is the self-closing marker, not
+        // part of the value (`xmlUrl=https://a.af/feed/>`).
         let value_start = i;
-        while i < bytes.len() && bytes[i] != quote {
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        let value = &tag[value_start..i.min(tag.len())];
-        if i < bytes.len() {
-            i += 1; // closing quote
+        let mut value = &tag[value_start..i];
+        if i >= bytes.len() {
+            value = value.strip_suffix('/').unwrap_or(value);
         }
-        if !name.is_empty() {
+        if !name.is_empty() && !value.is_empty() {
             attrs.push((name.to_string(), unescape_xml(value)));
         }
     }
     attrs
+}
+
+/// Like [`attr`] but a present-but-empty value stays `Some("")`, so
+/// optional attributes round-trip through [`FeedPack::to_opml`]
+/// exactly instead of silently becoming absent.
+fn attr_raw<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(n, _)| n == name)
+        .or_else(|| attrs.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)))
+        .map(|(_, v)| v.as_str())
 }
 
 fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -451,17 +497,37 @@ fn tag_end(xml: &str, start: usize) -> Option<usize> {
 fn head_title(xml: &str) -> String {
     let head_end = xml.find("<body").unwrap_or(xml.len());
     let head = &xml[..head_end];
-    let Some(start) = head.find("<title") else {
-        return String::new();
+    let mut from = 0;
+    let start = loop {
+        let Some(rel) = head[from..].find("<title") else {
+            return String::new();
+        };
+        let at = from + rel;
+        // Whole tag name only: <titles> is not the pack title.
+        match head[at + "<title".len()..].chars().next() {
+            Some(c) if c.is_whitespace() || c == '>' || c == '/' => break at,
+            _ => from = at + "<title".len(),
+        }
     };
     let Some(gt) = head[start..].find('>') else {
         return String::new();
     };
+    if head[start..start + gt].trim_end().ends_with('/') {
+        return String::new(); // self-closing <title/>
+    }
     let content_start = start + gt + 1;
     let Some(end) = head[content_start..].find("</title>") else {
         return String::new();
     };
-    unescape_xml(head[content_start..content_start + end].trim())
+    let raw = head[content_start..content_start + end].trim();
+    // CDATA content is literal: no entity unescaping inside it.
+    if let Some(inner) = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|r| r.strip_suffix("]]>"))
+    {
+        return inner.trim().to_string();
+    }
+    unescape_xml(raw)
 }
 
 struct FolderFrame {
@@ -484,29 +550,68 @@ pub fn parse_opml(xml: &str) -> FeedPack {
         feeds: Vec::new(),
     };
     let mut stack: Vec<FolderFrame> = Vec::new();
+    // Containers past MAX_OPML_DEPTH are not pushed; their closing
+    // tags must be absorbed here, not pop real ancestors.
+    let mut ignored_depth = 0usize;
     let mut rest = xml;
     loop {
-        let next_open = rest.find("<outline");
-        let next_close = rest.find("</outline>");
-        let take_close = match (next_open, next_close) {
-            (Some(o), Some(c)) => c < o,
-            (None, Some(_)) => true,
-            (Some(_), None) => false,
-            (None, None) => break,
+        // Walk tag by tag: an <outline> quoted inside another
+        // tag's attribute value is text, not a subscription, so
+        // non-outline tags are skipped whole (quote-aware) rather
+        // than searched through.
+        let Some(lt) = rest.find('<') else { break };
+        rest = &rest[lt..];
+        // CDATA, processing instructions and comments hold text,
+        // not outlines: a ghost <outline> inside one is not a
+        // subscription.
+        let shield = if rest.starts_with("<![CDATA[") {
+            Some("]]>")
+        } else if rest.starts_with("<?") {
+            Some("?>")
+        } else if rest.starts_with("<!--") {
+            Some("-->")
+        } else {
+            None
         };
-        if take_close {
-            let c = next_close.unwrap();
-            stack.pop();
-            rest = &rest[c + "</outline>".len()..];
+        if let Some(closer) = shield {
+            match rest.find(closer) {
+                Some(end) => {
+                    rest = &rest[end + closer.len()..];
+                    continue;
+                }
+                None => break, // unterminated shield swallows the tail
+            }
+        }
+        if rest.starts_with("</outline>") {
+            if ignored_depth > 0 {
+                ignored_depth -= 1;
+            } else {
+                stack.pop();
+            }
+            rest = &rest["</outline>".len()..];
             continue;
         }
-        let start = next_open.unwrap();
         // "<outline" must be a whole tag name, not e.g. "<outlines>".
-        let after = rest[start + "<outline".len()..].chars().next();
-        if !matches!(after, Some(c) if c.is_whitespace() || c == '/' || c == '>') {
-            rest = &rest[start + "<outline".len()..];
+        let is_outline = rest.starts_with("<outline")
+            && matches!(
+                rest["<outline".len()..].chars().next(),
+                Some(c) if c.is_whitespace() || c == '/' || c == '>'
+            );
+        if !is_outline {
+            match rest[1..].chars().next() {
+                // Another element (open, close or declaration):
+                // skip it whole so its attribute values are never
+                // mistaken for markup.
+                Some(c) if c.is_alphabetic() || matches!(c, '_' | '!' | '?' | '/') => {
+                    let Some(end) = tag_end(rest, 0) else { break };
+                    rest = &rest[end + 1..];
+                }
+                // A '<' that starts no tag is literal text.
+                _ => rest = &rest[1..],
+            }
             continue;
         }
+        let start = 0;
         let Some(end) = tag_end(rest, start) else { break };
         let tag = &rest[start + "<outline".len()..end];
         let self_closing = tag.trim_end().ends_with('/');
@@ -529,28 +634,33 @@ pub fn parse_opml(xml: &str) -> FeedPack {
             pack.feeds.push(FeedSource {
                 title: title.clone(),
                 xml_url: xml_url.to_string(),
-                html_url: attr(&attrs, "htmlUrl").map(str::to_string),
+                html_url: attr_raw(&attrs, "htmlUrl").map(str::to_string),
                 folder: stack.iter().map(|f| f.name.clone()).collect(),
                 category_key: stack
                     .iter()
                     .rev()
                     .find_map(|f| f.category_key.clone())
-                    .or_else(|| attr(&attrs, "categoryKey").map(str::to_string)),
-                language: attr(&attrs, "language").map(str::to_string),
-                scope: attr(&attrs, "scope").map(str::to_string),
-                priority: attr(&attrs, "priority").map(str::to_string),
-                source_type: attr(&attrs, "sourceType").map(str::to_string),
+                    .or_else(|| attr_raw(&attrs, "categoryKey").map(str::to_string)),
+                language: attr_raw(&attrs, "language").map(str::to_string),
+                scope: attr_raw(&attrs, "scope").map(str::to_string),
+                priority: attr_raw(&attrs, "priority").map(str::to_string),
+                source_type: attr_raw(&attrs, "sourceType").map(str::to_string),
             });
             }
         }
-        if !self_closing && stack.len() < MAX_OPML_DEPTH {
-            // Container: folder for whatever nests inside (also when it
-            // carried its own xmlUrl above). Depth is capped so a
-            // nesting bomb cannot grow folder paths without bound.
-            stack.push(FolderFrame {
-                name: title,
-                category_key: attr(&attrs, "categoryKey").map(str::to_string),
-            });
+        if !self_closing {
+            if stack.len() < MAX_OPML_DEPTH {
+                // Container: folder for whatever nests inside (also
+                // when it carried its own xmlUrl above). Depth is
+                // capped so a nesting bomb cannot grow folder paths
+                // without bound.
+                stack.push(FolderFrame {
+                    name: title,
+                    category_key: attr_raw(&attrs, "categoryKey").map(str::to_string),
+                });
+            } else {
+                ignored_depth += 1;
+            }
         }
         rest = &rest[end + 1..];
     }
@@ -627,14 +737,17 @@ fn alias_position(lower_text: &str, alias: &str) -> Option<usize> {
             let before_ok = lower_text[..start]
                 .chars()
                 .next_back()
-                .map(|c| !c.is_alphabetic())
+                .map(|c| !(c.is_alphanumeric() || c == '_'))
                 .unwrap_or(true);
             let mut after = lower_text[end..].chars();
             let after_ok = match after.next() {
                 None => true,
-                Some(c) if !c.is_alphabetic() => true,
+                Some(c) if !(c.is_alphanumeric() || c == '_') => true,
                 Some(c) if matches!(c, '\u{6cc}' | '\u{64a}' | '\u{6d0}') => {
-                    after.next().map(|n| !n.is_alphabetic()).unwrap_or(true)
+                    after
+                        .next()
+                        .map(|n| !(n.is_alphanumeric() || n == '_'))
+                        .unwrap_or(true)
                 }
                 Some(_) => false,
             };
@@ -652,12 +765,12 @@ fn alias_position(lower_text: &str, alias: &str) -> Option<usize> {
         let before_ok = lower_text[..start]
             .chars()
             .next_back()
-            .map(|c| !c.is_alphabetic())
+            .map(|c| !(c.is_alphanumeric() || c == '_'))
             .unwrap_or(true);
         let after_ok = lower_text[end..]
             .chars()
             .next()
-            .map(|c| !c.is_alphabetic())
+            .map(|c| !(c.is_alphanumeric() || c == '_'))
             .unwrap_or(true);
         if before_ok && after_ok {
             return Some(start);
@@ -727,6 +840,21 @@ pub struct PersistentNewsStore {
     seen: HashSet<String>,
 }
 
+/// Dedup identity for a stored link: canonical URL (www/tracking
+/// variants of one story count once, matching feed-pack import).
+/// `None` for an empty link: link-less items are distinct items,
+/// not duplicates of each other.
+fn link_key(link: &str) -> Option<String> {
+    if link.trim().is_empty() {
+        return None;
+    }
+    Some(
+        crate::normalize::canonicalize_url(link)
+            .map(|(_, c)| c)
+            .unwrap_or_else(|_| link.trim().to_lowercase()),
+    )
+}
+
 impl PersistentNewsStore {
     pub fn new() -> Self {
         Self::default()
@@ -746,7 +874,11 @@ impl PersistentNewsStore {
     pub fn ingest(&mut self, new_items: Vec<NewsItem>) -> usize {
         let mut added = 0;
         for item in new_items {
-            if self.seen.insert(item.link.clone()) {
+            let fresh = match link_key(&item.link) {
+                Some(key) => self.seen.insert(key),
+                None => true,
+            };
+            if fresh {
                 let province =
                     detect_province(&item.title, &item.summary).map(str::to_string);
                 self.items.push(StoredNews { item, province });
@@ -785,11 +917,18 @@ impl PersistentNewsStore {
         if self.items.len() <= max {
             return;
         }
-        self.items
-            .sort_by_key(|s| std::cmp::Reverse(s.item.fetched_ms));
-        self.items.truncate(max);
-        self.items.sort_by_key(|s| s.item.fetched_ms);
-        self.seen = self.items.iter().map(|s| s.item.link.clone()).collect();
+        // On fetched_ms ties the most recently ingested wins, so
+        // order by (fetched_ms, ingest index), not timestamp alone.
+        let mut indexed: Vec<(usize, StoredNews)> =
+            self.items.drain(..).enumerate().collect();
+        indexed.sort_by_key(|(i, s)| (s.item.fetched_ms, *i));
+        let keep_from = indexed.len() - max;
+        self.items = indexed.drain(keep_from..).map(|(_, s)| s).collect();
+        self.seen = self
+            .items
+            .iter()
+            .filter_map(|s| link_key(&s.item.link))
+            .collect();
     }
 
     /// Save atomically: write a sibling temp file, then rename over
@@ -801,19 +940,11 @@ impl PersistentNewsStore {
         };
         let json = serde_json::to_string_pretty(&file)
             .map_err(|e| format!("news store encode: {e}"))?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("news store mkdir {}: {e}", parent.display()))?;
-            }
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)
-            .map_err(|e| format!("news store write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("news store rename to {}: {e}", path.display())
-        })
+        // Locked + atomic with a unique temp name: the previous
+        // fixed `*.json.tmp` let two savers interleave/truncate
+        // each other's temp file (wave 21).
+        crate::persist::atomic_write(path, json.as_bytes())
+            .map_err(|e| format!("news store save {}: {e}", path.display()))
     }
 
     /// Load a store saved by [`PersistentNewsStore::save`]. A missing
@@ -821,18 +952,30 @@ impl PersistentNewsStore {
     /// unreadable file is an error so data loss is never silent.
     /// Duplicate links inside the file are dropped (first wins).
     pub fn load(path: &Path) -> Result<PersistentNewsStore, String> {
-        let raw = match std::fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(PersistentNewsStore::new());
-            }
-            Err(e) => return Err(format!("news store read {}: {e}", path.display())),
+        let raw = match crate::persist::read_locked(path)
+            .map_err(|e| format!("news store read {}: {e}", path.display()))?
+        {
+            Some(raw) => raw,
+            None => return Ok(PersistentNewsStore::new()),
         };
         let file: StoreFile = serde_json::from_str(&raw)
             .map_err(|e| format!("news store decode {}: {e}", path.display()))?;
+        if file.version != STORE_VERSION {
+            // The marker exists so a future format is never silently
+            // misread as this one (and data loss stays loud).
+            return Err(format!(
+                "news store {}: unsupported format version {} (expected {STORE_VERSION})",
+                path.display(),
+                file.version
+            ));
+        }
         let mut store = PersistentNewsStore::new();
         for stored in file.items {
-            if store.seen.insert(stored.item.link.clone()) {
+            let fresh = match link_key(&stored.item.link) {
+                Some(key) => store.seen.insert(key),
+                None => true,
+            };
+            if fresh {
                 store.items.push(stored);
             }
         }
@@ -1165,6 +1308,51 @@ mod tests {
             }],
         };
         assert_eq!(parse_opml(&pack.to_opml()), pack);
+    }
+
+    #[test]
+    fn outline_inside_attribute_value_is_not_a_feed() {
+        // A ghost outline quoted inside another tag's attribute
+        // value (and a ghost closing tag likewise) is text, not a
+        // subscription, and must not disturb the folder stack.
+        let xml = r#"<opml><body>
+          <outline text="Folder">
+          <note data="<outline text='Ghost' xmlUrl='https://ghost.af/feed'/>"/>
+          <note data="</outline>"/>
+          <outline text="Real" xmlUrl="https://real.af/feed"/>
+          </outline>
+        </body></opml>"#;
+        let pack = parse_opml(xml);
+        assert_eq!(pack.feeds.len(), 1, "{pack:?}");
+        assert_eq!(pack.feeds[0].title, "Real");
+        assert_eq!(pack.feeds[0].folder, vec!["Folder"]);
+    }
+
+    #[test]
+    fn unquoted_attribute_values_parse() {
+        let xml = "<opml><body>\
+          <outline text=Plain type=rss xmlUrl=https://a.af/feed/ />\
+          <outline text=B xmlUrl=https://b.af/feed/>\
+          </body></opml>";
+        let pack = parse_opml(xml);
+        assert_eq!(pack.feeds.len(), 2, "{pack:?}");
+        assert_eq!(pack.feeds[0].title, "Plain");
+        assert_eq!(pack.feeds[0].xml_url, "https://a.af/feed/");
+        assert_eq!(pack.feeds[1].xml_url, "https://b.af/feed");
+    }
+
+    #[test]
+    fn import_strips_feed_url_fragment() {
+        let xml = r#"<opml><body>
+          <outline text="A" xmlUrl="https://a.af/feed#section"/>
+          <outline text="B" xmlUrl="https://b.af/feed?x=1#frag"/>
+        </body></opml>"#;
+        let mut pack = FeedPack::default();
+        let report = pack.import_opml(xml, false);
+        assert_eq!(report.added, 2, "{report:?}");
+        assert_eq!(report.blocked, 0, "{report:?}");
+        assert_eq!(pack.feeds[0].xml_url, "https://a.af/feed");
+        assert_eq!(pack.feeds[1].xml_url, "https://b.af/feed?x=1");
     }
 }
 

@@ -35,6 +35,11 @@ fn clamp_timeout(timeout: Duration) -> Duration {
 }
 
 fn validate_host_shape(host: &str) -> Result<(), String> {
+    if crate::is_invalid_ip_literal(host) {
+        return Err(format!(
+            "invalid IP literal {host:?}: dotted numeric address is not a valid IPv4 address"
+        ));
+    }
     if host.is_empty()
         || host.len() > 253
         || host.chars().any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '@')
@@ -159,7 +164,10 @@ fn read_bounded(stream: &mut TlsStream, cap: usize) -> Result<Vec<u8>, String> {
                     break;
                 }
                 // Header audit only needs the final header block.
-                if raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() > 4096 {
+                // An interim 1xx block (103 Early Hints) ending
+                // past 4096 bytes must not stop the read before
+                // the final response arrives.
+                if crate::checks::final_header_block_complete(&raw) && raw.len() > 4096 {
                     break;
                 }
             }
@@ -277,7 +285,19 @@ pub fn audit_https_with_roots(
 ) -> HttpsAudit {
     let started = Instant::now();
     let fail = |error: String| {
-        let mut http = audit_http_response(host, port, "", started.elapsed().as_millis());
+        let (latency_ms, latency_us) = crate::latency_pair(started);
+        let mut http = audit_http_response(host, port, "", latency_ms);
+        http.latency_us = latency_us;
+        // Wave 21: a failed verified fetch (e.g. self-signed) is
+        // not a grade-F header audit — not graded, no findings.
+        http.header_audit = crate::checks::HeaderAudit {
+            status: None,
+            present: Vec::new(),
+            missing: Vec::new(),
+            findings: Vec::new(),
+            score: 0,
+            grade: '-',
+        };
         http.error = Some(error.clone());
         http.method = HTTPS_METHOD;
         HttpsAudit {
@@ -321,9 +341,11 @@ pub fn audit_https_with_roots(
     };
     let (tls_version, alpn) = negotiated(&stream);
     let text = String::from_utf8_lossy(&raw).into_owned();
-    let mut http = audit_http_response(host, port, &text, started.elapsed().as_millis());
+    let (latency_ms, latency_us) = crate::latency_pair(started);
+    let mut http = audit_http_response(host, port, &text, latency_ms);
+    http.latency_us = latency_us;
     http.method = HTTPS_METHOD;
-    if http.status.is_none() {
+    if http.status.is_none() && http.error.is_none() {
         http.error = Some("response was not parseable HTTP".into());
     }
     HttpsAudit {
@@ -401,6 +423,15 @@ pub fn doh_query(
         stream.write_all(head.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
         stream.write_all(&packet).map_err(|e| format!("write failed: {e}"))?;
         let raw = read_bounded(&mut stream, 65_536)?;
+        // Interim 1xx blocks (except 101) precede the final DoH
+        // response; an interim-only reply is an error, not a 103
+        // status with the final response parsed as its body.
+        let (raw, interim_only) = crate::checks::skip_interim_blocks(&raw);
+        if let Some(code) = interim_only {
+            return Err(format!(
+                "DoH resolver sent only interim HTTP {code}; no final response"
+            ));
+        }
         let split = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")

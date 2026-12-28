@@ -7,8 +7,8 @@
 # Design (full rationale, counts and estimates: docs/ci-wave19.md):
 #   - exactly 5 jobs total: one matrix, five entries, fail-fast off so one
 #     red shard never cancels the other four machines.
-#   - every workspace package is tested exactly once per OS (15 Linux +
-#     15 Windows package slots, incl. wave-19 kernel-bridge); the
+#   - every workspace package is tested exactly once per OS (19 Linux +
+#     19 Windows package slots, incl. wave-21 agent-ext crates); the
 #     linux-core shard re-checks that
 #     against crates/*/Cargo.toml on every run, so adding a crate without
 #     assigning it to a shard fails CI instead of silently dropping it.
@@ -64,7 +64,7 @@ jobs:
             name: Linux core/orchestration/gateway
             os: linux
             runs-on: ubuntu-latest
-            packages: "unified-core unified-orchestration unified-gateway agent-training kernel-bridge"
+            packages: "unified-core unified-orchestration unified-gateway agent-training kernel-bridge agent-ext-code agent-ext-ops"
             guards: true
             package-build: false
             python: python3
@@ -78,7 +78,7 @@ jobs:
             name: Linux website/news/scanner/telegram/media/skills/brain/unified
             os: linux
             runs-on: ubuntu-latest
-            packages: "unified-website unified-news unified-scanner unified-media unified-telegram unified-skills agent-brain unified"
+            packages: "unified-website unified-news unified-scanner unified-media unified-telegram unified-skills agent-brain unified agent-ext-web agent-ext-data"
             guards: false
             package-build: true
             python: python3
@@ -109,7 +109,7 @@ jobs:
             name: Windows core/sections
             os: windows
             runs-on: windows-latest
-            packages: "unified-core unified-gateway unified-orchestration unified-website unified-news unified-scanner unified-media unified-telegram unified-skills agent-training agent-brain kernel-bridge"
+            packages: "unified-core unified-gateway unified-orchestration unified-website unified-news unified-scanner unified-media unified-telegram unified-skills agent-training agent-brain kernel-bridge agent-ext-code agent-ext-ops agent-ext-web agent-ext-data"
             guards: false
             package-build: true
             python: python
@@ -133,16 +133,18 @@ jobs:
     env:
       CARGO_BUILD_JOBS: ${{ matrix.build-jobs }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       # Registry + git checkouts are shared by every shard on the same OS,
       # so they use one OS-level cache; the compiled target directory is
       # per-shard, because each shard builds a different package set.
       - name: Cache cargo registry and git
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -152,7 +154,7 @@ jobs:
             ${{ matrix.os }}-cargo-registry-
 
       - name: Cache cargo target (this shard)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target
           key: ${{ matrix.os }}-${{ matrix.shard }}-target-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('crates/*/Cargo.toml') }}
@@ -235,13 +237,25 @@ jobs:
         shell: sh
         run: |
           set -eu
-          for f in packaging/*.sh installer/*.sh release/*.sh; do
+          for f in packaging/*.sh installer/*.sh release/*.sh scripts/*.sh; do
             sh -n "$f" && echo "ok: $f"
           done
 
       - name: English-only gate (shipped surfaces)
         if: matrix.guards
+        timeout-minutes: 10
         run: python3 scripts/english-gate.py --source
+
+      - name: Two-number version gate (incl. plugin_version, companion)
+        if: matrix.guards
+        timeout-minutes: 5
+        run: python3 scripts/version-gate.py
+
+      - name: Packaging self-test (install/upgrade/uninstall/manifest)
+        if: matrix.guards
+        timeout-minutes: 10
+        shell: sh
+        run: sh packaging/selftest.sh
 
       - name: SBOM smoke test (deterministic CycloneDX from Cargo.lock)
         if: matrix.guards
@@ -279,6 +293,7 @@ jobs:
 
       - name: English-only gate (built binary)
         if: matrix.package-build
+        timeout-minutes: 10
         shell: bash
         run: ${{ matrix.python }} scripts/english-gate.py ${{ matrix.binary }}
 

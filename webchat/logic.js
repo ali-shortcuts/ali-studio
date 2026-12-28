@@ -29,7 +29,7 @@
       modelsError: "Could not load the model list.",
       refreshModels: "Refresh models",
       manualModel: "Type a model name manually",
-      connected: "Connected",
+      connected: "Gateway connected",
       disconnected: "Offline",
       checking: "Checking…",
       agentMode: "Agent mode",
@@ -105,9 +105,14 @@
   function isWebsiteModel(row) {
     var owner = String((row && row.owned_by) || "").toLowerCase();
     var id = String((row && row.id) || "").toLowerCase();
+    // Owner match is by whole token: a substring test classified
+    // gateway owner "gpt3" as website site "t3" and "notarena" as
+    // "arena". Separators (/, :, -, space) still split real tags
+    // like "website/arena".
+    var ownerTokens = owner.split(/[^a-z0-9.]+/);
     for (var i = 0; i < WEBSITE_SITES.length; i++) {
       var site = WEBSITE_SITES[i];
-      if (owner === site || owner.indexOf(site) !== -1 ||
+      if (ownerTokens.indexOf(site) !== -1 ||
           id.indexOf(site + "/") === 0 || id.indexOf(site + ":") === 0 ||
           id.indexOf("website/") === 0) return true;
     }
@@ -134,7 +139,9 @@
   // capabilities field are kept (older gateways).
   function groupModels(payload) {
     var rows = (payload && Array.isArray(payload.data)) ? payload.data : [];
-    var seen = {};
+    // Null-prototype map: ids like "constructor"/"__proto__" are
+    // real model ids, not inherited Object members.
+    var seen = Object.create(null);
     var groups = { gateway: [], website: [] };
     rows.forEach(function (row) {
       if (!row || !row.id || seen[row.id]) return;
@@ -172,7 +179,10 @@
           throw new Error("stream event too large (buffer overflow)");
         var events = [];
         var m;
-        while ((m = /\r\n\r\n|\n\n|\r\r/.exec(buffer)) !== null) {
+        // A blank line is two consecutive line breaks of any
+        // flavour; mixed endings must dispatch too, or two events
+        // merge into one unparseable block.
+        while ((m = /(?:\r\n|\r|\n)(?:\r\n|\r|\n)/.exec(buffer)) !== null) {
           var block = buffer.slice(0, m.index);
           buffer = buffer.slice(m.index + m[0].length);
           var ev = parseSseBlock(block);
@@ -387,6 +397,17 @@
     var host = m[2];
     var hostOnly = host.replace(/:\d+$/, "").replace(/^\[(.*)\]$/, "$1");
     if (!hostOnly || /\s/.test(host)) return null;
+    // Dot-only / empty-label hosts ("..", ".example.com") never
+    // resolve; an out-of-range port only fails later at fetch time,
+    // after the user saved it as their gateway.
+    if (!/^\[/.test(host) &&
+        (hostOnly.charAt(0) === "." || hostOnly.indexOf("..") !== -1 ||
+         !/[a-z0-9]/i.test(hostOnly))) return null;
+    var portMatch = /:(\d+)$/.exec(host);
+    if (portMatch) {
+      var port = Number(portMatch[1]);
+      if (port < 1 || port > 65535) return null;
+    }
     if (host.indexOf(":") !== -1 && !/^\[[0-9a-fA-F:]+\](:\d+)?$/.test(host) &&
         !/^[^:]+:\d+$/.test(host)) return null;
     var path = (m[3] || "").replace(/\/+$/, "");
@@ -528,7 +549,7 @@
   function renderMarkdown(src) {
     // Strip NULs first: they are the code-block placeholder marker,
     // and literal markers in model text must not duplicate blocks.
-    var text = String(src == null ? "" : src).replace(/\u0000/g, "");
+    var text = String(src == null ? "" : src).replace(/[\u0000\u0001]/g, "");
     var blocks = [];
     text = text.replace(/```([^\n`]*)\n([\s\S]*?)(?:```|$)/g, function (_, lang, code) {
       blocks.push('<pre class="code" dir="ltr"><code>' + escapeHtml(code.replace(/\n$/, "")) + "</code></pre>");
@@ -538,12 +559,21 @@
     var html = [];
     var inList = false;
     function inline(s) {
-      return s
-        .replace(/`([^`]+)`/g, '<code dir="ltr">$1</code>')
-        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      // Inline code is literal: park code spans behind placeholders
+      // so bold/link transforms never fire inside backticks.
+      var spans = [];
+      var parked = s.replace(/`([^`]+)`/g, function (_, code) {
+        spans.push('<code dir="ltr">' + code + "</code>");
+        return "\u0001" + (spans.length - 1) + "\u0001";
+      });
+      return parked
+        .replace(/\*\*((?:[^*]|\*(?!\*))+)\*\*/g, "<strong>$1</strong>")
         .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
-        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-                 '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)/g,
+                 '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+        .replace(/\u0001(\d+)\u0001/g, function (_, n) {
+          return spans[Number(n)] || "";
+        });
     }
     lines.forEach(function (line) {
       var trimmed = line.trim();
@@ -612,7 +642,7 @@
   var SECTIONS = [
     { id: "chat", label: "Chat", subtitle: "Gateway and website models, in one place" },
     { id: "console", label: "Console", subtitle: "Health, usage, models and the bug monitor" },
-    { id: "studio", label: "Video Studio", subtitle: "Ali Studio media tools and render jobs" },
+    { id: "studio", label: "Video Studio", subtitle: "Media tools and render jobs" },
     { id: "telegram", label: "Telegram", subtitle: "Your own chats: analytics, review queue, reporting" },
     { id: "news", label: "News", subtitle: "Feeds, provinces and languages at a glance" },
     { id: "scanner", label: "Scanner", subtitle: "DNS, ports, banners and security headers" },
@@ -641,9 +671,12 @@
     studioProjects:{ method: "GET",  path: "/api/v1/studio/projects?limit=50", admin: true, assumed: false, apiV1: true },
     studioTemplates:{ method: "GET", path: "/api/v1/studio/templates?limit=50", admin: true, assumed: false, apiV1: true },
     newsList:      { method: "GET",  path: "/api/v1/news/headlines?limit=50", admin: true, assumed: false, apiV1: true },
+    newsSources:   { method: "GET",  path: "/api/v1/news/sources", admin: true, assumed: false, apiV1: true },
     newsFetch:     { method: "POST", path: "/admin/news/fetch", admin: true, assumed: false },
     scanRun:       { method: "POST", path: "/admin/scan", admin: true, assumed: false },
     scanHistory:   { method: "GET",  path: "/api/v1/scanner/last-report", admin: true, assumed: false, apiV1: true },
+    scanHistoryAdmin:{ method: "GET", path: "/admin/scan/history", admin: true, assumed: false },
+    telegramDashboard:{ method: "GET", path: "/admin/telegram/dashboard", admin: true, assumed: false },
     scannerChecks: { method: "GET",  path: "/api/v1/scanner/checks?limit=1", admin: true, assumed: false, apiV1: true },
     pipelineRuns:  { method: "GET",  path: "/api/v1/orchestration/runs?limit=200", admin: true, assumed: false, apiV1: true },
     pipelineAdminRuns:{ method: "GET", path: "/admin/pipeline/runs", admin: true, assumed: false },
@@ -730,6 +763,74 @@
     return String(key || "").replace(/[_-]+/g, " ")
       .replace(/\b\w/g, function (c) { return c.toUpperCase(); });
   }
+  // Internal predecessor-project names must never leak into the UI
+  // (wave 21): payloads still carry roles/tool ids like
+  // "ali-studio/probe" or "nexaroute"; display text is cleaned here,
+  // raw ids stay untouched for requests.
+  var INTERNAL_NAMES = [
+    [/\bali-studio\//gi, ""],
+    [/\bali-studio\b/gi, "Video Studio"],
+    [/\bafghanistan-news backend\b/gi, "News"],
+    [/\bafghanistan-news\b/gi, "News"],
+    [/\bmr-scanner core\b/gi, "Scanner"],
+    [/\bmr-scanner\b/gi, "Scanner"],
+    [/\bnexaroute\b/gi, "Gateway"],
+    [/\bmaxrouter\b/gi, "Website models"],
+    [/\bagent_behavior\b/gi, "Agent"],
+    [/\bbuiltin-echo\b/gi, "Built-in echo"],
+    [/\bmatrix\b/gi, "Orchestration"]
+  ];
+  function cleanInternalNames(text) {
+    var out = String(text == null ? "" : text);
+    INTERNAL_NAMES.forEach(function (pair) { out = out.replace(pair[0], pair[1]); });
+    return out.replace(/\(\s*\)/g, "").replace(/\s{2,}/g, " ").trim();
+  }
+  var SECTION_NAMES = {
+    agent_behavior: "Agent", gateway: "Gateway", media: "Video Studio",
+    news: "News", orchestration: "Orchestration", scanner: "Scanner",
+    telegram: "Telegram", website: "Website models", console: "Console",
+    config: "Configuration", storage: "Storage"
+  };
+  function sectionDisplayName(key) {
+    var k = String(key || "").trim();
+    return SECTION_NAMES[k] || cleanInternalNames(titleCase(k));
+  }
+  // Backend detail fields are often localized objects {en, fa} or
+  // nested values; rendering them raw produced "[object Object]"
+  // (wave 21). Always go through here for payload text.
+  function displayText(value) {
+    if (value == null) return "";
+    if (typeof value === "string") return cleanInternalNames(value);
+    if (typeof value === "number" || typeof value === "boolean")
+      return String(value);
+    if (Array.isArray(value))
+      return value.map(displayText).filter(Boolean).join(", ");
+    if (typeof value === "object") {
+      if (typeof value.en === "string" && value.en) return cleanInternalNames(value.en);
+      if (typeof value.message === "string") return cleanInternalNames(value.message);
+      if (typeof value.name === "string") return cleanInternalNames(value.name);
+      if (typeof value.detail === "string") return cleanInternalNames(value.detail);
+      return "";
+    }
+    return cleanInternalNames(String(value));
+  }
+  // Human error text: never raw JSON in the UI (wave 21 news fetch
+  // showed {"error":"fetcher: target blocked: ssrf: ..."} verbatim).
+  function humanizeErrorMessage(msg) {
+    var text = String(msg == null ? "" : msg).trim();
+    if (text.charAt(0) === "{") {
+      try {
+        var parsed = JSON.parse(text);
+        var inner = parsed && (parsed.error || parsed.message || parsed.en);
+        if (inner) text = displayText(inner) || text;
+      } catch (e) { /* keep original */ }
+    }
+    if (/ssrf|target blocked|not permitted/i.test(text))
+      return "That address is blocked for safety — local and private " +
+        "addresses/ports are not fetched. Use a public feed URL.";
+    if (/^fetcher:/i.test(text)) text = text.replace(/^fetcher:\s*/i, "");
+    return cleanInternalNames(text);
+  }
   // First array found among candidate keys (tolerant payload reading).
   function pickArray(obj, keys) {
     if (Array.isArray(obj)) return obj;
@@ -784,7 +885,7 @@
     function lum(hex) {
       var h = String(hex || "").replace(/^#/, "");
       if (h.length === 3) h = h.split("").map(function (c) { return c + c; }).join("");
-      if (!/^[0-9a-fA-F]{6}$/.test(h)) return 0;
+      if (!/^[0-9a-fA-F]{6}$/.test(h)) return null;
       var rgb = [0, 2, 4].map(function (i) {
         var v = parseInt(h.slice(i, i + 2), 16) / 255;
         return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
@@ -792,6 +893,9 @@
       return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
     }
     var l1 = lum(a), l2 = lum(b);
+    // An unparseable color must fail closed (ratio 1), never read as
+    // black and report a passing contrast it did not earn.
+    if (l1 === null || l2 === null) return 1;
     if (l1 < l2) { var t = l1; l1 = l2; l2 = t; }
     return (l1 + 0.05) / (l2 + 0.05);
   }
@@ -821,12 +925,14 @@
   }
   function normalizeMediaTools(payload) {
     return pickArray(payload, ["tools", "items", "data", "catalogue", "catalog"]).map(function (t) {
-      if (typeof t === "string") return { name: t, description: "", category: "", required: [], fields: [] };
+      if (typeof t === "string") return { id: t, name: cleanInternalNames(t), description: "", category: "", required: [], fields: [] };
       t = t || {};
       var schema = (t.inputSchema && typeof t.inputSchema === "object") ? t.inputSchema : {};
+      var rawName = String(pick(t, ["name", "id", "tool"], "tool"));
       return {
-        name: String(pick(t, ["name", "id", "tool"], "tool")),
-        description: String(pick(t, ["description", "summary", "help", "en"], "")),
+        id: rawName,
+        name: cleanInternalNames(rawName),
+        description: displayText(pick(t, ["description", "summary", "help", "en"], "")),
         category: String(pick(t, ["category", "group", "section"], "")),
         required: pickArray(schema, ["required"]).map(String),
         fields: schema.properties && typeof schema.properties === "object"
@@ -866,10 +972,34 @@
   function isValidHost(host) {
     var h = String(host || "").trim();
     if (!h || h.length > 253 || /\s/.test(h)) return false;
+    // A single trailing dot is a valid fully-qualified name.
+    if (h.length > 1 && h.charAt(h.length - 1) === "." &&
+        h.indexOf(":") === -1) h = h.slice(0, -1);
     if (h.indexOf(":") !== -1) {
-      // IPv6 literal only (zone ids and host:port are not hosts here).
-      return /^[0-9a-fA-F:]+$/.test(h) && h.split(":").length >= 3 &&
-        h.split(":").every(function (g) { return g.length <= 4; });
+      // IPv6 literal only (zone ids and host:port are not hosts
+      // here): at most one "::", hex groups of 1-4, exactly 8
+      // groups uncompressed (an IPv4 tail counts as two).
+      if (!/^[0-9a-fA-F:.]+$/.test(h)) return false;
+      var halves = h.split("::");
+      if (halves.length > 2) return false;
+      var compressed = halves.length === 2;
+      var groups = [];
+      halves.forEach(function (half) {
+        if (half) groups = groups.concat(half.split(":"));
+      });
+      var count = groups.length;
+      if (groups.length && groups[groups.length - 1].indexOf(".") !== -1) {
+        var tail = groups[groups.length - 1].split(".");
+        if (tail.length !== 4 || !tail.every(function (o) {
+          return /^\d{1,3}$/.test(o) && Number(o) <= 255;
+        })) return false;
+        count += 1; // IPv4 tail occupies two groups
+        groups = groups.slice(0, -1);
+      }
+      if (!groups.every(function (g) {
+        return /^[0-9a-fA-F]{1,4}$/.test(g);
+      })) return false;
+      return compressed ? count < 8 : count === 8;
     }
     if (/^[0-9.]+$/.test(h)) {
       var octets = h.split(".");
@@ -916,13 +1046,55 @@
         version: String(pick(s, ["version"], "")),
         tested: s.tested === true,
         tags: pickArray(s, ["tags"]).map(String),
-        tools: pickArray(s, ["tools", "tool_names", "uses"]).map(String)
+        tools: pickArray(s, ["tools", "tool_names", "uses"]).map(function (x) {
+          return cleanInternalNames(String(x));
+        })
       };
     }).filter(function (s) { return s.id || s.name; });
+  }
+  // Registry totals for the Skills header (wave 21): the payload
+  // carries real counts; page-local tallies over the loaded 1000
+  // were presented as registry totals (TESTED 1000 of 12,233).
+  function skillsCounts(payload, loaded) {
+    var p = (payload && typeof payload === "object") ? payload : {};
+    var c = (p.counts && typeof p.counts === "object") ? p.counts : {};
+    function num(v, fallback) { return typeof v === "number" && isFinite(v) ? v : fallback; }
+    var byCat = (c.by_category && typeof c.by_category === "object") ? c.by_category : null;
+    return {
+      total: num(c.total, num(p.total, loaded || 0)),
+      tested: num(c.tested, num(c.native_tested, null)),
+      native: num(c.native, null),
+      engine: num(c.engine_driven, null),
+      categories: byCat ? Object.keys(byCat).length : null,
+      loaded: loaded || 0
+    };
+  }
+  // Bundled news sources (/api/v1/news/sources): name + feedUrl.
+  function normalizeNewsSources(payload) {
+    payload = unwrapApi(payload);
+    if (payload && payload.data && typeof payload.data === "object" &&
+        !Array.isArray(payload.data)) payload = payload.data;
+    return pickArray(payload, ["items", "sources", "feeds", "data"]).map(function (s) {
+      s = s || {};
+      return {
+        id: String(pick(s, ["id"], "")),
+        name: displayText(pick(s, ["name", "title"], "Source")),
+        feedUrl: String(pick(s, ["feedUrl", "feed_url", "xmlUrl", "url"], "")),
+        language: String(pick(s, ["language", "lang"], "")),
+        scope: String(pick(s, ["scope"], "")),
+        enabled: s.enabled !== false,
+        articleCount: typeof s.articleCount === "number" ? s.articleCount : null
+      };
+    }).filter(function (s) { return s.feedUrl; });
   }
   function normalizePipelineRun(run) {
     var r = unwrapApi(run);
     r = (r && typeof r === "object") ? r : {};
+    // Envelope variants: {run:{...steps}} / {data:{run:{...}}} with
+    // no items array is a single admin run, not a checkpoint.
+    if (r.data && typeof r.data === "object" && !Array.isArray(r.data)) r = r.data;
+    if (r.run && typeof r.run === "object" && !Array.isArray(r.items) &&
+        (Array.isArray(r.run.steps) || r.run.prompt || r.run.title)) r = r.run;
     // /api/v1/orchestration/runs: {available, run:{id,saved_at_ms,
     // task_counts}, items:[tasks]} — one saved checkpoint run.
     if (r.run && typeof r.run === "object" && Array.isArray(r.items)) {
@@ -962,15 +1134,15 @@
       var status = String(pick(st, ["status", "state"], "pending")).toLowerCase();
       return {
         id: String(pick(st, ["id", "step_id"], "step-" + (i + 1))),
-        title: String(pick(st, ["title", "name", "label", "skill"], "Step " + (i + 1))),
-        skill: String(pick(st, ["skill", "tool", "uses"], "")),
-        detail: String(pick(st, ["detail", "description", "summary", "en"], "")),
+        title: displayText(pick(st, ["title", "name", "label", "skill"], "Step " + (i + 1))),
+        skill: cleanInternalNames(String(pick(st, ["skill", "tool", "uses"], ""))),
+        detail: displayText(pick(st, ["detail", "description", "summary", "en"], "")),
         status: /^(done|complete|completed|success|passed|ok)$/.test(status) ? "done"
               : /^(running|active|in_progress|working|streaming)$/.test(status) ? "running"
               : status === "blocked" ? "blocked"
               : /^(failed|error|cancelled|canceled)$/.test(status) ? "failed" : "pending",
         progress: typeof st.progress === "number" ? Math.max(0, Math.min(1, st.progress > 1 ? st.progress / 100 : st.progress)) : null,
-        output: String(pick(st, ["output", "result", "artifact", "message"], "")),
+        output: displayText(pick(st, ["output", "result", "artifact", "message"], "")),
         started: pick(st, ["started_at", "started", "start"], ""),
         finished: pick(st, ["finished_at", "finished", "end"], "")
       };
@@ -979,7 +1151,7 @@
     var out = (r.output && typeof r.output === "object") ? r.output : {};
     return {
       id: String(pick(r, ["id", "run_id"], "")),
-      title: String(pick(r, ["title", "prompt", "goal", "name"], "Untitled run")),
+      title: displayText(pick(r, ["title", "prompt", "goal", "name"], "Untitled run")) || "Untitled run",
       status: String(pick(r, ["status", "state"], steps.length ? "running" : "pending")).toLowerCase(),
       created: pick(r, ["created_at", "created", "started_at", "started"], ""),
       steps: steps,
@@ -997,7 +1169,9 @@
       brain: (r.brain && typeof r.brain === "object") ? {
         section: String(pick(r.brain, ["section"], "")),
         confidence: typeof r.brain.confidence === "number" ? r.brain.confidence : null,
-        plan: pickArray(r.brain, ["plan"]).map(String),
+        plan: pickArray(r.brain, ["plan"]).map(function (x) {
+          return cleanInternalNames(displayText(x));
+        }),
         askFirst: r.brain.ask_first === true
       } : null,
       outputs: (r.outputs && typeof r.outputs === "object") ? r.outputs : null,
@@ -1182,14 +1356,18 @@
 
   // Esc-twice stop: true only on the second Esc inside the window.
   function createEscTwice(windowMs) {
-    var last = 0, span = windowMs || 900;
+    // null sentinel: a first press at t=0 is a real press, and a
+    // backwards clock step must never read as "inside the window".
+    var last = null, span = windowMs || 900;
     return {
       press: function (now) {
         var t = typeof now === "number" ? now : Date.now();
-        if (last && t - last <= span) { last = 0; return true; }
+        if (last !== null && t - last >= 0 && t - last <= span) {
+          last = null; return true;
+        }
         last = t; return false;
       },
-      reset: function () { last = 0; }
+      reset: function () { last = null; }
     };
   }
 
@@ -1250,6 +1428,9 @@
     normalizeMediaTools: normalizeMediaTools, normalizeScan: normalizeScan,
     isValidHost: isValidHost, parsePorts: parsePorts,
     normalizeSkills: normalizeSkills, normalizePipelineRun: normalizePipelineRun,
+    cleanInternalNames: cleanInternalNames, sectionDisplayName: sectionDisplayName,
+    displayText: displayText, humanizeErrorMessage: humanizeErrorMessage,
+    skillsCounts: skillsCounts, normalizeNewsSources: normalizeNewsSources,
     normalizeIssue: normalizeIssue, ISSUE_STATUSES: ISSUE_STATUSES,
     ledgerRow: ledgerRow, normalizeStudioPlan: normalizeStudioPlan,
     normalizeSkillDetail: normalizeSkillDetail,

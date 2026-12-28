@@ -18,7 +18,11 @@
   var LS_SETTINGS = "unified-webchat.settings.v1";
   var LS_HISTORY = "unified-webchat.history.v1";
   var SS_KEY = "unified-webchat.virtual-key";
-  var SS_ADMIN = "unified-webchat.admin-token";
+  // Same sessionStorage key as the /console page (same origin):
+  // signing in (or rotating the token) in one surface must apply
+  // to the other. SS_ADMIN_LEGACY is migrated on first read.
+  var SS_ADMIN = "unified-admin-token";
+  var SS_ADMIN_LEGACY = "unified-webchat.admin-token";
 
   var state = {
     theme: "dark", baseUrl: "", systemPrompt: "", temperature: 0.7,
@@ -27,7 +31,8 @@
     conversations: [], activeId: null, attachments: [],
     busy: false, abort: null, lastFailed: null, busyConvId: null,
     modelsSeq: 0, pendingPipelinePrompt: "",
-    pageCache: {}, pageSeq: {}, pipelineTimer: null, pipelineRunId: null
+    pageCache: {}, pageSeq: {}, pipelineTimer: null, pipelineRunId: null,
+    pipelinePlanTimer: null, pendingPipelineResult: null, tokenCardShown: false
   };
 
   var ICONS = {
@@ -133,7 +138,14 @@
     try { if (v) sessionStorage.setItem(k, v); else sessionStorage.removeItem(k); } catch (e) {}
   }
   function virtualKey() { return sessionGet(SS_KEY); }
-  function adminToken() { return sessionGet(SS_ADMIN); }
+  function adminToken() {
+    var v = sessionGet(SS_ADMIN);
+    if (!v) {
+      v = sessionGet(SS_ADMIN_LEGACY);
+      if (v) { sessionSet(SS_ADMIN, v); sessionSet(SS_ADMIN_LEGACY, ""); }
+    }
+    return v;
+  }
   function t() { return L.strings("en"); }
 
   /* ---------- toasts ---------- */
@@ -200,9 +212,10 @@
         var data = null;
         try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
         if (!res.ok) {
-          var msg = (data && data.error && (data.error.en || data.error.message)) ||
-                    (data && (data.en || data.message)) || text || ("HTTP " + res.status);
-          var err = new Error(String(msg).slice(0, 300));
+          var rawMsg = (data && data.error) || (data && (data.en || data.message)) ||
+                    text || ("HTTP " + res.status);
+          var msg = L.humanizeErrorMessage(L.displayText(rawMsg) || rawMsg);
+          var err = new Error(String(msg || ("HTTP " + res.status)).slice(0, 300));
           err.status = res.status;
           err.assumed = !!(endpoint && endpoint.assumed);
           err.path = path;
@@ -227,6 +240,7 @@
   }
   function setPanelBusy(panel, busy) {
     if (panel) panel.setAttribute("aria-busy", busy ? "true" : "false");
+    if (panel && !busy) sweepAuthLock(panel);
   }
   function markLoaded(panel) {
     if (panel) { panel.dataset.loadedAt = String(Date.now()); setPanelBusy(panel, false); }
@@ -352,18 +366,20 @@
     return wrap;
   }
   function badge(text, kind) {
-    return el("span", "badge " + (kind || L.statusKind(text)), String(text));
+    return el("span", "badge " + (kind || L.statusKind(text)),
+      L.cleanInternalNames(String(text)));
   }
   function statCard(label, value, note) {
     var c = el("div", "stat");
     c.appendChild(el("div", "stat-label", label));
-    c.appendChild(el("div", "stat-value", value == null || value === "" ? "—" : String(value)));
-    if (note) c.appendChild(el("div", "stat-note", note));
+    c.appendChild(el("div", "stat-value",
+      value == null || value === "" ? "—" : L.cleanInternalNames(String(value))));
+    if (note) c.appendChild(el("div", "stat-note", L.cleanInternalNames(note)));
     return c;
   }
   function card(title, sub) {
     var c = el("section", "card");
-    var h = el("h3", null, title);
+    var h = el("h3", null, L.cleanInternalNames(title));
     if (sub) h.appendChild(el("span", "card-sub", sub));
     c.appendChild(h);
     return c;
@@ -375,7 +391,7 @@
       dl.appendChild(el("dt", null, pair[0]));
       var dd = el("dd");
       if (pair[1] instanceof Node) dd.appendChild(pair[1]);
-      else dd.textContent = String(pair[1]);
+      else dd.textContent = L.displayText(pair[1]) || String(pair[1]);
       dl.appendChild(dd);
     });
     return dl;
@@ -395,7 +411,8 @@
       row.forEach(function (cell) {
         var td = el("td");
         if (cell instanceof Node) td.appendChild(cell);
-        else td.textContent = cell == null || cell === "" ? "—" : String(cell);
+        else td.textContent = cell == null || cell === "" ? "—"
+          : (L.displayText(cell) || String(cell));
         tr.appendChild(td);
       });
       tbody.appendChild(tr);
@@ -415,6 +432,18 @@
     var wrap = el("div", "state-card" + (err && err.status && err.status !== 401 && err.status !== 404 ? " error" : ""));
     wrap.setAttribute("role", "status");
     if (err && err.status === 401) {
+      wrap.classList.add("token-card");
+      // One token form per screen (wave 21: Video Studio showed 4).
+      // The flag alone goes stale: a forced re-render (Refresh with a
+      // wrong token) wipes the form via innerHTML but not the flag,
+      // leaving a pointer to a form that no longer exists. Only
+      // suppress when a form is actually on screen.
+      if (state.tokenCardShown && document.querySelector(".token-form")) {
+        wrap.appendChild(el("p", "muted",
+          "Admin token needed — paste it in the form above and this fills in."));
+        return wrap;
+      }
+      state.tokenCardShown = true;
       wrap.appendChild(stateIcon("key"));
       wrap.appendChild(el("h3", null, "Admin token needed"));
       wrap.appendChild(el("p", null,
@@ -429,6 +458,7 @@
       function submit() {
         if (!input.value.trim()) { input.focus(); return; }
         sessionSet(SS_ADMIN, input.value.trim());
+        state.tokenCardShown = false;
         toast("Admin token saved for this session.");
         retry(true);
       }
@@ -477,6 +507,36 @@
     return wrap;
   }
 
+  // Wrong-token screens: once a token card is on a panel, its action
+  // buttons must not stay clickable only to fail (wave 21). Refresh
+  // and the token form itself stay live.
+  function sweepAuthLock(panel) {
+    if (!panel || !panel.querySelector || !panel.querySelector(".token-card")) return;
+    panel.querySelectorAll("button").forEach(function (b) {
+      if (b.classList.contains("refresh-btn") || b.closest(".token-form")) return;
+      b.disabled = true;
+      b.title = "Add the admin token first";
+    });
+    panel.querySelectorAll("input, textarea, select").forEach(function (n) {
+      if (!n.closest(".token-form")) n.disabled = true;
+    });
+  }
+  // No token at all: one honest gate instead of firing 401s from
+  // every sub-card (also stops inflating the bug monitor).
+  function tokenGate(panel, title, sub, renderer) {
+    if (adminToken()) return false;
+    state.tokenCardShown = false;
+    setPanelBusy(panel, false);
+    panel.innerHTML = "";
+    panel.appendChild(pageHead(title, sub,
+      [refreshBtn(function () { renderer(true); })]));
+    var err = new Error("Admin token needed"); err.status = 401;
+    panel.appendChild(stateCard(err, renderer, title));
+    panel.appendChild(el("p", "small muted",
+      "Actions on this screen stay disabled until the token is added. " +
+      "Chat works without it; the header shows gateway connection only."));
+    return true;
+  }
   function closeOverlays() {
     $("sidebar").classList.remove("open");
     $("activity-panel").classList.remove("open");
@@ -542,6 +602,7 @@
     if (sec.id !== "pipeline" && state.pipelineTimer) {
       clearInterval(state.pipelineTimer); state.pipelineTimer = null;
     }
+    state.tokenCardShown = false;
     if (PAGE_RENDERERS[sec.id]) PAGE_RENDERERS[sec.id]();
     if (focusTitle) $("panel-title").focus();
   }
@@ -723,8 +784,12 @@
         var b = el("button", "suggestion", text);
         b.type = "button";
         b.addEventListener("click", function () {
+          // Chips send immediately (wave 21: they only filled the
+          // composer, which read as a dead button).
           $("input").value = text;
-          autoGrow(); refreshSendState(); $("input").focus();
+          autoGrow(); refreshSendState();
+          if (state.busy || !state.model) { $("input").focus(); return; }
+          send();
         });
         sug.appendChild(b);
       });
@@ -888,11 +953,11 @@
     refreshSendState();
   }
 
-  function streamOnce(conv, draftEl) {
+  function streamOnce(conv, draftEl, noTools) {
     var body = L.buildChatRequest({
       model: state.model, messages: conv.messages,
       systemPrompt: state.systemPrompt, temperature: state.temperature,
-      agentMode: state.agentMode
+      agentMode: state.agentMode && !noTools
     });
     var acc = L.createAccumulator();
     var parser = L.createSseParser();
@@ -906,8 +971,9 @@
       }).then(function (res) {
         if (!res.ok) return res.text().then(function (text) {
           var msg = text;
-          try { var p = JSON.parse(text); msg = (p.error && (p.error.en || p.error.message)) || text; }
+          try { var p = JSON.parse(text); msg = L.displayText(p.error) || p.en || text; }
           catch (e) {}
+          msg = L.humanizeErrorMessage(msg);
           var err = new Error(String(msg || ("HTTP " + res.status)).slice(0, 300));
           err.status = res.status;
           throw err;
@@ -977,14 +1043,14 @@
     setBusy(true);
     state.abort = new AbortController();
     var rounds = 0;
-    function round() {
+    function round(noTools) {
       rounds++;
       var box = $("messages");
       var draftEl = messageEl({ role: "assistant", content: "", model: state.model }, true);
       box.appendChild(draftEl);
       box.scrollTop = box.scrollHeight;
       updateDraft.current = draftEl;
-      return streamOnce(conv, draftEl).then(function (acc) {
+      return streamOnce(conv, draftEl, noTools).then(function (acc) {
         var toolCalls = acc.toolCallsList();
         var assistantMsg = {
           role: "assistant", content: acc.content || acc.refusal || "",
@@ -1013,7 +1079,17 @@
         setBusy(false);
       });
     }
-    round().catch(function (err) {
+    round(false).catch(function (err) {
+      // A model/gateway that rejects tools must not dead-end Agent
+      // mode: retry the same turn once without tools and say so.
+      if (state.agentMode && err && (err.status === 400 || err.status === 422) &&
+          /tool/i.test(err.message || "")) {
+        activity("tool", "Model rejected tools — retrying without tools", err.message);
+        toast("This model does not accept tools; retrying without them.");
+        return round(true).catch(function (err2) { throw err2; });
+      }
+      throw err;
+    }).catch(function (err) {
       state.busyConvId = null;
       renderMessages();
       setBusy(false);
@@ -1034,29 +1110,71 @@
 
   /* ================= CONSOLE ================= */
   function sectionRows(status) {
-    var secs = L.pickArray(status, ["sections", "section_status", "components"]);
-    if (secs.length) return secs.map(function (s) {
-      if (typeof s === "string") return [s, badge("unknown", "warn"), ""];
-      return [L.pick(s, ["name", "section", "id"], "section"),
-              badge(String(L.pick(s, ["status", "state", "health"], s.ok === true ? "ok" : s.ok === false ? "bad" : "unknown"))),
-              String(L.pick(s, ["detail", "en", "message", "note"], ""))];
-    });
-    if (status && typeof status === "object") {
-      return Object.keys(status).filter(function (k) {
-        return status[k] && typeof status[k] === "object" && !Array.isArray(status[k]) &&
-               ("ok" in status[k] || "status" in status[k] || "state" in status[k]);
-      }).map(function (k) {
-        var v = status[k];
-        return [L.titleCase(k),
-                badge(String(L.pick(v, ["status", "state"], v.ok ? "ok" : "bad"))),
-                String(L.pick(v, ["detail", "en", "message"], ""))];
+    // Real /admin/status shape (wave 21): sections is an OBJECT map
+    // {gateway:{role,providers,...}, media:{tools,...}, ...} with no
+    // ok/status field — the old array-only reader rendered it empty.
+    function detailFor(key, v) {
+      var bits = [];
+      if (typeof v.providers === "number") bits.push(v.providers + " provider(s)");
+      if (Array.isArray(v.models)) bits.push(v.models.length + " model(s)");
+      if (typeof v.tools === "number") bits.push(v.tools + " tools");
+      if (typeof v.dispatchable === "number") bits.push(v.dispatchable + " dispatchable");
+      if (typeof v.feeds_configured === "number")
+        bits.push(v.feeds_configured + " feed(s) configured");
+      if (typeof v.sites === "number") bits.push(v.sites + " sites, " + (v.mapped || 0) + " mapped");
+      if (typeof v.surfaces === "number") bits.push(v.surfaces + " surfaces");
+      if (Array.isArray(v.probes) && v.probes.length)
+        bits.push("probes: " + v.probes.join(", "));
+      if (typeof v.mcp_tools === "number") bits.push(v.mcp_tools + " MCP tools");
+      if (v.execution_mode) bits.push(L.displayText(v.execution_mode));
+      if (v.token_configured === true) bits.push("bot token configured");
+      if (v.token_configured === false) bits.push("bot token not set");
+      if (v.live_proven === false && key === "agent_behavior")
+        bits.push("live proof pending");
+      ["dag", "memory", "verifier"].forEach(function (k) {
+        if (v[k] === true) bits.push(k);
+      });
+      if (!bits.length) {
+        var d = L.displayText(L.pick(v, ["detail", "en", "message", "note"], ""));
+        if (d) bits.push(d);
+      }
+      return bits.join(" · ");
+    }
+    function stateFor(key, v) {
+      var raw = L.pick(v, ["status", "state", "health"], null);
+      if (raw) return String(raw);
+      if (v.ok === true) return "ok";
+      if (v.ok === false) return "bad";
+      if (key === "telegram" && v.token_configured === false) return "not configured";
+      if (key === "agent_behavior" && v.live_proven === false) return "guide";
+      if (key === "news" && v.feeds_configured === 0) return "no feeds yet";
+      return "ready";
+    }
+    var secs = status && status.sections;
+    if (secs && typeof secs === "object" && !Array.isArray(secs)) {
+      return Object.keys(secs).map(function (key) {
+        var v = (secs[key] && typeof secs[key] === "object") ? secs[key] : {};
+        var st = stateFor(key, v);
+        return [L.sectionDisplayName(key),
+                badge(st, /not configured|no feeds|guide/.test(st) ? "warn" : undefined),
+                detailFor(key, v)];
       });
     }
+    var arr = L.pickArray(status, ["sections", "section_status", "components"]);
+    if (arr.length) return arr.map(function (row) {
+      if (typeof row === "string") return [L.sectionDisplayName(row), badge("unknown", "warn"), ""];
+      row = row || {};
+      var key = String(L.pick(row, ["name", "section", "id"], "section"));
+      return [L.sectionDisplayName(key), badge(stateFor(key, row)), detailFor(key, row)];
+    });
     return [];
   }
   PAGE_RENDERERS.console = function (force) {
     var panel = $("panel-console");
     if (freshEnough(panel, force)) return;
+    if (tokenGate(panel, "Console",
+      "Live health of every section, from the local admin API.",
+      PAGE_RENDERERS.console)) return;
     setPanelBusy(panel, true);
     var seq = (state.pageSeq.console = (state.pageSeq.console || 0) + 1);
     panel.innerHTML = "";
@@ -1074,10 +1192,26 @@
       ledger: apiFetch(L.ENDPOINTS.adminLedger)
     };
     var keys = Object.keys(calls);
-    Promise.all(keys.map(function (k) {
-      return calls[k].then(function (v) { return { ok: true, value: v }; },
-                           function (e) { return { ok: false, error: e }; });
-    })).then(function (results) {
+    // Progressive render (wave 21: panel sat on "Loading…" while the
+    // slow doctor call finished). Status/health render first; the
+    // remaining cards fill in as each call settles.
+    var settled = {};
+    keys.forEach(function (k) {
+      settled[k] = calls[k].then(function (v) { return { ok: true, value: v }; },
+                                 function (e) { return { ok: false, error: e }; });
+    });
+    Promise.all([settled.status, settled.health]).then(function (first) {
+      if (state.pageSeq.console !== seq || state.section !== "console") return null;
+      return Promise.all(keys.map(function (k) {
+        return k === "status" || k === "health"
+          ? Promise.resolve(first[k === "status" ? 0 : 1])
+          : Promise.race([settled[k],
+              new Promise(function (res) {
+                setTimeout(function () { res({ ok: false, pending: true }); }, 1);
+              })]);
+      }));
+    }).then(function (results) {
+      if (!results) return;
       if (state.pageSeq.console !== seq || state.section !== "console") return;
       var data = {};
       keys.forEach(function (k, i) { data[k] = results[i]; });
@@ -1138,27 +1272,43 @@
       else secCard.appendChild(el("p", "muted", "The status payload carried no per-section rows."));
       grid.appendChild(secCard);
 
-      var docCard = card("Doctor checks", "from /admin/doctor");
-      if (data.doctor.ok) {
-        var checks = L.pickArray(data.doctor.value, ["checks", "results", "items"]);
-        if (checks.length) docCard.appendChild(dataTable(["Check", "Result", "Detail"],
-          checks.slice(0, 30).map(function (c) {
-            c = c || {};
-            return [String(L.pick(c, ["name", "check", "id"], "check")),
-                    badge(String(L.pick(c, ["status", "result", "state"], c.ok ? "ok" : "bad"))),
-                    String(L.pick(c, ["detail", "en", "message"], ""))];
-          })));
-        else docCard.appendChild(kvList(Object.keys(data.doctor.value || {}).slice(0, 12).map(function (k) {
-          var v = data.doctor.value[k];
-          return [L.titleCase(k), typeof v === "object" ? JSON.stringify(v).slice(0, 120) : v];
-        })));
-      } else docCard.appendChild(stateCard(data.doctor.error, PAGE_RENDERERS.console, "Doctor checks"));
-      grid.appendChild(docCard);
+      function doctorCard(res) {
+        var docCard = card("Doctor checks", "from /admin/doctor");
+        docCard.dataset.pendingKey = "doctor";
+        if (res.pending) {
+          docCard.appendChild(el("p", "muted", "Loading doctor checks…"));
+          return docCard;
+        }
+        if (res.ok) {
+          var dv = res.value || {};
+          if (dv.summary) docCard.appendChild(el("p", "small muted",
+            (dv.summary.pass || 0) + " pass · " + (dv.summary.warn || 0) +
+            " warn · " + (dv.summary.fail || 0) + " fail"));
+          var checks = L.pickArray(dv, ["checks", "results", "items"]);
+          if (checks.length) docCard.appendChild(dataTable(["Check", "Result", "Detail"],
+            checks.slice(0, 30).map(function (c) {
+              c = c || {};
+              // detail/hint are {en,fa} objects (wave 21 [object Object]).
+              var detail = L.displayText(c.detail) ||
+                L.displayText(L.pick(c, ["en", "message"], ""));
+              var hint = L.displayText(c.hint);
+              return [String(L.pick(c, ["id", "name", "check"], "check")),
+                      badge(String(L.pick(c, ["status", "result", "state"], c.ok ? "ok" : "bad"))),
+                      detail + (hint ? " — " + hint : "")];
+            })));
+          else docCard.appendChild(el("p", "muted", "No doctor checks reported."));
+        } else docCard.appendChild(stateCard(res.error, PAGE_RENDERERS.console, "Doctor checks"));
+        return docCard;
+      }
+      grid.appendChild(doctorCard(data.doctor));
       ovPane.appendChild(grid);
 
       var grid2 = el("div", "grid two");
+      function usageCard(res) {
       var useCard = card("Usage", "from /admin/usage");
-      if (data.usage.ok) {
+      useCard.dataset.pendingKey = "usage";
+      if (res.pending) { useCard.appendChild(el("p", "muted", "Loading usage…")); return useCard; }
+      if (res.ok) {
         var pairs = [];
         (function walk(obj, prefix, depth) {
           if (!obj || typeof obj !== "object" || depth > 2 || pairs.length > 18) return;
@@ -1167,15 +1317,20 @@
             if (typeof v === "number") pairs.push([L.titleCase(prefix + k), L.fmtNumber(v)]);
             else if (v && typeof v === "object" && !Array.isArray(v)) walk(v, prefix + k + " ", depth + 1);
           });
-        })(usage, "", 0);
+        })(res.value || {}, "", 0);
         useCard.appendChild(pairs.length ? kvList(pairs)
           : el("p", "muted", "No usage recorded yet in this process."));
-      } else useCard.appendChild(stateCard(data.usage.error, PAGE_RENDERERS.console, "Usage"));
-      grid2.appendChild(useCard);
+      } else useCard.appendChild(stateCard(res.error, PAGE_RENDERERS.console, "Usage"));
+      return useCard;
+      }
+      grid2.appendChild(usageCard(data.usage));
 
+      function issuesCard(res) {
       var issCard = card("Monitor issues", "from /admin/monitor/issues");
-      if (data.issues.ok) {
-        var iv = data.issues.value || {};
+      issCard.dataset.pendingKey = "issues";
+      if (res.pending) { issCard.appendChild(el("p", "muted", "Loading monitor issues…")); return issCard; }
+      if (res.ok) {
+        var iv = res.value || {};
         var counts = ["open", "resolved", "ignored", "snoozed", "regressed"]
           .filter(function (k) { return typeof iv[k + "_count"] === "number"; })
           .map(function (k) { return iv[k + "_count"] + " " + k; }).join(" · ");
@@ -1211,18 +1366,23 @@
                 .then(function () { sel.disabled = false; });
             });
             return [it.title.slice(0, 90) + (it.regressed ? " (regressed)" : ""),
-                    it.section || "—",
+                    it.section ? L.sectionDisplayName(it.section) : "—",
                     L.fmtNumber(it.count),
                     badge(it.status), sel];
           })));
         else issCard.appendChild(el("p", "muted", "No grouped issues. The monitor is quiet — good sign."));
-      } else issCard.appendChild(stateCard(data.issues.error, PAGE_RENDERERS.console, "Monitor issues"));
-      grid2.appendChild(issCard);
+      } else issCard.appendChild(stateCard(res.error, PAGE_RENDERERS.console, "Monitor issues"));
+      return issCard;
+      }
+      grid2.appendChild(issuesCard(data.issues));
       ovPane.appendChild(grid2);
 
+      function modelsCard(res) {
       var modCard = card("Providers & models", "from /admin/models");
-      if (data.models.ok) {
-        var providers = L.pickArray(data.models.value, ["providers"]);
+      modCard.dataset.pendingKey = "models";
+      if (res.pending) { modCard.appendChild(el("p", "muted", "Loading providers…")); return modCard; }
+      if (res.ok) {
+        var providers = L.pickArray(res.value, ["providers"]);
         if (providers.length) modCard.appendChild(dataTable(["Provider", "Kind", "State", "Models", "Key env"],
           providers.map(function (p) {
             p = p || {};
@@ -1233,12 +1393,17 @@
                     p.api_key_env ? String(p.api_key_env) + (p.api_key_env_set ? " (set)" : " (not set)") : "—"];
           })));
         else modCard.appendChild(el("p", "muted", "No providers configured yet. The built-in echo model still answers in Chat."));
-      } else modCard.appendChild(stateCard(data.models.error, PAGE_RENDERERS.console, "Providers"));
-      ovPane.appendChild(modCard);
+      } else modCard.appendChild(stateCard(res.error, PAGE_RENDERERS.console, "Providers"));
+      return modCard;
+      }
+      ovPane.appendChild(modelsCard(data.models));
 
+      function ledgerCard(res) {
       var ledCard = card("Ledger by model", "from /admin/ledger?group=model");
-      if (data.ledger.ok) {
-        var rowsL = L.pickArray(data.ledger.value, ["rows", "groups", "items", "data", "ledger"])
+      ledCard.dataset.pendingKey = "ledger";
+      if (res.pending) { ledCard.appendChild(el("p", "muted", "Loading ledger…")); return ledCard; }
+      if (res.ok) {
+        var rowsL = L.pickArray(res.value, ["rows", "groups", "items", "data", "ledger"])
           .map(L.ledgerRow);
         if (rowsL.length) ledCard.appendChild(dataTable(
           ["Model", "Requests", "Errors", "Tokens", "Cost (estimate)"],
@@ -1247,11 +1412,27 @@
                     L.fmtNumber(r.tokens), r.cost];
           })));
         else ledCard.appendChild(el("p", "muted",
-          data.ledger.value && data.ledger.value.available === false
-            ? "Ledger unavailable: " + (data.ledger.value.reason || "recording is off") + "."
+          res.value && res.value.available === false
+            ? "Ledger unavailable: " + (res.value.reason || "recording is off") + "."
             : "The ledger is empty until real requests flow through the gateway."));
-      } else ledCard.appendChild(stateCard(data.ledger.error, PAGE_RENDERERS.console, "The ledger"));
-      ovPane.appendChild(ledCard);
+      } else ledCard.appendChild(stateCard(res.error, PAGE_RENDERERS.console, "The ledger"));
+      return ledCard;
+      }
+      ovPane.appendChild(ledgerCard(data.ledger));
+      // Fill pending cards in place as their calls settle.
+      var builders = { doctor: doctorCard, usage: usageCard, issues: issuesCard,
+                       models: modelsCard, ledger: ledgerCard };
+      var pendingKeys = keys.filter(function (k) { return data[k].pending; });
+      pendingKeys.forEach(function (k) {
+        settled[k].then(function (res) {
+          if (state.pageSeq.console !== seq || state.section !== "console") return;
+          data[k] = res;
+          var old = panel.querySelector('[data-pending-key="' + k + '"]');
+          if (old && builders[k]) old.replaceWith(builders[k](res));
+          sweepAuthLock(panel);
+          if (keys.every(function (x) { return data[x].ok; })) markLoaded(panel);
+        });
+      });
       // Cache only a fully successful load: a partial failure must
       // retry on revisit, not pose as fresh for 15 s.
       if (keys.every(function (k) { return data[k].ok; })) markLoaded(panel);
@@ -1454,11 +1635,13 @@
   PAGE_RENDERERS.studio = function (force) {
     var panel = $("panel-studio");
     if (freshEnough(panel, force)) return;
+    if (tokenGate(panel, "Video Studio", "Media tools and render jobs.",
+      PAGE_RENDERERS.studio)) return;
     setPanelBusy(panel, true);
     var seq = (state.pageSeq.studio = (state.pageSeq.studio || 0) + 1);
     panel.innerHTML = "";
     panel.appendChild(pageHead("Video Studio",
-      "Ali Studio media tools, browsable and runnable. Pick a tool, describe the job, watch it in Pipeline.",
+      "Media tools, browsable and runnable. Pick a tool, describe the job, watch it in Pipeline.",
       [refreshBtn(function () { PAGE_RENDERERS.studio(true); })]));
     panel.appendChild(skeletonGrid(3, "cards"));
     function settle(promise) {
@@ -1475,7 +1658,7 @@
       var toolsRes = res[0], jobsRes = res[1], projRes = res[2], tplRes = res[3];
       panel.innerHTML = "";
       panel.appendChild(pageHead("Video Studio",
-        "Ali Studio media tools, browsable and runnable. Pick a tool, describe the job, watch it in Pipeline.",
+        "Media tools, browsable and runnable. Pick a tool, describe the job, watch it in Pipeline.",
         [updatedNote(), refreshBtn(function () { PAGE_RENDERERS.studio(true); })]));
       if (!toolsRes.ok) {
         panel.appendChild(stateCard(toolsRes.error, PAGE_RENDERERS.studio, "Video Studio"));
@@ -1786,7 +1969,7 @@
       }
       runBtn.disabled = true;
       out.textContent = "Running…";
-      apiFetch(L.ENDPOINTS.mediaRun, { method: "POST", body: { tool: tool.name, args: args }, timeoutMs: 120000 })
+      apiFetch(L.ENDPOINTS.mediaRun, { method: "POST", body: { tool: tool.id || tool.name, args: args }, timeoutMs: 120000 })
         .then(function (res) {
           out.textContent = "";
           var pre = el("pre", "json-out", JSON.stringify(res, null, 2).slice(0, 4000));
@@ -1806,9 +1989,39 @@
   }
 
   /* ================= TELEGRAM ================= */
+  // The dashboard HTML route needs the token header, so a plain
+  // link 401s (wave 21). Fetch it authenticated and open the blob.
+  function openTelegramDashboard(btn) {
+    var win = window.open("", "_blank");
+    if (btn) btn.disabled = true;
+    fetch(L.apiUrl(state.baseUrl, L.ENDPOINTS.telegramDashboard.path), {
+      headers: { "X-Unified-Token": adminToken() }
+    }).then(function (res) {
+      if (!res.ok) throw new Error("Dashboard request failed (HTTP " + res.status + ").");
+      return res.blob();
+    }).then(function (blob) {
+      var url = URL.createObjectURL(blob);
+      if (win) win.location = url;
+      else window.location = url;
+      setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+    }).catch(function (err) {
+      if (win) win.close();
+      toast(err.message || "Could not open the Telegram dashboard.", true);
+    }).then(function () { if (btn) btn.disabled = false; });
+  }
+  function telegramDashboardBtn() {
+    var b = el("button", "ghost-btn", "Open full dashboard");
+    b.type = "button";
+    b.title = "Chats, analytics, ingestion, schedule and reporting (authenticated)";
+    b.addEventListener("click", function () { openTelegramDashboard(b); });
+    return b;
+  }
   PAGE_RENDERERS.telegram = function (force) {
     var panel = $("panel-telegram");
     if (freshEnough(panel, force)) return;
+    if (tokenGate(panel, "Telegram",
+      "Lawful Bot-API management for your own chats.",
+      PAGE_RENDERERS.telegram)) return;
     setPanelBusy(panel, true);
     var seq = (state.pageSeq.telegram = (state.pageSeq.telegram || 0) + 1);
     panel.innerHTML = "";
@@ -1830,7 +2043,8 @@
       panel.innerHTML = "";
       panel.appendChild(pageHead("Telegram",
         "Lawful Bot-API management for your own chats: analytics, anti-scam review queue and evidence-based reporting. A ban is always Telegram's decision.",
-        [updatedNote(), refreshBtn(function () { PAGE_RENDERERS.telegram(true); })]));
+        [updatedNote(), telegramDashboardBtn(),
+         refreshBtn(function () { PAGE_RENDERERS.telegram(true); })]));
       var chats = L.pickArray(data, ["chats"]);
       var cases = L.pickArray(data, ["cases"]);
       var review = L.pickArray(reviewData, ["items", "review_items"]);
@@ -1928,6 +2142,8 @@
   PAGE_RENDERERS.news = function (force) {
     var panel = $("panel-news");
     if (freshEnough(panel, force)) return;
+    if (tokenGate(panel, "News", "Afghanistan-focused feeds.",
+      PAGE_RENDERERS.news)) return;
     setPanelBusy(panel, true);
     var seq = (state.pageSeq.news = (state.pageSeq.news || 0) + 1);
     panel.innerHTML = "";
@@ -1943,38 +2159,42 @@
     fetchBtn.type = "button";
     var fetchOut = el("div", "small muted");
     fetchOut.setAttribute("aria-live", "polite");
+    function renderFetched(fetched, label) {
+      fetchOut.innerHTML = "";
+      fetchOut.appendChild(el("p", "small",
+        label + ": " + fetched.length + " stor" +
+        (fetched.length === 1 ? "y" : "ies") +
+        " fetched just now (shown here; stored headlines below are unchanged " +
+        "until a feed ingest runs)."));
+      fetched.slice(0, 15).forEach(function (item) {
+        var row = el("div", "fetch-row");
+        if (/^https?:\/\//i.test(item.link)) {
+          var a = el("a", null, item.title);
+          a.href = item.link; a.target = "_blank"; a.rel = "noopener noreferrer";
+          row.appendChild(a);
+        } else row.appendChild(el("span", null, item.title));
+        var meta = [item.source, item.category,
+                    item.published ? L.fmtWhen(item.published) : ""]
+          .filter(Boolean).join(" · ");
+        if (meta) row.appendChild(el("span", "small muted", " — " + meta));
+        fetchOut.appendChild(row);
+      });
+      if (fetched.length > 15)
+        fetchOut.appendChild(el("p", "small muted", "…and " + (fetched.length - 15) + " more."));
+    }
+    function fetchFeed(feedUrl) {
+      return apiFetch(L.ENDPOINTS.newsFetch,
+        { method: "POST", body: { url: feedUrl }, timeoutMs: 60000 })
+        .then(function (data) { return L.normalizeNews(data); });
+    }
     function runFetch() {
       var v = url.value.trim();
       if (!/^https?:\/\//i.test(v)) { fetchOut.textContent = "Enter a full feed URL (it must start with the http or https scheme)."; url.focus(); return; }
       fetchBtn.disabled = true; fetchOut.textContent = "Fetching…";
-      apiFetch(L.ENDPOINTS.newsFetch, { method: "POST", body: { url: v }, timeoutMs: 60000 })
-        .then(function (data) {
-          // /admin/news/fetch returns the parsed items; it does not
-          // ingest into the stored headlines below — show them here
-          // and say so, instead of pretending the list refreshed.
-          var fetched = L.normalizeNews(data);
-          fetchOut.innerHTML = "";
-          fetchOut.appendChild(el("p", "small",
-            "Fetched " + fetched.length + " stor" + (fetched.length === 1 ? "y" : "ies") +
-            " just now (shown here; stored headlines below are unchanged)."));
-          fetched.slice(0, 10).forEach(function (item) {
-            var row = el("div", "fetch-row");
-            if (/^https?:\/\//i.test(item.link)) {
-              var a = el("a", null, item.title);
-              a.href = item.link; a.target = "_blank"; a.rel = "noopener noreferrer";
-              row.appendChild(a);
-            } else row.appendChild(el("span", null, item.title));
-            var meta = [item.source, item.category,
-                        item.published ? L.fmtWhen(item.published) : ""]
-              .filter(Boolean).join(" · ");
-            if (meta) row.appendChild(el("span", "small muted", " — " + meta));
-            fetchOut.appendChild(row);
-          });
-          if (fetched.length > 10)
-            fetchOut.appendChild(el("p", "small muted", "…and " + (fetched.length - 10) + " more."));
-        })
+      fetchFeed(v)
+        .then(function (fetched) { renderFetched(fetched, "Feed"); })
         .catch(function (err) {
-          fetchOut.textContent = "Fetch failed: " + err.message;
+          fetchOut.textContent = "Fetch failed: " + L.humanizeErrorMessage(err.message);
         })
         .then(function () { fetchBtn.disabled = false; });
     }
@@ -1983,6 +2203,90 @@
     form.appendChild(url); form.appendChild(fetchBtn);
     fetchCard.appendChild(form); fetchCard.appendChild(fetchOut);
     panel.appendChild(fetchCard);
+    // Bundled sources (wave 21: fresh install had 7 sources, 0
+    // stories and no UI action to populate). One click fetches them
+    // all; each source can also be fetched on its own.
+    var srcCard = card("Bundled sources", "from /api/v1/news/sources");
+    var srcOut = el("div", "small muted");
+    srcOut.setAttribute("aria-live", "polite");
+    srcOut.textContent = "Loading bundled sources…";
+    srcCard.appendChild(srcOut);
+    panel.appendChild(srcCard);
+    apiFetch(L.ENDPOINTS.newsSources).then(function (data) {
+      if (state.pageSeq.news !== seq || state.section !== "news") return;
+      var sources = L.normalizeNewsSources(data)
+        .filter(function (x) { return x.enabled; });
+      srcOut.innerHTML = "";
+      if (!sources.length) {
+        srcOut.textContent = "No bundled sources are configured in this build.";
+        return;
+      }
+      var row = el("div", "toolbar");
+      var allBtn = el("button", "primary-btn",
+        "Fetch bundled feeds (" + sources.length + " sources)");
+      allBtn.type = "button";
+      row.appendChild(allBtn);
+      srcOut.appendChild(row);
+      var list = el("div");
+      sources.forEach(function (src) {
+        var r = el("div", "fetch-row source-row");
+        r.appendChild(el("span", null, src.name));
+        var meta = [src.language, src.scope,
+          src.articleCount != null ? src.articleCount + " stored" : ""]
+          .filter(Boolean).join(" · ");
+        if (meta) r.appendChild(el("span", "small muted", " — " + meta));
+        var one = el("button", "ghost-btn small", "Fetch");
+        one.type = "button";
+        one.setAttribute("aria-label", "Fetch " + src.name);
+        one.addEventListener("click", function () {
+          one.disabled = true;
+          fetchOut.textContent = "Fetching " + src.name + "…";
+          fetchFeed(src.feedUrl)
+            .then(function (items) { renderFetched(items, src.name); })
+            .catch(function (err) {
+              fetchOut.textContent = src.name + " failed: " +
+                L.humanizeErrorMessage(err.message);
+            })
+            .then(function () { one.disabled = false; });
+        });
+        r.appendChild(one);
+        list.appendChild(r);
+      });
+      srcOut.appendChild(list);
+      allBtn.addEventListener("click", function () {
+        allBtn.disabled = true;
+        var done = 0, all = [], failures = [];
+        fetchOut.textContent = "Fetching bundled feeds… 0/" + sources.length;
+        // Sequential: gentle on the local fetcher, honest progress.
+        sources.reduce(function (chain, src) {
+          return chain.then(function () {
+            return fetchFeed(src.feedUrl).then(function (items) {
+              items.forEach(function (it) { if (!it.source) it.source = src.name; });
+              all = all.concat(items);
+            }).catch(function (err) {
+              failures.push(src.name + ": " + L.humanizeErrorMessage(err.message));
+            }).then(function () {
+              done++;
+              fetchOut.textContent = "Fetching bundled feeds… " + done + "/" + sources.length;
+            });
+          });
+        }, Promise.resolve()).then(function () {
+          renderFetched(all, "Bundled feeds");
+          failures.forEach(function (f) {
+            fetchOut.appendChild(el("p", "small plan-error", f));
+          });
+          allBtn.disabled = false;
+          toast("Bundled feeds fetched: " + all.length + " stories" +
+            (failures.length ? ", " + failures.length + " source(s) failed." : "."),
+            failures.length > 0 && !all.length);
+        });
+      });
+    }).catch(function (err) {
+      if (state.pageSeq.news !== seq || state.section !== "news") return;
+      srcOut.innerHTML = "";
+      srcOut.appendChild(stateCard(err, PAGE_RENDERERS.news, "Bundled sources"));
+      sweepAuthLock(panel);
+    });
     var listBox = el("div");
     listBox.appendChild(skeletonGrid(3, "cards"));
     panel.appendChild(listBox);
@@ -1995,8 +2299,8 @@
         listBox.appendChild(stateCard(null, PAGE_RENDERERS.news, {
           title: "No stories yet",
           body: "The local news store is empty — no feed ingest has run yet. " +
-            "Fetch a feed above (or run unified news-fetch <url>) and stories " +
-            "will appear here with source, province and language."
+            "Use \u201cFetch bundled feeds\u201d above to pull the bundled sources " +
+            "now, or fetch any feed URL."
         }));
         return;
       }
@@ -2076,9 +2380,33 @@
   };
 
   /* ================= SCANNER ================= */
+  // UI scans are not persisted by the backend (wave 21: history
+  // stayed empty after a UI scan). Save them in this browser and
+  // merge with whatever the backend history returns.
+  var LS_SCAN_HISTORY = "unified-webchat.scan-history.v1";
+  function loadScanHistory() {
+    try {
+      var rows = JSON.parse(localStorage.getItem(LS_SCAN_HISTORY) || "[]");
+      return Array.isArray(rows) ? rows.filter(function (r) {
+        return r && r.scan && r.scan.host;
+      }) : [];
+    } catch (e) { return []; }
+  }
+  function saveScanHistory(scan) {
+    var rows = loadScanHistory();
+    rows.unshift({ at: Date.now(), scan: {
+      host: scan.host, ip: scan.ip, ports: scan.ports,
+      headers: scan.headers, confidence: scan.confidence } });
+    rows = rows.slice(0, 20);
+    try { localStorage.setItem(LS_SCAN_HISTORY, JSON.stringify(rows)); } catch (e) {}
+    return rows;
+  }
   PAGE_RENDERERS.scanner = function (force) {
     var panel = $("panel-scanner");
     if (freshEnough(panel, force)) return;
+    if (tokenGate(panel, "Scanner",
+      "Check a host you own or are allowed to test.",
+      PAGE_RENDERERS.scanner)) return;
     setPanelBusy(panel, true);
     var seq = (state.pageSeq.scanner = (state.pageSeq.scanner || 0) + 1);
     panel.innerHTML = "";
@@ -2121,9 +2449,12 @@
         body: portList.length ? { host: h, ports: portList } : { host: h },
         timeoutMs: 120000
       }).then(function (data) {
+        var scan = L.normalizeScan(data);
         out.innerHTML = "";
-        out.appendChild(scanResultCard(L.normalizeScan(data)));
-        toast("Scan finished for " + h + ".");
+        out.appendChild(scanResultCard(scan));
+        saveScanHistory(scan);
+        renderScanHistory();
+        toast("Scan finished for " + h + " — saved to scan history below.");
       }).catch(function (err) {
         out.innerHTML = "";
         out.appendChild(stateCard(err, runScan, "The scanner"));
@@ -2133,39 +2464,89 @@
     host.addEventListener("keydown", function (ev) { if (ev.key === "Enter") runScan(); });
     ports.addEventListener("keydown", function (ev) { if (ev.key === "Enter") runScan(); });
 
-    var histCard = card("Last saved report", "from /api/v1/scanner/last-report");
+    var histCard = card("Scan history", "this browser + backend");
     histCard.appendChild(skeletonGrid(2));
     panel.appendChild(histCard);
+    var backendReport = null, backendScans = [], catalogTotal = null;
+    function renderScanHistory() {
+      histCard.innerHTML = "";
+      var h = el("h3", null, "Scan history");
+      h.appendChild(el("span", "card-sub", "this browser + backend"));
+      histCard.appendChild(h);
+      if (catalogTotal != null)
+        histCard.appendChild(el("p", "small muted",
+          catalogTotal + " checks in the scanner catalog " +
+          "(headers, TLS, DNS, ports, cookies, watch)."));
+      var local = loadScanHistory();
+      var rows = local.map(function (r) {
+        return { at: r.at, scan: r.scan, source: "this browser" };
+      });
+      backendScans.forEach(function (raw) {
+        var scan = L.normalizeScan(raw);
+        if (scan.host) rows.push({ at: raw.at || raw.created_at || "",
+          scan: scan, source: "backend" });
+      });
+      if (backendReport) rows.unshift({ at: "", scan: backendReport,
+        source: "backend last report" });
+      if (!rows.length) {
+        histCard.appendChild(el("p", "muted",
+          "No scans saved yet. Run a scan above — it is saved here " +
+          "automatically (the backend history is empty in this build)."));
+        return;
+      }
+      histCard.appendChild(dataTable(
+        ["When", "Host", "Open ports", "Confidence", "Saved in", ""],
+        rows.slice(0, 20).map(function (r) {
+          var open = (r.scan.ports || []).filter(function (x) {
+            return /open/i.test(x.state);
+          }).length;
+          var view = el("button", "ghost-btn small", "View");
+          view.type = "button";
+          view.setAttribute("aria-label", "View scan of " + r.scan.host);
+          view.addEventListener("click", function () {
+            out.innerHTML = "";
+            out.appendChild(scanResultCard(r.scan));
+            out.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+          return [r.at ? L.fmtWhen(r.at) : "—", r.scan.host,
+                  L.fmtNumber(open) + " of " + (r.scan.ports || []).length,
+                  typeof r.scan.confidence === "number"
+                    ? Math.round(r.scan.confidence <= 1
+                        ? r.scan.confidence * 100 : r.scan.confidence) + "%" : "—",
+                  r.source, view];
+        })));
+      var clear = el("button", "ghost-btn small", "Clear browser history");
+      clear.type = "button";
+      clear.disabled = !local.length;
+      clear.addEventListener("click", function () {
+        try { localStorage.removeItem(LS_SCAN_HISTORY); } catch (e) {}
+        renderScanHistory();
+        toast("Browser scan history cleared.");
+      });
+      histCard.appendChild(clear);
+    }
+    renderScanHistory();
     Promise.all([
-      apiFetch(L.ENDPOINTS.scanHistory).then(function (v) { return { ok: true, value: v }; },
-                                             function (e) { return { ok: false, error: e }; }),
-      apiFetch(L.ENDPOINTS.scannerChecks).then(function (v) { return { ok: true, value: v }; },
-                                               function (e) { return { ok: false, error: e }; })
+      settle(apiFetch(L.ENDPOINTS.scanHistory)),
+      settle(apiFetch(L.ENDPOINTS.scanHistoryAdmin)),
+      settle(apiFetch(L.ENDPOINTS.scannerChecks))
     ]).then(function (res) {
       if (state.pageSeq.scanner !== seq || state.section !== "scanner") return;
-      var reportRes = res[0], checksRes = res[1];
-      histCard.innerHTML = "";
-      var h = el("h3", null, "Last saved report");
-      h.appendChild(el("span", "card-sub", "from /api/v1/scanner/last-report"));
-      histCard.appendChild(h);
-      if (checksRes.ok && typeof (checksRes.value || {}).catalog_total === "number")
-        histCard.appendChild(el("p", "small muted",
-          checksRes.value.catalog_total + " checks in the scanner catalog " +
-          "(headers, TLS, DNS, ports, cookies, watch)."));
-      if (!reportRes.ok) {
+      if (res[0].ok && res[0].value && res[0].value.report)
+        backendReport = L.normalizeScan(res[0].value);
+      if (res[1].ok)
+        backendScans = L.pickArray(res[1].value, ["scans", "history", "items"]);
+      if (res[2].ok && typeof (res[2].value || {}).catalog_total === "number")
+        catalogTotal = res[2].value.catalog_total;
+      renderScanHistory();
+      if (res.every(function (r) { return r.ok; })) markLoaded(panel);
+      else {
         setPanelBusy(panel, false);
-        histCard.appendChild(stateCard(reportRes.error, PAGE_RENDERERS.scanner, "Last saved report"));
-        return;
+        var firstErr = res.filter(function (r) { return !r.ok; })[0];
+        if (firstErr && firstErr.error && firstErr.error.status === 401)
+          histCard.appendChild(stateCard(firstErr.error, PAGE_RENDERERS.scanner, "Scan history"));
+        sweepAuthLock(panel);
       }
-      var data = reportRes.value || {};
-      if (checksRes.ok) markLoaded(panel); else setPanelBusy(panel, false);
-      if (data.available === false || !data.report) {
-        histCard.appendChild(el("p", "muted",
-          "No scanner report has been saved yet. Run a scan from the CLI " +
-          "(unified scan <host>) and the saved report will appear here."));
-        return;
-      }
-      histCard.appendChild(scanResultCard(L.normalizeScan(data)));
     });
   };
   function scanResultCard(scan) {
@@ -2176,7 +2557,8 @@
     if (typeof scan.confidence === "number")
       stats.appendChild(statCard("Confidence",
         Math.round((scan.confidence <= 1 ? scan.confidence * 100 : scan.confidence)) + "%",
-        "host is a live reachable service"));
+        open.length ? "open port(s) answered"
+          : "no open ports — filtered, closed, or host may not exist"));
     c.appendChild(stats);
     if (scan.ports.length) c.appendChild(dataTable(["Port", "State", "Service", "Latency", "Banner"],
       scan.ports.map(function (p) {
@@ -2303,6 +2685,9 @@
   }
   PAGE_RENDERERS.pipeline = function () {
     var panel = $("panel-pipeline");
+    if (tokenGate(panel, "Pipeline",
+      "Watch the agent plan, run skills and produce the final video.",
+      PAGE_RENDERERS.pipeline)) return;
     setPanelBusy(panel, true);
     var seq = (state.pageSeq.pipeline = (state.pageSeq.pipeline || 0) + 1);
     if (state.pipelineTimer) { clearInterval(state.pipelineTimer); state.pipelineTimer = null; }
@@ -2347,9 +2732,21 @@
         if (state.pageSeq.pipeline !== seq || state.section !== "pipeline") return;
         if (!res[0].ok && !res[1].ok) throw res[0].error;
         var runs = [];
-        if (res[0].ok)
-          runs = runs.concat(L.pickArray(res[0].value, ["runs", "data"])
-            .map(L.normalizePipelineRun).reverse());
+        if (res[0].ok) {
+          var payload = L.unwrapApi(res[0].value) || {};
+          var rawRuns = L.pickArray(payload, ["runs", "items"]);
+          if (!rawRuns.length && payload.data && typeof payload.data === "object")
+            rawRuns = L.pickArray(payload.data, ["runs", "items"]);
+          runs = runs.concat(rawRuns.map(L.normalizePipelineRun).reverse());
+        }
+        // A just-planned run must render even if the backend list
+        // has not caught up / a Refresh raced the POST (wave 21).
+        if (state.pendingPipelineResult) {
+          var pending = state.pendingPipelineResult;
+          if (runs.some(function (r) { return r.id && r.id === pending.id; }))
+            state.pendingPipelineResult = null;
+          else runs.unshift(pending);
+        }
         var data = res[1].ok ? res[1].value : null;
         if (data && data.available !== false && data.run)
           runs.push(L.normalizePipelineRun(data));
@@ -2440,20 +2837,57 @@
       var v = prompt.value.trim();
       if (!v) { planOut.textContent = "Describe the video first."; prompt.focus(); return; }
       planBtn.disabled = true;
-      planOut.textContent = "Asking the agent to plan…";
-      apiFetch(L.ENDPOINTS.pipelinePlan, { method: "POST", body: { prompt: v }, timeoutMs: 120000 })
+      var startedAt = Date.now();
+      function tick() {
+        planOut.textContent = "Asking the agent to plan… " +
+          L.fmtDurationMs(Date.now() - startedAt) +
+          " elapsed. Planning can take a while; the runs list below " +
+          "refreshes automatically and your prompt stays here until it lands.";
+      }
+      tick();
+      if (state.pipelinePlanTimer) clearInterval(state.pipelinePlanTimer);
+      var elapsedTimer = setInterval(tick, 1000);
+      // Poll the runs list while planning so a persisted run appears
+      // even if the POST is slow or the user hits Refresh.
+      state.pipelinePlanTimer = setInterval(function () {
+        if (state.section !== "pipeline") {
+          clearInterval(state.pipelinePlanTimer);
+          state.pipelinePlanTimer = null;
+          return;
+        }
+        loadRuns(state.pipelineRunId || undefined);
+      }, 6000);
+      apiFetch(L.ENDPOINTS.pipelinePlan,
+        { method: "POST", body: { prompt: v }, timeoutMs: 600000 })
         .then(function (data) {
-          var run = L.normalizePipelineRun((data && (data.run || data.pipeline)) || data);
+          var run = L.normalizePipelineRun(data);
+          if (!run.title || run.title === "Untitled run") run.title = v;
+          state.pendingPipelineResult = run;
+          state.pipelineRunId = run.id || state.pipelineRunId;
+          prompt.value = "";
           planOut.textContent = run.status === "failed"
             ? "The plan ran but a step failed — see the run below."
-            : "Plan executed — native steps are done below; rendering runs through the media engine.";
-          state.pipelineRunId = run.id;
-          loadRuns(run.id || undefined);
+            : "Plan ready — see the run below. Native steps are done; " +
+              "rendering runs through the media engine.";
+          toast("Pipeline plan ready.");
+          if (state.section === "pipeline") {
+            if (state.pageSeq.pipeline !== seq) PAGE_RENDERERS.pipeline();
+            else loadRuns(run.id || undefined);
+          }
         })
         .catch(function (err) {
-          planOut.textContent = "Could not start: " + err.message;
+          planOut.textContent = "Could not start: " +
+            L.humanizeErrorMessage(err.message) +
+            " Your prompt is kept — try again, or check the runs below.";
         })
-        .then(function () { planBtn.disabled = false; });
+        .then(function () {
+          clearInterval(elapsedTimer);
+          if (state.pipelinePlanTimer) {
+            clearInterval(state.pipelinePlanTimer);
+            state.pipelinePlanTimer = null;
+          }
+          planBtn.disabled = false;
+        });
     });
     prompt.addEventListener("keydown", function (ev) { if (ev.key === "Enter") planBtn.click(); });
     loadRuns();
@@ -2463,6 +2897,10 @@
   PAGE_RENDERERS.skills = function (force) {
     var panel = $("panel-skills");
     if (freshEnough(panel, force)) return;
+    if (tokenGate(panel, "Skills", "Everything the agent can do, in one catalog.",
+      PAGE_RENDERERS.skills)) return;
+    if (tokenGate(panel, "Skills", "Everything the agent can do, in one catalog.",
+      PAGE_RENDERERS.skills)) return;
     setPanelBusy(panel, true);
     var seq = (state.pageSeq.skills = (state.pageSeq.skills || 0) + 1);
     panel.innerHTML = "";
@@ -2485,18 +2923,32 @@
         }));
         return;
       }
-      var native = skills.filter(function (s) { return s.kind === "native"; }).length;
-      var engine = skills.filter(function (s) { return s.kind === "engine"; }).length;
-      var tested = skills.filter(function (s) { return s.tested; }).length;
-      var total = typeof data.total === "number" ? data.total : skills.length;
+      // Registry totals from payload counts (wave 21: page-local
+      // tallies over the loaded 1000 posed as totals).
+      var counts = L.skillsCounts(data, skills.length);
+      var pageNative = skills.filter(function (s) { return s.kind === "native"; }).length;
+      var pageEngine = skills.filter(function (s) { return s.kind === "engine"; }).length;
+      var pageTested = skills.filter(function (s) { return s.tested; }).length;
       var stats = el("div", "grid stats");
-      stats.appendChild(statCard("Skills", L.fmtNumber(total),
-        total > skills.length ? "showing " + skills.length + " of them" : "in the catalog"));
-      stats.appendChild(statCard("Tested", L.fmtNumber(tested), "marked tested in the registry"));
-      stats.appendChild(statCard("Native", L.fmtNumber(native), "run inside the binary"));
-      stats.appendChild(statCard("Engine-driven", L.fmtNumber(engine), "call a media engine"));
+      stats.appendChild(statCard("Skills", L.fmtNumber(counts.total),
+        counts.total > skills.length
+          ? "registry total · " + skills.length + " loaded here"
+          : "in the catalog"));
+      stats.appendChild(statCard("Tested",
+        L.fmtNumber(counts.tested != null ? counts.tested : pageTested),
+        counts.tested != null ? "registry total" : "of the loaded skills"));
+      stats.appendChild(statCard("Native",
+        L.fmtNumber(counts.native != null ? counts.native : pageNative),
+        counts.native != null ? "registry total · run inside the binary"
+          : "of the loaded skills"));
+      stats.appendChild(statCard("Engine-driven",
+        L.fmtNumber(counts.engine != null ? counts.engine : pageEngine),
+        counts.engine != null ? "registry total · call a media engine"
+          : "of the loaded skills"));
       stats.appendChild(statCard("Categories",
-        L.fmtNumber(new Set(skills.map(function (s) { return s.category; })).size), "groups"));
+        L.fmtNumber(counts.categories != null ? counts.categories
+          : new Set(skills.map(function (s) { return s.category; })).size),
+        counts.categories != null ? "registry groups" : "loaded groups"));
       panel.appendChild(stats);
 
       var categories = ["All"].concat(Array.from(new Set(skills.map(function (s) { return s.category; }))).sort());
@@ -2536,6 +2988,8 @@
         });
       }
       function draw() {
+        var stale = $("skill-detail-card");
+        if (stale) stale.remove();
         gridBox.innerHTML = "";
         var shown = skills.filter(function (s) {
           return (activeCat === "All" || s.category === activeCat) &&
@@ -2545,7 +2999,10 @@
         });
         if (!shown.length) {
           gridBox.appendChild(clearSearchCard("No skills match",
-            "Try a different search, category or kind.", function () {
+            activeKind === "engine" && counts.engine === 0
+              ? "This registry has no engine-driven skills — every skill " +
+                "runs natively inside the binary."
+              : "Try a different search, category or kind.", function () {
               query = ""; search.value = ""; activeCat = "All"; activeKind = "all";
               toolbar.querySelectorAll("[data-kind]").forEach(function (x) {
                 x.setAttribute("aria-pressed", x.dataset.kind === "all" ? "true" : "false");
@@ -2554,8 +3011,12 @@
             }));
           return;
         }
+        if (shown.length > 120)
+          gridBox.appendChild(el("p", "small muted",
+            "Showing the first 120 of " + shown.length +
+            " matching skills — search or pick a category to narrow it down."));
         var grid = el("div", "grid cards");
-        shown.forEach(function (skill) {
+        shown.slice(0, 120).forEach(function (skill) {
           var c = el("article", "item-card");
           c.appendChild(el("h4", null, skill.name));
           if (skill.description) c.appendChild(el("p", null, skill.description));
@@ -2780,11 +3241,22 @@
       "(never overrides safety gates)";
     instr.setAttribute("aria-label", "Custom instructions");
     instr.dataset.agentFocus = "instructions";
-    instr.value = s.custom_instructions || "";
+    // Drafts survive unrelated panel re-renders (any other control
+    // calls renderAgentPanel); without this, typed-but-unsaved
+    // instructions/shortcut were silently wiped.
+    instr.value = agent.instructionsDraft != null
+      ? agent.instructionsDraft : (s.custom_instructions || "");
+    instr.addEventListener("input", function () {
+      agent.instructionsDraft = instr.value;
+    });
     c.appendChild(instr);
     var shortcutRow = el("div", "agent-row");
     var shortcut = el("input");
-    shortcut.type = "text"; shortcut.value = s.shortcut;
+    shortcut.type = "text";
+    shortcut.value = agent.shortcutDraft != null ? agent.shortcutDraft : s.shortcut;
+    shortcut.addEventListener("input", function () {
+      agent.shortcutDraft = shortcut.value;
+    });
     shortcut.setAttribute("aria-label", "Agent shortcut chord");
     shortcut.dataset.agentFocus = "shortcut";
     shortcutRow.appendChild(el("label", null, "Shortcut"));
@@ -2793,6 +3265,7 @@
     var saveRow = el("div", "agent-actions");
     saveRow.appendChild(agentBtn("ghost-btn", "Save instructions",
       "save-instructions", function () {
+        agent.instructionsDraft = null;
         saveBehavior({ custom_instructions: instr.value });
       }));
     saveRow.appendChild(agentBtn("ghost-btn", "Apply shortcut",
@@ -2802,6 +3275,7 @@
           toast("Shortcut needs a modifier + key, e.g. ctrl+shift+space.", true);
           shortcut.focus(); return;
         }
+        agent.shortcutDraft = null;
         saveBehavior({ shortcut: normalized });
       }));
     c.appendChild(saveRow);
@@ -3089,6 +3563,18 @@
       if (next && document.activeElement === document.body) next.focus();
     }
     syncVoiceButton();
+    syncShortcutHint();
+  }
+  // The composer hint span shipped empty and nothing ever filled
+  // it; show the currently bound agent shortcut there.
+  function syncShortcutHint() {
+    var hint = $("composer-shortcut-hint");
+    if (!hint) return;
+    var chord = String((agent.settings && agent.settings.shortcut) || "")
+      .split("+").map(function (part) {
+        return part.charAt(0).toUpperCase() + part.slice(1);
+      }).join("+");
+    hint.textContent = chord ? chord + " agent shortcut" : "";
   }
   function saveBehavior(patch) {
     agent.settings = L.normalizeBehaviorSettings(
@@ -3259,6 +3745,8 @@
   }
   function openSettings() {
     $("set-base-url").value = state.baseUrl;
+    $("set-base-url").placeholder =
+      "Leave empty for " + (location.origin || "this page's origin");
     $("set-virtual-key").value = virtualKey();
     $("set-virtual-key").type = "password";
     $("set-admin-token").value = adminToken();
@@ -3267,7 +3755,13 @@
     $("set-temperature").value = state.temperature;
     $("temp-value").textContent = Number(state.temperature).toFixed(1);
     $("settings-agent").checked = state.agentMode;
-    openDialog("settings-backdrop", "set-base-url");
+    openDialog("settings-backdrop", null);
+    // Focusing the first field scrolled the title off-screen
+    // (wave 21 clipping); start at the top, focus without scroll.
+    var dlg = $("settings-dialog");
+    if (dlg) dlg.scrollTop = 0;
+    try { $("set-base-url").focus({ preventScroll: true }); }
+    catch (e) { $("set-base-url").focus(); }
   }
   function saveSettingsDialog() {
     var baseUrl = L.normalizeBaseUrl($("set-base-url").value);
@@ -3282,6 +3776,7 @@
     state.temperature = parseFloat($("set-temperature").value);
     sessionSet(SS_KEY, $("set-virtual-key").value.trim());
     sessionSet(SS_ADMIN, $("set-admin-token").value.trim());
+    state.tokenCardShown = false;
     saveSettings();
     closeDialog("settings-backdrop");
     toast("Settings saved.");

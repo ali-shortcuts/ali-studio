@@ -305,7 +305,13 @@ fn memory_recall_forget_redaction_and_custom_instructions() {
     assert_eq!(list_custom_instructions(&st).len(), 1);
 
     std::fs::write(ws.join("SPEC.md"), "greeting module\n").unwrap();
-    let s = spec(&ws, &st);
+    // Wave 21: an implement objective with no implementation nodes
+    // now plans edit+test and cannot complete on research alone;
+    // this memory test uses a research objective instead.
+    let mut s = GoalSpec::intake(
+        "Research and summarize the greeting module", &ws, &st).unwrap();
+    s.bug_monitor = MonitorSink::disabled();
+    s.approval = ApprovalPolicy::AutoLocal;
     let report = run_goal(&s, canonical_plan(&s, vec![])).unwrap();
     assert_eq!(report.status, RunStatus::Completed);
     assert_eq!(report.custom_instructions_applied.len(), 1);
@@ -338,7 +344,10 @@ fn budget_pause_resume_and_cancel_pause_takeover() {
     // Pause signal before the run lands at the first boundary.
     let (_r2, ws2, st2) = temp_root("pause");
     std::fs::write(ws2.join("SPEC.md"), "greeting\n").unwrap();
-    let s2 = spec(&ws2, &st2);
+    let mut s2 = GoalSpec::intake(
+        "Research and summarize the greeting module", &ws2, &st2).unwrap();
+    s2.bug_monitor = MonitorSink::disabled();
+    s2.approval = ApprovalPolicy::AutoLocal;
     s2.control.pause();
     let paused = run_goal(&s2, canonical_plan(&s2, vec![])).unwrap();
     assert_eq!(paused.status, RunStatus::Paused);
@@ -348,7 +357,10 @@ fn budget_pause_resume_and_cancel_pause_takeover() {
     // Cancel is sticky until the checkpoint is cleared.
     let (_r3, ws3, st3) = temp_root("cancel");
     std::fs::write(ws3.join("SPEC.md"), "greeting\n").unwrap();
-    let s3 = spec(&ws3, &st3);
+    let mut s3 = GoalSpec::intake(
+        "Research and summarize the greeting module", &ws3, &st3).unwrap();
+    s3.bug_monitor = MonitorSink::disabled();
+    s3.approval = ApprovalPolicy::AutoLocal;
     write_control_signal(&st3, &ControlSignal::Cancel).unwrap();
     let cancelled = run_goal(&s3, canonical_plan(&s3, vec![])).unwrap();
     assert_eq!(cancelled.status, RunStatus::Cancelled);

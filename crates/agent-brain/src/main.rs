@@ -18,11 +18,52 @@ use agent_brain::data;
 use agent_brain::{majority_baseline, Brain};
 use std::path::Path;
 
+/// Load weights or exit with a plain error (a corrupt weights
+/// file is a user error, not a panic).
+fn load_weights(path: &Path) -> Brain {
+    match Brain::load(path) {
+        Ok(brain) => brain,
+        Err(e) => {
+            eprintln!("error: load weights {}: {e}", path.display());
+            std::process::exit(2);
+        }
+    }
+}
+
+fn usage_exit(message: &str) -> ! {
+    eprintln!("error: {message}");
+    eprintln!("usage: agent-brain (train [weights_out] [epochs]|eval [weights]|predict [weights] <request...>|probe [weights] <probe.tsv>|demo-online|compare|compare13|compare14|compare15|compare16|compare18|compare19|compare19wide|eval10 [epochs])");
+    std::process::exit(2);
+}
+
+/// Parse an epochs argument strictly: an invalid value used to
+/// silently default (training for minutes on a typo), and extra
+/// arguments were silently ignored by every command.
+fn parse_epochs(args: &[String], idx: usize, default: usize) -> usize {
+    if args.len() > idx + 1 {
+        usage_exit("too many arguments");
+    }
+    match args.get(idx) {
+        None => default,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=10_000).contains(&n) => n,
+            _ => usage_exit(&format!("invalid epochs: {raw} (expected 1..=10000)")),
+        },
+    }
+}
+
 fn trained(epochs: usize) -> (Brain, agent_brain::TrainReport) {
-    // Wave 12: multi-mode dataset + easy->hard curriculum.
+    // Wave 12 curriculum, wave 21 budgeted + progress on stderr:
+    // a first-run predict must never sit silent looking hung.
     let train = data::train_set();
     let mut brain = Brain::new_seeded(42);
-    let report = brain.train_curriculum(&train, epochs);
+    eprintln!("training native brain ({} examples, budgeted curriculum)...", train.len());
+    let report = brain.train_curriculum_budgeted(
+        &train, epochs, agent_brain::CURRICULUM_STAGE_CAP,
+        &mut |stage, done, total| {
+            eprintln!("  stage {} done: {done}/{total} epochs", stage + 1);
+        });
+    eprintln!("trained in {:.1}s ({} steps)", report.seconds, report.steps);
     (brain, report)
 }
 
@@ -288,7 +329,7 @@ fn main() {
     match cmd {
         "train" => {
             let out = args.get(1).cloned().unwrap_or_else(|| "agent-brain.weights".into());
-            let epochs: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let epochs: usize = parse_epochs(&args, 2, 14);
             println!("dataset: train={} held_out={} held_out_v2={} held_out_v3={} held_out_v4={} held_out_v5={} held_out_v6={} sections={} tools={} skills={}",
                 train.len(), held.len(), data::held_out_v2_set().len(), data::held_out_v3_set().len(), data::held_out_v4_set().len(), data::held_out_v5_set().len(), data::held_out_v6_set().len(),
                 data::SECTIONS.len(), data::TOOLS.len(), data::SKILLS.len());
@@ -314,14 +355,24 @@ fn main() {
             println!("held-out confusions: {:?}", brain.confusion(&held));
             match brain.save(Path::new(&out)) {
                 Ok(n) => println!("weights saved: {out} ({n} bytes)"),
-                Err(e) => println!("weights save failed: {e}"),
+                Err(e) => {
+                    // A failed save is a failed command, not a
+                    // successful run with a note (exit was 0).
+                    eprintln!("error: weights save failed: {e}");
+                    std::process::exit(2);
+                }
             }
             println!("summary: {}", brain.summary_json());
         }
         "eval" => {
+            if args.len() > 2 {
+                usage_exit("eval takes at most one weights path");
+            }
+            // A named-but-missing weights file is an error, not a
+            // silent fresh training run on a typo'd path.
             let brain = match args.get(1) {
-                Some(p) if Path::new(p).exists() => Brain::load(Path::new(p)).expect("load weights"),
-                _ => trained(12).0,
+                Some(p) => load_weights(Path::new(p)),
+                None => trained(12).0,
             };
             print_metrics("held-out", &brain.evaluate(&held));
             print_heldout_v2(&brain);
@@ -329,12 +380,24 @@ fn main() {
             println!("summary: {}", brain.summary_json());
         }
         "predict" => {
+            if args.len() < 2 {
+                usage_exit("predict needs a request");
+            }
             let (brain, rest): (Brain, Vec<String>) = match args.get(1) {
                 Some(p) if Path::new(p).exists() => {
-                    (Brain::load(Path::new(p)).expect("load weights"), args[2..].to_vec())
+                    (load_weights(Path::new(p)), args[2..].to_vec())
+                }
+                // A *.weights first argument is a weights path,
+                // not request text: report it missing instead of
+                // training and routing the filename as a request.
+                Some(p) if p.ends_with(".weights") => {
+                    (load_weights(Path::new(p)), args[2..].to_vec())
                 }
                 _ => (trained(12).0, args[1..].to_vec()),
             };
+            if rest.is_empty() {
+                usage_exit("predict needs a request after the weights path");
+            }
             let request = rest.join(" ");
             let pred = brain.predict(&request);
             println!("request: {request}");
@@ -354,17 +417,35 @@ fn main() {
         }
         "probe" => {
             // probe.tsv lines: expected_section<TAB>request   (# = comment)
+            if args.len() > 3 {
+                usage_exit("probe takes [weights] <probe.tsv>");
+            }
+            // Validate paths before any training: a missing probe
+            // file used to train a whole brain first, then fail.
             let (brain, file): (Brain, String) = match (args.get(1), args.get(2)) {
-                (Some(p), Some(f)) if Path::new(p).exists() => {
-                    (Brain::load(Path::new(p)).expect("load weights"), f.clone())
+                (Some(p), Some(f)) => {
+                    if !Path::new(f).exists() {
+                        eprintln!("error: read probe file {f}: no such file");
+                        std::process::exit(2);
+                    }
+                    (load_weights(Path::new(p)), f.clone())
                 }
-                (Some(f), _) => (trained(12).0, f.clone()),
-                _ => {
-                    eprintln!("usage: agent-brain probe [weights] <probe.tsv>");
+                (Some(f), None) => {
+                    if !Path::new(f).exists() {
+                        eprintln!("error: read probe file {f}: no such file");
+                        std::process::exit(2);
+                    }
+                    (trained(12).0, f.clone())
+                }
+                _ => usage_exit("probe needs [weights] <probe.tsv>"),
+            };
+            let text = match std::fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("error: read probe file {file}: {e}");
                     std::process::exit(2);
                 }
             };
-            let text = std::fs::read_to_string(&file).expect("read probe file");
             let (mut n, mut correct) = (0usize, 0usize);
             for line in text.lines() {
                 let line = line.trim();
@@ -383,6 +464,9 @@ fn main() {
             println!("probe: {correct}/{n} = {:.4}", correct as f32 / n.max(1) as f32);
         }
         "demo-online" => {
+            if args.len() > 1 {
+                usage_exit("demo-online takes no arguments");
+            }
             let (mut brain, _) = trained(12);
             let request = "Water the office plants and remind me about the invoice";
             let before = brain.predict(request);
@@ -444,7 +528,7 @@ fn main() {
             // Same seed, same frozen held-out sets: wave-11 recipe
             // (positive-only, plain Adam) vs wave-12 (multi-mode
             // dataset, curriculum, weighted hard/error examples).
-            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let epochs: usize = parse_epochs(&args, 1, 14);
             let positive = data::positive_set();
             print_mode_counts("wave12 train modes", &train);
             let mut w11 = Brain::new_seeded(42);
@@ -474,7 +558,7 @@ fn main() {
             // wave-13 round 3 (round-3 modes + 4-stage curriculum),
             // same seed, same frozen held-out v3 (written and the
             // wave-12 numbers measured before wave-13 data existed).
-            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let epochs: usize = parse_epochs(&args, 1, 14);
             let v3 = data::held_out_v3_set();
             let train12 = data::train_set_wave12();
             print_mode_counts("wave12 train modes", &train12);
@@ -538,7 +622,7 @@ fn main() {
             // Wave-13 recipe (wave-13 data) vs wave-14 round 4,
             // same seed, same frozen held-out v4 (written and the
             // wave-13 numbers measured before wave-14 data existed).
-            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let epochs: usize = parse_epochs(&args, 1, 14);
             let v4 = data::held_out_v4_set();
             let train13 = data::train_set_wave13();
             print_mode_counts("wave13 train modes", &train13);
@@ -582,7 +666,7 @@ fn main() {
             // Wave-14 recipe (wave-14 data) vs wave-15 round 5,
             // same seed, same frozen held-out v5 (written and the
             // wave-14 numbers measured before wave-15 data existed).
-            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let epochs: usize = parse_epochs(&args, 1, 14);
             let v5 = data::held_out_v5_set();
             let train14 = data::train_set_wave14();
             print_mode_counts("wave14 train modes", &train14);
@@ -627,7 +711,7 @@ fn main() {
             // Wave-15 recipe (wave-15 data) vs wave-16 round 6,
             // same seed, same frozen held-out v6 (written and the
             // wave-15 numbers measured before wave-16 data existed).
-            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let epochs: usize = parse_epochs(&args, 1, 14);
             let v6 = data::held_out_v6_set();
             let train15 = data::train_set_wave15();
             let train = data::train_set_wave16();
@@ -675,7 +759,7 @@ fn main() {
             // wave-18 round 7 (MCP-routing rows), same seed, on
             // held-out v7 (17 newly predictable MCP tools) plus
             // held-out v6 as the regression check.
-            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let epochs: usize = parse_epochs(&args, 1, 14);
             let v6 = data::held_out_v6_set();
             let v7 = data::held_out_v7_set();
             let train16 = data::train_set_wave16();
@@ -720,7 +804,7 @@ fn main() {
             // Wave-18 recipe vs wave-19 round 8 (behavior-routing
             // rows), same seed, on held-out v8 (six behavior roles)
             // plus held-out v6/v7 as regression checks.
-            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let epochs: usize = parse_epochs(&args, 1, 14);
             let v6 = data::held_out_v6_set();
             let v7 = data::held_out_v7_set();
             let v8 = data::held_out_v8_set();
@@ -783,7 +867,7 @@ fn main() {
             // recorded in docs/brain-training-wave19.md. The wide
             // arm adds cosine LR + EMA selection + a DPO-style
             // preference stage on confusable boundaries.
-            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let epochs: usize = parse_epochs(&args, 1, 14);
             let train_before = data::train_set_wave19_behavior();
             print_mode_counts("behavior train modes", &train_before);
             print_mode_counts("wide train modes", &train);
@@ -863,7 +947,7 @@ fn main() {
             // Frozen held-out v10 against the CURRENT recipe. Used
             // to measure the wave-19 behavior recipe on v10 before
             // any round-9 wide training existed (see data.rs).
-            let epochs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(14);
+            let epochs: usize = parse_epochs(&args, 1, 14);
             let mut brain = Brain::new_seeded(42);
             print_metrics("untrained held-out v10", &brain.evaluate(&data::held_out_v10_set()));
             let report = brain.train_curriculum(&train, epochs);
@@ -876,6 +960,9 @@ fn main() {
             print_metrics("held-out v7 (regression)", &brain.evaluate(&data::held_out_v7_set()));
             print_metrics("held-out v8 (regression)", &brain.evaluate(&data::held_out_v8_set()));
             print_metrics("held-out v9 (regression)", &brain.evaluate(&data::held_out_v9_set()));
+        }
+        "--help" | "-h" | "help" => {
+            println!("usage: agent-brain (train [weights_out] [epochs]|eval [weights]|predict [weights] <request...>|probe [weights] <probe.tsv>|demo-online|compare|compare13|compare14|compare15|compare16|compare18|compare19|compare19wide|eval10 [epochs])");
         }
         other => {
             eprintln!("unknown command: {other} (train|eval|predict|probe|demo-online|compare|compare13|compare14|compare15|compare16|compare18|compare19|compare19wide|eval10)");

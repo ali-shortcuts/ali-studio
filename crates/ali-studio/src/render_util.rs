@@ -61,28 +61,59 @@ impl MediaInfo {
 }
 
 fn rational(v: Option<&serde_json::Value>) -> Option<f64> {
+    // ffprobe rationals can be "0/0", negative, or (crafted)
+    // "inf"/"NaN"/overflowing; only finite results are real.
     let s = v?.as_str()?;
-    if let Some((a, b)) = s.split_once('/') {
+    let value = if let Some((a, b)) = s.split_once('/') {
         let a: f64 = a.parse().ok()?;
         let b: f64 = b.parse().ok()?;
-        if b != 0.0 {
-            return Some(a / b);
+        if b == 0.0 || !a.is_finite() || !b.is_finite() {
+            return None;
         }
-        return None;
-    }
-    s.parse().ok()
+        a / b
+    } else {
+        s.parse().ok()?
+    };
+    value.is_finite().then_some(value)
+}
+
+fn finite_nonnegative(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite() && *x >= 0.0)
 }
 
 fn bit_depth(pix_fmt: &str) -> u32 {
-    for depth in [16, 14, 12, 10, 9] {
-        if pix_fmt.contains(&depth.to_string()) {
+    // Depth digits must be a depth marker, not part of the format
+    // name: nv12/nv16 are 8-bit (12/16 are chroma layout), while
+    // yuv420p10le, gray12le and p010le/p016le carry real depth.
+    if pix_fmt.is_empty() {
+        return 0;
+    }
+    if matches!(pix_fmt, "rgb48le" | "rgb48be" | "bgr48le" | "bgr48be"
+        | "rgba64le" | "rgba64be" | "bgra64le" | "bgra64be")
+    {
+        return 16;
+    }
+    for depth in [16u32, 14, 12, 10, 9] {
+        let markers = [
+            format!("p{depth}"),
+            format!("{depth}le"),
+            format!("{depth}be"),
+        ];
+        if markers.iter().any(|m| pix_fmt.contains(m.as_str())) {
             return depth;
         }
     }
-    if pix_fmt.is_empty() {
-        0
+    8
+}
+
+/// A bare leading-dash filename would be parsed by ffmpeg/ffprobe
+/// as an option in positional position; `./-name` is the same file.
+fn dash_safe(path: &Path) -> String {
+    let s = path.to_string_lossy().into_owned();
+    if s.starts_with('-') && !s.contains(['/', '\\']) {
+        format!("./{s}")
     } else {
-        8
+        s
     }
 }
 
@@ -97,7 +128,7 @@ pub fn probe_media(path: &Path) -> Result<MediaInfo> {
         "-show_format".into(),
         "-of".into(),
         "json".into(),
-        path.to_string_lossy().into_owned(),
+        dash_safe(path),
     ];
     let (code, out, err) = run_with_timeout("ffprobe", &args, None, 120, None)?;
     if code != 0 {
@@ -110,9 +141,14 @@ pub fn probe_media(path: &Path) -> Result<MediaInfo> {
     let v: serde_json::Value = serde_json::from_str(&out)
         .map_err(|e| DriverError::FfmpegError(format!("ffprobe JSON: {e}")))?;
     let streams = v["streams"].as_array().cloned().unwrap_or_default();
+    // Attached pictures (album art in audio files) are video-typed
+    // streams but are not a video track.
     let video = streams
         .iter()
-        .find(|s| s["codec_type"].as_str() == Some("video"))
+        .find(|s| {
+            s["codec_type"].as_str() == Some("video")
+                && s["disposition"]["attached_pic"].as_u64() != Some(1)
+        })
         .ok_or_else(|| {
             DriverError::Unsupported(format!("no video stream in {}", path.display()))
         })?;
@@ -120,25 +156,26 @@ pub fn probe_media(path: &Path) -> Result<MediaInfo> {
         .iter()
         .find(|s| s["codec_type"].as_str() == Some("audio"));
     let get = |k: &str| video[k].as_str().unwrap_or_default().to_string();
-    let duration_s = video["duration"]
-        .as_str()
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| {
-            v["format"]["duration"]
-                .as_str()
-                .and_then(|s| s.parse::<f64>().ok())
-        })
-        .unwrap_or(0.0);
+    let duration_s = finite_nonnegative(
+        video["duration"].as_str().and_then(|s| s.parse::<f64>().ok()),
+    )
+    .or_else(|| {
+        finite_nonnegative(
+            v["format"]["duration"].as_str().and_then(|s| s.parse::<f64>().ok()),
+        )
+    })
+    .unwrap_or(0.0);
     let fps = rational(video.get("avg_frame_rate"))
         .filter(|f| *f > 0.0)
-        .or_else(|| rational(video.get("r_frame_rate")))
+        .or_else(|| rational(video.get("r_frame_rate")).filter(|f| *f > 0.0))
         .unwrap_or(0.0);
     let pix_fmt = get("pix_fmt");
     let mut info = MediaInfo {
         path: path.display().to_string(),
-        width: video["width"].as_u64().unwrap_or(0) as u32,
-        height: video["height"].as_u64().unwrap_or(0) as u32,
-        duration_ms: (duration_s.max(0.0) * 1000.0).round() as u64,
+        // Saturate instead of truncating a crafted >u32 dimension.
+        width: video["width"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+        height: video["height"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+        duration_ms: (duration_s * 1000.0).round() as u64,
         fps,
         codec: get("codec_name"),
         profile: get("profile"),
@@ -171,7 +208,7 @@ pub fn probe_media(path: &Path) -> Result<MediaInfo> {
         "%+#1".into(),
         "-of".into(),
         "json".into(),
-        path.to_string_lossy().into_owned(),
+        dash_safe(path),
     ];
     if let Ok((0, out, _)) = run_with_timeout("ffprobe", &args, None, 120, None) {
         if let Ok(fv) = serde_json::from_str::<serde_json::Value>(&out) {
@@ -181,13 +218,20 @@ pub fn probe_media(path: &Path) -> Result<MediaInfo> {
                         "Mastering display metadata" => {
                             info.mastering_display = true;
                             info.mastering_max_luminance =
-                                rational(item.get("max_luminance"));
+                                finite_nonnegative(rational(item.get("max_luminance")));
                             info.mastering_min_luminance =
-                                rational(item.get("min_luminance"));
+                                finite_nonnegative(rational(item.get("min_luminance")));
                         }
                         "Content light level metadata" => {
-                            info.max_cll = item["max_content"].as_u64();
-                            info.max_fall = item["max_average"].as_u64();
+                            // ffprobe emits these as numbers on some
+                            // builds and strings on others.
+                            let as_u64 = |v: &serde_json::Value| {
+                                v.as_u64().or_else(|| {
+                                    v.as_str().and_then(|t| t.parse::<u64>().ok())
+                                })
+                            };
+                            info.max_cll = as_u64(&item["max_content"]);
+                            info.max_fall = as_u64(&item["max_average"]);
                         }
                         _ => {}
                     }
@@ -235,6 +279,10 @@ pub fn output_path(source: &Path, output: &str, action: &str) -> Result<PathBuf>
         return Err(inp(format!("action {action:?} needs output")));
     }
     let out = PathBuf::from(output);
+    if out.is_dir() {
+        return Err(inp(format!(
+            "output {} is an existing directory", out.display())));
+    }
     check_input_output(source, &out)?;
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -273,7 +321,7 @@ pub fn encode_args(
         "-v".into(),
         "error".into(),
         "-i".into(),
-        source.to_string_lossy().into_owned(),
+        dash_safe(source),
     ];
     if !video_filter.is_empty() {
         args.extend(["-vf".into(), video_filter.to_string()]);
@@ -295,7 +343,7 @@ pub fn encode_args(
     } else {
         args.push("-an".into());
     }
-    args.push(output.to_string_lossy().into_owned());
+    args.push(dash_safe(output));
     args
 }
 
@@ -322,6 +370,11 @@ pub fn preserve_color_suffix(src: &MediaInfo) -> String {
 }
 
 pub fn even(v: u32) -> u32 {
+    // Saturate at the top instead of overflowing (panic in debug,
+    // wrap to 0 in release).
+    if v >= u32::MAX - 1 {
+        return u32::MAX - 1;
+    }
     (v.max(2) + 1) & !1
 }
 
@@ -357,6 +410,10 @@ mod tests {
         i.color_transfer = "bt709".into();
         assert!(!i.is_hdr());
         assert_eq!(bit_depth("yuv420p"), 8);
+        assert_eq!(bit_depth("nv12"), 8);
+        assert_eq!(bit_depth("nv16"), 8);
+        assert_eq!(bit_depth("p010le"), 10);
+        assert_eq!(bit_depth("gray12le"), 12);
         assert_eq!(even(321), 322);
     }
 }

@@ -6,10 +6,14 @@ Version numbers are always exactly **two numbers** (for example
 **v0.1**) on every user-visible surface — program, installer, docs, and
 this changelog. Three-number forms are never used.
 
-## v0.1 — in preparation (not yet published)
+## v0.1 — 2026-12-26
 
-First public version, being prepared locally. Nothing has been released
-yet; this entry will be dated when **v0.1** is actually published.
+First public version. Final snapshot includes the wave-21 live Linux
+proof, four native agent tool crates (code, web, data, ops), and the
+complete bug-hunt fix series through cycle 53 plus the remaining-items
+sweep. Workspace tests: **5,037 passing, 0 failures, 14 ignored**.
+Real Windows, signed-in websites, real Telegram, and a real provider
+key remain unproven; the original tools must not be deleted yet.
 
 ### Added
 

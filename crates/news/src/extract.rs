@@ -260,7 +260,10 @@ fn parse_dom(html: &str) -> Dom {
         }],
     };
     let mut stack: Vec<usize> = vec![0];
-    let lower = html.to_lowercase();
+    // ASCII-only: Unicode lowercasing can change byte length
+    // (U+0130), which would shift every index taken from `lower`
+    // when it is used to slice `html`.
+    let lower = html.to_ascii_lowercase();
     let mut pos = 0usize;
     let push_node = |dom: &mut Dom, stack: &Vec<usize>, node: Node| -> usize {
         let id = dom.nodes.len();

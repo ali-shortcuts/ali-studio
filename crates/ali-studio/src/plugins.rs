@@ -7,7 +7,7 @@
 //! {
 //!   "format": "ali-studio-plugin", "version": 1,
 //!   "name": "probe-json", "display_name": "Probe JSON",
-//!   "plugin_version": "0.1.0",
+//!   "plugin_version": "0.1",
 //!   "description": "ffprobe format JSON for one file",
 //!   "command": ["ffprobe", "-v", "quiet", "-print_format", "json",
 //!               "-show_format", "{input}"],
@@ -515,7 +515,7 @@ pub fn example_manifest() -> PluginManifest {
         version: PLUGIN_VERSION,
         name: "probe-json".to_string(),
         display_name: "Probe JSON (example)".to_string(),
-        plugin_version: "0.1.0".to_string(),
+        plugin_version: "0.1".to_string(),
         description: "Example plugin: ffprobe format/stream JSON for one media file."
             .to_string(),
         command: [
@@ -592,6 +592,8 @@ mod tests {
         )
         .unwrap();
 
+        // Two-number version rule: example manifest is 0.1, never 0.1.0.
+        assert_eq!(example_manifest().plugin_version, "0.1");
         let found = discover_plugins(&dir);
         assert_eq!(found.plugins.len(), 2, "{:?}", found.errors);
         assert_eq!(found.errors.len(), 1);

@@ -71,7 +71,20 @@ pub(crate) fn parse_x509_time(tag: u8, text: &str) -> Option<i64> {
         num(&rest[6..8])?,
         num(&rest[8..10])?,
     );
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    if !(1..=12).contains(&mo) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    // Reject days that do not exist in the month (Feb 31, Apr 31,
+    // Feb 29 in a non-leap year): days_from_civil would otherwise roll
+    // them silently into the next month and misread cert validity.
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        _ => 28,
+    };
+    if !(1..=days_in_month).contains(&d) {
         return None;
     }
     Some(days_from_civil(year, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + s)
@@ -108,5 +121,12 @@ mod tests {
         );
         assert_eq!(parse_x509_time(0x17, "700101000000+0100"), None);
         assert_eq!(parse_x509_time(0x17, "701301000000Z"), None);
+        // Nonexistent calendar days must not roll into the next month.
+        assert_eq!(parse_x509_time(0x18, "20230231000000Z"), None);
+        assert_eq!(parse_x509_time(0x18, "20230431000000Z"), None);
+        assert_eq!(parse_x509_time(0x18, "20230229000000Z"), None);
+        assert_eq!(parse_x509_time(0x18, "19000229000000Z"), None);
+        assert!(parse_x509_time(0x18, "20240229000000Z").is_some());
+        assert!(parse_x509_time(0x18, "20000229000000Z").is_some());
     }
 }

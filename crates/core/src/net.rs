@@ -130,9 +130,60 @@ fn class_from_raw_code(code: i32, windows: bool) -> Option<NetErrorClass> {
 /// Classify an `io::Error` by raw OS code first (exact on both
 /// platforms, including errors whose `ErrorKind` is a generic
 /// bucket), then by `ErrorKind`.
+/// Raw code table for *this* platform. The merged Unix table in
+/// [`class_from_raw_code`] is only for reading recorded strings:
+/// Linux and macOS reuse the same numbers for different errnos
+/// (Linux 35=EDEADLK / 36=ENAMETOOLONG / 37=ENOLCK vs macOS
+/// EAGAIN/EINPROGRESS/EALREADY), so classifying a live Linux error
+/// through the merged table reported a deadlock as WouldBlock —
+/// timeout-like — for deadline callers.
+fn class_from_raw_code_platform(code: i32) -> Option<NetErrorClass> {
+    use NetErrorClass as C;
+    #[cfg(windows)]
+    {
+        return class_from_raw_code(code, true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return Some(match code {
+            111 => C::Refused,
+            110 => C::Timeout,
+            11 | 115 | 114 => C::WouldBlock,
+            100 | 101 | 112 | 113 => C::Unreachable,
+            102 | 104 => C::Reset,
+            103 => C::Aborted,
+            32 | 108 => C::BrokenPipe,
+            107 => C::NotConnected,
+            98 => C::AddrInUse,
+            99 => C::AddrNotAvailable,
+            13 | 1 => C::PermissionDenied,
+            _ => return None,
+        });
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        return Some(match code {
+            61 => C::Refused,
+            60 => C::Timeout,
+            35 | 36 | 37 => C::WouldBlock,
+            50 | 51 | 64 | 65 => C::Unreachable,
+            52 | 54 => C::Reset,
+            53 => C::Aborted,
+            32 | 58 => C::BrokenPipe,
+            57 => C::NotConnected,
+            48 => C::AddrInUse,
+            49 => C::AddrNotAvailable,
+            13 | 1 => C::PermissionDenied,
+            _ => return None,
+        });
+    }
+    #[allow(unreachable_code)]
+    class_from_raw_code(code, false)
+}
+
 pub fn classify_io_error(err: &io::Error) -> NetErrorClass {
     if let Some(code) = err.raw_os_error() {
-        if let Some(class) = class_from_raw_code(code, cfg!(windows)) {
+        if let Some(class) = class_from_raw_code_platform(code) {
             return class;
         }
     }
@@ -166,8 +217,13 @@ pub fn classify_io_error(err: &io::Error) -> NetErrorClass {
 pub fn classify_error_text(text: &str) -> Option<NetErrorClass> {
     let lower = text.to_ascii_lowercase();
     // "(os error 10061)" / "(os error 111)": exact code wins.
-    if let Some(pos) = lower.find("os error ") {
-        let digits: String = lower[pos + "os error ".len()..]
+    // Scan every occurrence: a wrapper may embed a junk or
+    // unknown "(os error ...)" before the real one, and stopping
+    // at the first hid the recognisable code.
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("os error ") {
+        let pos = search_from + rel + "os error ".len();
+        let digits: String = lower[pos..]
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
@@ -177,19 +233,40 @@ pub fn classify_error_text(text: &str) -> Option<NetErrorClass> {
                 return Some(class);
             }
         }
+        search_from = pos;
     }
+    // Word-bounded phrase check: "timeout_ms=5000" is config text
+    // and "refused its" is not the Winsock refusal phrase.
+    let bounded = |phrase: &str| -> bool {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(phrase) {
+            let start = from + rel;
+            let end = start + phrase.len();
+            let before_ok = start == 0
+                || !matches!(lower.as_bytes()[start - 1],
+                    b'a'..=b'z' | b'0'..=b'9' | b'_');
+            let after_ok = end >= lower.len()
+                || !matches!(lower.as_bytes()[end],
+                    b'a'..=b'z' | b'0'..=b'9' | b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+            from = start + 1;
+        }
+        false
+    };
     use NetErrorClass as C;
     // Refusal first: the Windows phrasing contains neither
     // "connection refused" nor "timed out", and must never fall
     // through to a generic bucket.
     if lower.contains("actively refused")
         || lower.contains("connection refused")
-        || lower.contains("refused it")
+        || bounded("refused it")
     {
         return Some(C::Refused);
     }
     if lower.contains("timed out")
-        || lower.contains("timeout")
+        || bounded("timeout")
         || lower.contains("did not properly respond")
         || lower.contains("failed to respond")
         || lower.contains("deadline exceeded")
@@ -268,7 +345,9 @@ pub fn is_timeout_error_text(text: &str) -> bool {
 pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     #[cfg(windows)]
     {
-        if addr.ip().is_loopback() {
+        // Mapped/embedded loopback (::ffff:127.0.0.1) stalls the
+        // same way; std is_loopback misses those spellings.
+        if crate::egress::is_loopback_ip(addr.ip()) {
             return win::connect_loopback_no_syn_retries(addr, timeout);
         }
     }

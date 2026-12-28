@@ -73,6 +73,14 @@ pub fn validate_target(host: &str, policy: TargetPolicy) -> Result<(), String> {
     if host.is_empty() {
         return Err("target host is empty".into());
     }
+    // Wave 21: 256.256.256.256 is an invalid IP literal under every
+    // policy — never a hostname for DNS to fail on (or, on some
+    // resolvers, numeric shorthand for a different address).
+    if crate::is_invalid_ip_literal(host) {
+        return Err(format!(
+            "invalid IP literal {host:?}: dotted numeric address is not a valid IPv4 address (each part must be 0..=255); not treated as a hostname"
+        ));
+    }
     match policy {
         TargetPolicy::LoopbackOnly if !is_loopback_host(host) => Err(format!(
             "policy loopback-only refuses non-loopback target {host:?}; \
@@ -166,7 +174,9 @@ pub fn coverage_with_watch(audit: &HostAudit, watch_ran: bool) -> Coverage {
                 add(&["tls.chain-broken", "tls.chain-incomplete",
                       "tls.intermediate-not-ca", "tls.chain-cert-expired"]);
             }
-        } else {
+        } else if tls.reachable && tls.protocol_version.is_some() {
+            // Only a TLS answer without a certificate exercises
+            // this check; a refused probe covers nothing (wave 21).
             add(&["tls.no-certificate"]);
             if tls.chain_report.is_some() {
                 add(&["tls.chain-broken", "tls.chain-incomplete",
@@ -338,6 +348,11 @@ mod tests {
         assert!(validate_target("8.8.8.8", TargetPolicy::PrivateNetwork).is_err());
         assert!(validate_target("example.com", TargetPolicy::PrivateNetwork).is_err());
         assert!(validate_target("example.com", TargetPolicy::NamedHost).is_ok());
+        // Wave 21: invalid IP literal refused under every policy.
+        for policy in [TargetPolicy::LoopbackOnly, TargetPolicy::PrivateNetwork, TargetPolicy::NamedHost] {
+            let err = validate_target("256.256.256.256", policy).unwrap_err();
+            assert!(err.contains("invalid IP literal"), "{err}");
+        }
         // Guarded audit refuses before any network traffic.
         let err = audit_host_guarded("example.com", &AuditOptions::default(), TargetPolicy::default())
             .unwrap_err();

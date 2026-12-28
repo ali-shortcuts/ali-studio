@@ -423,7 +423,12 @@ impl AccountStore {
         for entry in store.sites.values_mut() {
             entry.slots.sort_by_key(|a| a.slot);
         }
-        store.sites.retain(|_, entry| !entry.slots.is_empty());
+        // Empty entries are dropped, but one carrying an active
+        // slot is corrupt state and must fail validation below,
+        // not vanish silently.
+        store
+            .sites
+            .retain(|_, entry| !entry.slots.is_empty() || entry.active_slot.is_some());
         store.validate()?;
         Ok(store)
     }
@@ -1258,7 +1263,10 @@ fn normalize_banner_text(text: &str) -> String {
             | '\u{feff}'
             | '\u{00ad}'
             | '\u{fe00}'..='\u{fe0f}'
-            | '\u{e0020}'..='\u{e007f}' => None,
+            | '\u{e0020}'..='\u{e007f}'
+            // Combining marks: "cap\u{301}tcha" is the same wall.
+            | '\u{300}'..='\u{36f}'
+            | '\u{20d0}'..='\u{20ff}' => None,
             '\u{ff01}'..='\u{ff5e}' => {
                 char::from_u32(c as u32 - 0xfee0)
             }
@@ -1363,12 +1371,19 @@ pub fn classify_quota_banner(
         .map(|a| normalize_banner_text(&a.chars().take(200).collect::<String>()))
         .collect();
     let normalized_text = normalize_banner_text(&evidence.text);
-    // "Quota not exceeded" is a clear state, not a wall.
-    if normalized_text.contains("not exceeded")
-        || normalized_text.contains("not reached")
-        || normalized_text.contains("quota is not")
-    {
-        return Ok(QuotaClassification::Clear);
+    // "Quota not exceeded" is a clear state, not a wall — but the
+    // negation suppresses only its own phrase: strip negated
+    // phrases and judge any remaining limit wording on its own
+    // ("quota not exceeded, but message limit reached" still walls).
+    let mut quota_text = normalized_text.clone();
+    for phrase in [
+        "quota is not exceeded",
+        "quota is not reached",
+        "not exceeded",
+        "not reached",
+        "quota is not",
+    ] {
+        quota_text = quota_text.replace(phrase, " ");
     }
     let exact_guest_text = normalized_text
         .contains(&normalize_banner_text(GEMMA_GUEST_QUOTA_BANNER));
@@ -1408,7 +1423,7 @@ pub fn classify_quota_banner(
         && !reviewed_guest_shape_elsewhere
         && !evidence.inside_dialog_or_nav
         && !evidence.contains_composer
-        && has_limit_phrase(&normalized_text)
+        && has_limit_phrase(&quota_text)
     {
         return Ok(QuotaClassification::Limit);
     }
@@ -1461,15 +1476,23 @@ pub fn classify_gate_banner(
         ]
         .iter()
         .any(|p| text.contains(p));
-        let verification = [
-            "verify you are human",
-            "verify you're human",
+        // A "no captcha" claim suppresses only captcha-word
+        // evidence, never an independent verification wall in the
+        // same banner ("No captcha required. Security
+        // verification in progress." still gates).
+        let captcha_evidence = [
             "complete the captcha",
             "solve the captcha",
             "enter the captcha",
             "captcha",
             "hcaptcha",
             "recaptcha",
+        ]
+        .iter()
+        .any(|p| text.contains(p));
+        let other_verification = [
+            "verify you are human",
+            "verify you're human",
             "checking your browser",
             "security verification",
             "human verification",
@@ -1486,6 +1509,8 @@ pub fn classify_gate_banner(
         .iter()
         .any(|p| text.contains(p))
             || (text.contains("cloudflare") && text.contains("verif"));
+        let verification =
+            other_verification || (captcha_evidence && !verification_negated);
         // An explicit instruction to solve a challenge outranks a
         // contradictory "no captcha" claim in the same banner.
         let strong_verification = [
@@ -1502,7 +1527,7 @@ pub fn classify_gate_banner(
         ]
         .iter()
         .any(|p| text.contains(p));
-        if strong_verification || (verification && !verification_negated) {
+        if strong_verification || verification {
             return Ok(GateClassification::VerificationNeeded);
         }
         if [
@@ -1550,7 +1575,19 @@ pub fn classify_gate_banner(
         ]
         .iter()
         .any(|p| text.contains(p));
-        if login && !login_negated {
+        // An explicit instruction to sign in outranks a
+        // contradictory "no login required" claim, exactly as a
+        // solve instruction outranks "no captcha".
+        let strong_login = [
+            "please sign in",
+            "please log in",
+            "sign in to continue",
+            "log in to continue",
+            "session expired",
+        ]
+        .iter()
+        .any(|p| text.contains(p));
+        if strong_login || (login && !login_negated) {
             return Ok(GateClassification::LoginRequired);
         }
     }
@@ -1722,7 +1759,7 @@ impl SlotStateMachine {
     fn go(&mut self, from: SlotState, to: SlotState) -> SlotTransition {
         self.state = to;
         if from != to {
-            self.transitions += 1;
+            self.transitions = self.transitions.saturating_add(1);
         }
         SlotTransition { from, to, changed: from != to }
     }
@@ -1748,7 +1785,7 @@ impl SlotStateMachine {
             ),
             SlotObservation::QuotaUnknown => {
                 self.uncertain_block = true;
-                self.blocked_observations += 1;
+                self.blocked_observations = self.blocked_observations.saturating_add(1);
                 Ok(SlotTransition { from, to: from, changed: false })
             }
             SlotObservation::QuotaClear => {
@@ -1759,7 +1796,7 @@ impl SlotStateMachine {
             }
             SlotObservation::VerificationChallenge => match from {
                 SlotState::VerificationNeeded => {
-                    self.blocked_observations += 1;
+                    self.blocked_observations = self.blocked_observations.saturating_add(1);
                     Ok(SlotTransition { from, to: from, changed: false })
                 }
                 SlotState::Guest
@@ -1775,7 +1812,7 @@ impl SlotStateMachine {
                     } else {
                         from
                     });
-                    self.blocked_observations += 1;
+                    self.blocked_observations = self.blocked_observations.saturating_add(1);
                     Ok(self.go(from, SlotState::VerificationNeeded))
                 }
             },
@@ -1800,18 +1837,18 @@ impl SlotStateMachine {
             }
             SlotObservation::TermsGate => match from {
                 SlotState::TermsGate => {
-                    self.blocked_observations += 1;
+                    self.blocked_observations = self.blocked_observations.saturating_add(1);
                     Ok(SlotTransition { from, to: from, changed: false })
                 }
                 SlotState::VerificationNeeded => Err(self.illegal("terms-gate")),
                 // Quota outranks the Terms gate it rides with; the
                 // gate is re-observed after quota is handled.
                 SlotState::QuotaExhausted => {
-                    self.blocked_observations += 1;
+                    self.blocked_observations = self.blocked_observations.saturating_add(1);
                     Ok(SlotTransition { from, to: from, changed: false })
                 }
                 _ => {
-                    self.blocked_observations += 1;
+                    self.blocked_observations = self.blocked_observations.saturating_add(1);
                     Ok(self.go(from, SlotState::TermsGate))
                 }
             },
@@ -1840,12 +1877,12 @@ impl SlotStateMachine {
                 SlotState::VerificationNeeded => Err(self.illegal("quota")),
                 SlotState::QuotaExhausted => {
                     // First kind wins; repeats never escalate or switch.
-                    self.blocked_observations += 1;
+                    self.blocked_observations = self.blocked_observations.saturating_add(1);
                     Ok(SlotTransition { from, to: from, changed: false })
                 }
                 _ => {
                     self.quota_kind = Some(kind);
-                    self.blocked_observations += 1;
+                    self.blocked_observations = self.blocked_observations.saturating_add(1);
                     Ok(self.go(from, SlotState::QuotaExhausted))
                 }
             },
@@ -1867,19 +1904,19 @@ impl SlotStateMachine {
             },
             SlotObservation::LoginWall | SlotObservation::SessionExpired => match from {
                 SlotState::Guest | SlotState::Connected | SlotState::LoginRequired => {
-                    self.blocked_observations += 1;
+                    self.blocked_observations = self.blocked_observations.saturating_add(1);
                     Ok(self.go(from, SlotState::LoginRequired))
                 }
                 // Quota outranks the login wall it rides with.
                 SlotState::QuotaExhausted => {
-                    self.blocked_observations += 1;
+                    self.blocked_observations = self.blocked_observations.saturating_add(1);
                     Ok(SlotTransition { from, to: from, changed: false })
                 }
                 SlotState::VerificationNeeded => Err(self.illegal("login-wall")),
                 // Terms gate stays until the owner decides; a login
                 // wall behind it is re-observed afterwards.
                 SlotState::TermsGate => {
-                    self.blocked_observations += 1;
+                    self.blocked_observations = self.blocked_observations.saturating_add(1);
                     Ok(SlotTransition { from, to: from, changed: false })
                 }
             },
@@ -1908,7 +1945,7 @@ impl SlotStateMachine {
         if self.state == SlotState::VerificationNeeded
             && matches!(obs, SlotObservation::Quota(_))
         {
-            self.blocked_observations += 1;
+            self.blocked_observations = self.blocked_observations.saturating_add(1);
             let s = self.state;
             return Ok((gate, SlotTransition { from: s, to: s, changed: false }));
         }

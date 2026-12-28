@@ -39,7 +39,13 @@ impl Health {
     }
     /// Worst-of aggregation for a host reporting many components.
     pub fn worst<'a>(items: impl IntoIterator<Item = &'a Health>, state: LifecycleState) -> Health {
-        let mut status = HealthStatus::Healthy;
+        // Empty aggregation must still reflect the state itself: an
+        // unstarted/failed component with no children is not Healthy.
+        let mut status = match state {
+            LifecycleState::Running | LifecycleState::Initialized => HealthStatus::Healthy,
+            LifecycleState::Uninitialized | LifecycleState::Stopped => HealthStatus::Degraded,
+            LifecycleState::Failed => HealthStatus::Unhealthy,
+        };
         let mut details = Vec::new();
         for h in items {
             if h.status > status {
@@ -127,6 +133,13 @@ impl LifecycleGuard {
     pub fn fail(&mut self) {
         self.state = LifecycleState::Failed;
     }
+    /// Host-only bookkeeping: `KernelHost` drives many sections and
+    /// must land in the state the sections actually reached after a
+    /// rollback / partial stop, which the single-component transitions
+    /// above cannot express. Not public API.
+    pub(crate) fn force_state(&mut self, state: LifecycleState) {
+        self.state = state;
+    }
     pub fn require_running(&self, what: &str) -> BridgeResult<()> {
         if self.state == LifecycleState::Running {
             Ok(())
@@ -167,5 +180,9 @@ mod tests {
         let agg = Health::worst([&ok, &bad], LifecycleState::Running);
         assert_eq!(agg.status, HealthStatus::Degraded);
         assert_eq!(agg.detail, "slow");
+        let empty: [&Health; 0] = [];
+        assert_eq!(Health::worst(empty, LifecycleState::Failed).status, HealthStatus::Unhealthy);
+        assert_eq!(Health::worst(empty, LifecycleState::Stopped).status, HealthStatus::Degraded);
+        assert_eq!(Health::worst(empty, LifecycleState::Running).status, HealthStatus::Healthy);
     }
 }

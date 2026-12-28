@@ -100,7 +100,7 @@ impl PluginManifest {
     /// bridge version of the loading host.
     pub fn validate(&self, host_api: ApiVersion) -> Vec<ValidationError> {
         let mut errors = Vec::new();
-        if self.schema.major != MANIFEST_SCHEMA.major {
+        if !MANIFEST_SCHEMA.can_serve(self.schema) {
             errors.push(err("schema", "MANIFEST_SCHEMA_UNSUPPORTED",
                 format!("schema {} not supported (host speaks {})", self.schema, MANIFEST_SCHEMA)));
         }
@@ -141,6 +141,16 @@ impl PluginManifest {
                 errors.push(err("tools", "MANIFEST_TOOL_DUPLICATE_OR_EMPTY",
                     format!("duplicate or empty tool name: {:?}", tool.name)));
             }
+            // KernelHost::register rejects whitespace/control tool names;
+            // a manifest that validates here must not fail there.
+            if tool.name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                errors.push(err("tools", "MANIFEST_TOOL_NAME_INVALID",
+                    format!("tool name must not contain whitespace or control characters: {:?}", tool.name)));
+            }
+            if !tool.section.is_valid() {
+                errors.push(err("tools", "MANIFEST_TOOL_SECTION_INVALID",
+                    format!("tool {} has invalid section id: {}", tool.name, tool.section)));
+            }
             if !self.sections.is_empty() && !self.sections.contains(&tool.section) {
                 errors.push(err("tools", "MANIFEST_TOOL_SECTION_UNDECLARED",
                     format!("tool {} uses undeclared section {}", tool.name, tool.section)));
@@ -163,7 +173,7 @@ impl PluginManifest {
         // High-risk permissions need an explicit justification in the
         // description so a reviewer sees intent, not just a flag.
         for perm in [Permission::SecretsRead, Permission::ProcessSpawn] {
-            if self.permissions.contains(&perm) && self.description.trim().len() < 20 {
+            if self.permissions.contains(&perm) && self.description.trim().chars().count() < 20 {
                 errors.push(err("permissions", "MANIFEST_PERMISSION_UNJUSTIFIED",
                     format!("{perm:?} requires a description of at least 20 characters explaining why")));
             }
@@ -224,11 +234,31 @@ mod tests {
     }
 
     #[test]
+    fn newer_schema_minor_is_rejected() {
+        // Schema 1.1 may carry semantics this 1.0 host does not know;
+        // major-only checking silently accepted it.
+        let mut m = good();
+        m.schema = ApiVersion::new(1, 1);
+        assert!(m.validate(API_VERSION).iter().any(|e| e.code == "MANIFEST_SCHEMA_UNSUPPORTED"));
+    }
+
+    #[test]
     fn unknown_fields_are_denied() {
         let text = r#"{"schema":{"major":1,"minor":0},"id":"a.b","name":"x",
             "version":"0.1","kind":"builtin","api":{"major":1,"minor":0},
             "permisions":[]}"#;
         assert!(PluginManifest::from_json(text).is_err());
+    }
+
+    #[test]
+    fn tool_name_and_section_are_validated_like_the_host() {
+        let mut m = good();
+        m.tools[0].name = "media probe".into();
+        m.tools[0].section = crate::types::SectionId::new("Bad Section!");
+        m.sections.clear();
+        let codes: Vec<_> = m.validate(API_VERSION).into_iter().map(|e| e.code).collect();
+        assert!(codes.iter().any(|c| c == "MANIFEST_TOOL_NAME_INVALID"), "{codes:?}");
+        assert!(codes.iter().any(|c| c == "MANIFEST_TOOL_SECTION_INVALID"), "{codes:?}");
     }
 
     #[test]

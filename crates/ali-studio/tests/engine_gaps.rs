@@ -5,7 +5,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn dir() -> PathBuf {
-    let d = std::env::temp_dir().join(format!("ali-studio-gaps-{}", std::process::id()));
+    // One directory per test: parallel tests in this binary share the
+    // process id, and sharing fixture files let one test read a clip
+    // another was still writing (ffmpeg: moov atom not found).
+    let test = std::thread::current().name().unwrap_or("test").replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let d = std::env::temp_dir().join(format!("ali-studio-gaps-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap(); d
 }
 fn clip_file(name:&str,color:&str,freq:u32,dur:u32)->PathBuf{

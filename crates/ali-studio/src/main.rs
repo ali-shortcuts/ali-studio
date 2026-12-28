@@ -310,7 +310,7 @@ fn usage() -> String {
          \x20 ali-studio caption <file> --srt <file.srt> --out <file> [--mode burn|mux] [--transcribe]\n\
          \x20 ali-studio overlay <file> --text <text> --out <file> [--position bottom-right] [--start <s> --end <s>]\n\
          \x20 ali-studio loudness <file> [--out <file> | --measure-only] [--target -14] [--tp -1] [--lra 11]\n\
-         \x20 ali-studio export <file> --preset reels|shorts|tiktok|youtube|square|portrait|gif|webp|mp3|wav --out <file> [--fit pad|crop] [--allow-long]\n\
+         \x20 ali-studio export <file> --preset reels|shorts|tiktok|youtube|square|portrait|gif|webp|mp3|wav --out <file> [--fit pad|crop] [--allow-long] [--overwrite]\n\
          \x20 ali-studio project-save <project.json> <out.aliproject> [--preset P] [--source F] [--srt F] [--output F] [--goal G]\n\
          \x20 ali-studio project-load <in.aliproject> [--out <project.json>]\n\
          \x20 ali-studio project-info <in.aliproject>\n\
@@ -596,7 +596,12 @@ async fn run() -> i32 {
                     .unwrap_or_else(|| PathBuf::from(name))
             });
             if !exe.is_file() {
-                eprintln!("FAIL ui: [missing_tool] GUI binary not found at {} — build it: cargo build -p ali-studio-ui (or set ALI_STUDIO_UI_BIN)", exe.display());
+                // No ali-studio-ui package exists in this workspace
+                // (the egui GUI was never vendored), so do not tell
+                // the user to cargo-build it: the graphical surface
+                // is the unified web UI; ALI_STUDIO_UI_BIN remains
+                // for an externally built GUI binary.
+                eprintln!("FAIL ui: [missing_tool] GUI binary not found at {} — this build ships no desktop GUI; use the web UI instead (unified serve, then open /chat/), or set ALI_STUDIO_UI_BIN to an externally built GUI binary", exe.display());
                 return 2;
             }
             match std::process::Command::new(&exe).args(&args[2..]).status() {
@@ -3838,6 +3843,7 @@ async fn run() -> i32 {
                 preset,
                 fit,
                 allow_long: has_flag(&args, "--allow-long"),
+                overwrite: has_flag(&args, "--overwrite"),
                 timeout_secs: timeout,
                 ffmpeg_skill_dir: ffmpeg_skill_dir(),
             };

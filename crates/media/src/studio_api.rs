@@ -616,6 +616,27 @@ mod tests {
     }
 
     #[test]
+    fn plain_language_plan_and_enqueue() {
+        // Wave 21 UI #9 exact repro through the API shapes the UI
+        // calls: no script:, no about-clause — must plan and queue.
+        let planned = request_plan_request(&json!({
+            "request": "Make a 20 second vertical workout video with captions",
+            "output_path": "out/workout.mp4"
+        })).unwrap();
+        assert_eq!(planned["plan"]["template_id"], "fitness-workout");
+        assert_eq!(planned["plan"]["script_source"], "derived-from-request");
+        assert!(planned["plan"]["warnings"].as_array().unwrap().iter()
+            .any(|w| w.as_str().unwrap().contains("derived from your request")));
+        let mut q = StudioQueue::new();
+        let out = enqueue_plan_request(&mut q, &json!({
+            "request": "Make a 20 second vertical workout video with captions",
+            "output_path": "out/workout.mp4"
+        })).unwrap();
+        assert_eq!(out["job"]["status"], "queued");
+        assert_eq!(q.snapshot_json()["counts"]["total"], 1);
+    }
+
+    #[test]
     fn wave13_music_poster_preflight_api() {
         let beds = music_beds_response();
         assert_eq!(beds["count"], 3);

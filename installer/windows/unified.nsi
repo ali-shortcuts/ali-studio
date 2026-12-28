@@ -27,6 +27,7 @@
 ;     LICENSE-MIT, LICENSE-APACHE  project licences (MIT OR Apache-2.0)
 ;     THIRD-PARTY-NOTICES.md       third-party notices
 ;     OFL.txt                      bundled Liberation Sans licence
+;     webchat\                     English web-chat assets (also embedded)
 ;     .unified-install-marker.txt  ownership marker (uninstall guard)
 ;     uninstall.exe                complete uninstaller
 ;   Start Menu\unified\ shortcuts (unified doctor, README, Uninstall)
@@ -97,6 +98,9 @@ ShowUninstDetails show
 !endif
 !ifndef OFL_TXT
   !define OFL_TXT "..\..\crates\ali-studio\assets\OFL.txt"
+!endif
+!ifndef WEBCHAT_DIR
+  !define WEBCHAT_DIR "..\..\webchat"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\..\dist\windows\unified-v0.1-windows-x86_64-setup.exe"
@@ -221,6 +225,15 @@ Section "Install"
   File "/oname=LICENSE-APACHE" "${LICENSE_APACHE}"
   File "/oname=THIRD-PARTY-NOTICES.md" "${THIRD_PARTY_NOTICES}"
   File "/oname=OFL.txt" "${OFL_TXT}"
+  ; Web-chat assets (required; package-windows.ps1 verifies they exist
+  ; before makensis, and makensis itself fails on a missing File).
+  SetOutPath "$INSTDIR\webchat"
+  File "/oname=index.html" "${WEBCHAT_DIR}\index.html"
+  File "/oname=style.css" "${WEBCHAT_DIR}\style.css"
+  File "/oname=logic.js" "${WEBCHAT_DIR}\logic.js"
+  File "/oname=app.js" "${WEBCHAT_DIR}\app.js"
+  File "/oname=README.md" "${WEBCHAT_DIR}\README.md"
+  SetOutPath "$INSTDIR"
 
   ; Default config: same built-in echo provider the binary uses with no
   ; config file, so the gateway works live with zero setup. data_dir /

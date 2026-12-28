@@ -384,16 +384,13 @@ impl TimelineAudit {
 }
 
 /// Audit monitor JSONL text. `forbidden` strings must not appear
-/// anywhere in `text` (empty strings are ignored).
+/// anywhere in `text` — raw or JSON-escaped (empty strings are
+/// ignored). Starts must carry a correlation id and close after
+/// they start, under the same operation; the top-level `code`
+/// must agree with the cause code (or the operation when there
+/// is no cause); an event may not be its own parent.
 pub fn audit_timeline_text(text: &str, forbidden: &[&str]) -> TimelineAudit {
     let mut audit = TimelineAudit::default();
-    for (index, needle) in forbidden.iter().enumerate() {
-        if !needle.is_empty() && text.contains(needle) {
-            audit
-                .problems
-                .push(format!("forbidden text #{index} present in timeline"));
-        }
-    }
     let mut events: Vec<serde_json::Value> = Vec::new();
     for (line_no, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -406,12 +403,41 @@ pub fn audit_timeline_text(text: &str, forbidden: &[&str]) -> TimelineAudit {
                 .push(format!("malformed JSON at line {}", line_no + 1)),
         }
     }
+    // A leaked string must not hide behind JSON escapes
+    // (`SECRET\u005fTEXT` parses back to the secret but a raw
+    // `contains` misses it), so check the parsed string values
+    // and keys as well as the raw text.
+    fn value_contains(value: &serde_json::Value, needle: &str) -> bool {
+        match value {
+            serde_json::Value::String(s) => s.contains(needle),
+            serde_json::Value::Array(items) => {
+                items.iter().any(|item| value_contains(item, needle))
+            }
+            serde_json::Value::Object(map) => map
+                .iter()
+                .any(|(k, v)| k.contains(needle) || value_contains(v, needle)),
+            _ => false,
+        }
+    }
+    for (index, needle) in forbidden.iter().enumerate() {
+        if !needle.is_empty()
+            && (text.contains(needle)
+                || events.iter().any(|event| value_contains(event, needle)))
+        {
+            audit
+                .problems
+                .push(format!("forbidden text #{index} present in timeline"));
+        }
+    }
     audit.events = events.len();
     let mut prev_seq: Option<u64> = None;
-    let mut starts: std::collections::BTreeSet<String> = Default::default();
-    let mut closes: std::collections::BTreeMap<String, usize> = Default::default();
-    let mut parents: Vec<(u64, String)> = Vec::new();
-    for event in &events {
+    // correlation id -> (event order, operation) of its start.
+    let mut starts: std::collections::BTreeMap<String, (usize, String)> = Default::default();
+    // correlation id -> (count, first event order, operation).
+    let mut closes: std::collections::BTreeMap<String, (usize, usize, String)> =
+        Default::default();
+    let mut parents: Vec<(u64, String, Option<String>)> = Vec::new();
+    for (order, event) in events.iter().enumerate() {
         let seq = event["seq"].as_u64();
         match seq {
             Some(seq) => {
@@ -420,7 +446,9 @@ pub fn audit_timeline_text(text: &str, forbidden: &[&str]) -> TimelineAudit {
                 }
                 audit.last_seq = Some(seq);
                 if let Some(prev) = prev_seq {
-                    if seq != prev + 1 {
+                    // checked: a crafted seq at u64::MAX must be a
+                    // reported break, not an overflow panic.
+                    if prev.checked_add(1) != Some(seq) {
                         audit.problems.push(format!(
                             "sequence break: {prev} followed by {seq}"
                         ));
@@ -442,9 +470,28 @@ pub fn audit_timeline_text(text: &str, forbidden: &[&str]) -> TimelineAudit {
         } else {
             *audit.operations.entry(operation.to_string()).or_default() += 1;
         }
-        if let Some(code) = event["cause"]["code"].as_str() {
-            *audit.causes.entry(code.to_string()).or_default() += 1;
-            if let Some(top) = event["code"].as_str() {
+        // The top-level `code` duplicates the cause code, or the
+        // operation when there is no cause (core's on-disk shape).
+        // Agreement must hold both ways: a cause with no top code,
+        // or a top code naming neither, is a malformed event the
+        // old both-present-only check let through.
+        let cause_code = event["cause"]["code"].as_str();
+        let top_code = event["code"].as_str();
+        if event.get("cause").is_some_and(|c| !c.is_null()) && cause_code.is_none() {
+            audit.problems.push(format!(
+                "event seq {:?} has cause without a string code",
+                seq
+            ));
+        }
+        if event.get("code").is_some_and(|c| !c.is_null()) && top_code.is_none() {
+            audit.problems.push(format!(
+                "event seq {:?} has non-string top-level code",
+                seq
+            ));
+        }
+        match (cause_code, top_code) {
+            (Some(code), Some(top)) => {
+                *audit.causes.entry(code.to_string()).or_default() += 1;
                 if top != code {
                     audit.problems.push(format!(
                         "cause code mismatch at seq {:?}: {top} != {code}",
@@ -452,50 +499,97 @@ pub fn audit_timeline_text(text: &str, forbidden: &[&str]) -> TimelineAudit {
                     ));
                 }
             }
-        }
-        if let Some(parent) = event["parent_correlation_id"].as_str() {
-            parents.push((seq.unwrap_or(0), parent.to_string()));
-        }
-        let phase = event["phase"].as_str().unwrap_or("");
-        if let Some(corr) = event["correlation_id"].as_str() {
-            if phase == "start" {
-                audit.operations_started += 1;
-                if !starts.insert(corr.to_string()) {
-                    audit
-                        .problems
-                        .push(format!("duplicate operation start {corr}"));
-                }
-            } else if phase == "finish" || phase == "error" {
-                audit.operations_closed += 1;
-                *closes.entry(corr.to_string()).or_default() += 1;
-            } else {
+            (Some(code), None) => {
+                *audit.causes.entry(code.to_string()).or_default() += 1;
                 audit.problems.push(format!(
-                    "event seq {:?} has unknown phase {phase:?}",
+                    "cause code {code} at seq {:?} without top-level code",
                     seq
                 ));
             }
+            (None, Some(top)) if top != operation => {
+                audit.problems.push(format!(
+                    "top-level code {top} at seq {:?} matches neither cause nor operation",
+                    seq
+                ));
+            }
+            _ => {}
+        }
+        let corr = event["correlation_id"].as_str();
+        if let Some(parent) = event["parent_correlation_id"].as_str() {
+            parents.push((seq.unwrap_or(0), parent.to_string(), corr.map(str::to_string)));
+        }
+        let phase = event["phase"].as_str().unwrap_or("");
+        match phase {
+            "start" => match corr {
+                Some(corr) => {
+                    audit.operations_started += 1;
+                    if starts
+                        .insert(corr.to_string(), (order, operation.to_string()))
+                        .is_some()
+                    {
+                        audit
+                            .problems
+                            .push(format!("duplicate operation start {corr}"));
+                    }
+                }
+                // A start without a correlation id can never be
+                // paired; it used to be silently ignored.
+                None => audit.problems.push(format!(
+                    "operation start at seq {:?} without correlation_id",
+                    seq
+                )),
+            },
+            "finish" | "error" => {
+                // No correlation id: a legitimate point event.
+                if let Some(corr) = corr {
+                    audit.operations_closed += 1;
+                    let entry = closes
+                        .entry(corr.to_string())
+                        .or_insert((0, order, operation.to_string()));
+                    entry.0 += 1;
+                }
+            }
+            _ => audit.problems.push(format!(
+                "event seq {:?} has unknown phase {phase:?}",
+                seq
+            )),
         }
     }
-    for corr in &starts {
-        match closes.get(corr).copied().unwrap_or(0) {
-            0 => audit
+    for (corr, (start_order, start_operation)) in &starts {
+        match closes.get(corr) {
+            None => audit
                 .problems
                 .push(format!("operation {corr} started but never closed")),
-            1 => {}
-            n => audit
+            Some((1, close_order, close_operation)) => {
+                if close_order < start_order {
+                    audit.problems.push(format!(
+                        "operation {corr} closed before it started"
+                    ));
+                }
+                if close_operation != start_operation {
+                    audit.problems.push(format!(
+                        "operation {corr} closed as {close_operation} but started as {start_operation}"
+                    ));
+                }
+            }
+            Some((n, _, _)) => audit
                 .problems
                 .push(format!("operation {corr} closed {n} times")),
         }
     }
     for corr in closes.keys() {
-        if !starts.contains(corr) {
+        if !starts.contains_key(corr) {
             audit
                 .problems
                 .push(format!("orphan operation close {corr}"));
         }
     }
-    for (seq, parent) in parents {
-        if !starts.contains(&parent) {
+    for (seq, parent, own) in parents {
+        if own.as_deref() == Some(parent.as_str()) {
+            audit.problems.push(format!(
+                "event seq {seq} is its own parent {parent}"
+            ));
+        } else if !starts.contains_key(&parent) {
             audit
                 .problems
                 .push(format!("event seq {seq} has orphan parent {parent}"));

@@ -67,6 +67,25 @@ pub struct DetailedIngest {
     pub newest_published_ms: Option<i64>,
     pub format: String,
     pub skipped_blocks: usize,
+    /// Malformed-document error ([`crate::FeedParseReport::error`]):
+    /// the body was not a usable feed, as opposed to a valid empty
+    /// one. Ingest entry points report this as a feed failure.
+    pub error: Option<String>,
+}
+
+impl DetailedIngest {
+    /// Why this ingest must be reported as failed, if it must:
+    /// a malformed document, or articles that could not be
+    /// persisted. `None` = genuinely ok (including empty feed).
+    pub fn failure(&self) -> Option<String> {
+        if let Some(error) = &self.error {
+            return Some(error.clone());
+        }
+        self.report
+            .persist_error
+            .as_ref()
+            .map(|e| format!("persist_failed: {e}"))
+    }
 }
 
 pub fn ingest_xml_detailed(db: &mut NewsDb, xml: &str, meta: &FeedMeta) -> DetailedIngest {
@@ -82,6 +101,7 @@ pub fn ingest_xml_detailed(db: &mut NewsDb, xml: &str, meta: &FeedMeta) -> Detai
     let newest = parsed.items.iter().filter_map(|i| i.published_ms).max();
     let format = parsed.format.clone();
     let skipped = parsed.skipped_blocks;
+    let error = parsed.error.clone();
     let report = db.ingest_items(parsed.items, meta);
     DetailedIngest {
         report,
@@ -89,6 +109,47 @@ pub fn ingest_xml_detailed(db: &mut NewsDb, xml: &str, meta: &FeedMeta) -> Detai
         newest_published_ms: newest,
         format,
         skipped_blocks: skipped,
+        error,
+    }
+}
+
+/// Ingest XML into the file-backed store at `path` (the reader's
+/// `news.jsonl`): opens/creates the store, ingests, and fails
+/// loudly on a malformed document or a persistence failure. This
+/// is the one-call path a CLI/HTTP ingest command wires to, so
+/// "fetch/parse" can never again succeed without populating the
+/// store every reader surface reads (wave 21 probe B1).
+pub fn ingest_xml_to_store_path(
+    path: &std::path::Path,
+    xml: &str,
+    meta: &FeedMeta,
+) -> Result<DetailedIngest, String> {
+    let mut db = NewsDb::open(path)?;
+    let detailed = ingest_xml_detailed(&mut db, xml, meta);
+    match detailed.failure() {
+        Some(failure) => Err(failure),
+        None => Ok(detailed),
+    }
+}
+
+/// Fetch one feed URL and ingest it into the file-backed store at
+/// `path`. `Err` carries the exact cause (SSRF block, HTTP error,
+/// malformed feed, persistence failure) for a non-zero CLI exit.
+pub fn ingest_url_to_store_path(
+    path: &std::path::Path,
+    url: &str,
+    meta: &FeedMeta,
+    opts: &FetchOptions,
+) -> Result<FeedRunResult, String> {
+    let mut db = NewsDb::open(path)?;
+    let result = ingest_url(&mut db, url, meta, opts);
+    if result.ok {
+        Ok(result)
+    } else {
+        Err(result
+            .error
+            .clone()
+            .unwrap_or_else(|| "ingest failed".to_string()))
     }
 }
 
@@ -315,12 +376,13 @@ fn ingest_url_monitored(
     let parent = op.as_ref().map(|g| g.correlation_id().to_string());
     match fetch_url_monitored(url, opts, monitor, parent.as_deref(), None) {
         Ok(resp) => {
-            let (report, warning) = if resp.not_modified {
-                (IngestReport::default(), None)
+            let (report, warning, failure) = if resp.not_modified {
+                (IngestReport::default(), None, None)
             } else {
                 let detailed = ingest_xml_detailed(db, &resp.body, &meta);
                 let warning = feed_body_warning(&resp.body, detailed.item_count);
-                (detailed.report, warning)
+                let failure = detailed.failure();
+                (detailed.report, warning, failure)
             };
             if let Some(op) = op {
                 op.finish_with(Outcome::Ok, |ev| {
@@ -332,16 +394,21 @@ fn ingest_url_monitored(
                         .detail_fingerprint("feed_url", url)
                 });
             }
+            // A malformed document or an unpersisted ingest is a
+            // failed feed run (non-zero CLI exit / feeds_failed),
+            // never an ok run with a warning nobody acts on.
             FeedRunResult {
                 feed_url: url.to_string(),
                 source_name: meta.source_name.clone(),
-                ok: true,
+                ok: failure.is_none(),
                 not_modified: resp.not_modified,
                 status: resp.status,
-                etag: resp.etag,
-                last_modified: resp.last_modified,
+                // Do not hand back validators for a malformed body:
+                // storing them would 304 the next poll and hide it.
+                etag: if failure.is_none() { resp.etag } else { None },
+                last_modified: if failure.is_none() { resp.last_modified } else { None },
                 report,
-                error: None,
+                error: failure,
                 attempts: 1,
                 next_poll_ms: None,
                 warning,
@@ -415,6 +482,22 @@ pub fn ingest_pack_with_monitor(
     ingest_pack_monitored(db, pack, opts, limit, Some(monitor))
 }
 
+fn add_totals(totals: &mut IngestReport, report: &IngestReport) {
+    totals.seen += report.seen;
+    totals.inserted += report.inserted;
+    totals.duplicates_url += report.duplicates_url;
+    totals.duplicates_title += report.duplicates_title;
+    totals.rejected += report.rejected;
+    totals.clustered += report.clustered;
+    totals.clustered_body += report.clustered_body;
+    totals.clustered_cross_language += report.clustered_cross_language;
+    totals.duplicates_guid += report.duplicates_guid;
+    totals.breaking_flagged += report.breaking_flagged;
+    if totals.persist_error.is_none() {
+        totals.persist_error = report.persist_error.clone();
+    }
+}
+
 fn ingest_pack_monitored(
     db: &mut NewsDb,
     pack: &FeedPack,
@@ -444,15 +527,7 @@ fn ingest_pack_monitored(
         } else {
             report.feeds_failed += 1;
         }
-        report.totals.seen += result.report.seen;
-        report.totals.inserted += result.report.inserted;
-        report.totals.duplicates_url += result.report.duplicates_url;
-        report.totals.duplicates_title += result.report.duplicates_title;
-        report.totals.rejected += result.report.rejected;
-        report.totals.clustered += result.report.clustered;
-        report.totals.clustered_body += result.report.clustered_body;
-        report.totals.duplicates_guid += result.report.duplicates_guid;
-        report.totals.breaking_flagged += result.report.breaking_flagged;
+        add_totals(&mut report.totals, &result.report);
         report.results.push(result);
     }
     if let Some(op) = op {
@@ -849,7 +924,10 @@ impl FeedState {
             ("DISABLED", Duration::from_secs(12 * 3600))
         } else if lower.contains("too large") {
             ("UNSTABLE", next_poll_delay(tier, failures, 0, true, jitter01))
-        } else if lower.contains("unexpected content type") {
+        } else if lower.contains("unexpected content type")
+            || lower.contains("malformed_feed")
+            || lower.contains("persist_failed")
+        {
             ("PARSER_ERROR", next_poll_delay(tier, failures, 0, true, jitter01))
         } else if lower.contains("redirect loop") || lower.contains("redirect downgrade") {
             ("UNSTABLE", Duration::from_secs(24 * 3600))
@@ -1119,19 +1197,52 @@ fn ingest_url_tracked_monitored(
     match outcome.result {
         Ok(resp) => {
             breaker.record_success(&host);
-            let (report, item_count, newest, warning) = if resp.not_modified {
-                (IngestReport::default(), 0, None, None)
+            let (report, item_count, newest, warning, failure) = if resp.not_modified {
+                (IngestReport::default(), 0, None, None, None)
             } else {
                 let detailed = ingest_xml_detailed(db, &resp.body, &meta);
                 let warning = feed_body_warning(&resp.body, detailed.item_count);
+                let failure = detailed.failure();
                 (
                     detailed.report,
                     detailed.item_count,
                     detailed.newest_published_ms,
                     warning,
+                    failure,
                 )
             };
             state.total_inserted += report.inserted;
+            if let Some(failure) = failure {
+                // Malformed body / unpersisted ingest: PARSER_ERROR
+                // health + backoff, validators NOT stored (a stored
+                // ETag would 304 and hide the broken feed).
+                state.record_failure(&failure, tier, now_ms, jitter01);
+                if let Some(op) = op {
+                    let health = state.health.clone();
+                    op.finish_with(Outcome::Observed, |ev| {
+                        ev.detail_int("http_status", resp.status as i64)
+                            .detail_int("attempts", outcome.attempts as i64)
+                            .detail_int("seen", report.seen as i64)
+                            .detail_int("inserted", report.inserted as i64)
+                            .detail_text("health", &health)
+                            .detail_fingerprint("feed_url", url)
+                    });
+                }
+                return FeedRunResult {
+                    feed_url: url.to_string(),
+                    source_name: meta.source_name.clone(),
+                    ok: false,
+                    not_modified: false,
+                    status: resp.status,
+                    etag: state.etag.clone(),
+                    last_modified: state.last_modified.clone(),
+                    report,
+                    error: Some(failure),
+                    attempts: outcome.attempts,
+                    next_poll_ms: Some(state.next_poll_ms),
+                    warning,
+                };
+            }
             state.record_success(
                 resp.status,
                 resp.etag.clone(),
@@ -1325,15 +1436,7 @@ fn ingest_pack_tracked_monitored(
         } else {
             report.feeds_failed += 1;
         }
-        report.totals.seen += result.report.seen;
-        report.totals.inserted += result.report.inserted;
-        report.totals.duplicates_url += result.report.duplicates_url;
-        report.totals.duplicates_title += result.report.duplicates_title;
-        report.totals.duplicates_guid += result.report.duplicates_guid;
-        report.totals.rejected += result.report.rejected;
-        report.totals.clustered += result.report.clustered;
-        report.totals.clustered_body += result.report.clustered_body;
-        report.totals.breaking_flagged += result.report.breaking_flagged;
+        add_totals(&mut report.totals, &result.report);
         report.results.push(result);
     }
     if let Some(op) = op {
@@ -1701,7 +1804,7 @@ mod tests {
         assert_eq!(gate["cause"]["code"], "NEWS_BREAKER_OPEN_BUSY");
         assert_eq!(gate["outcome"], "busy");
         assert!(gate["details"]["cooldown_remaining_ms"].as_i64().unwrap() > 0);
-        assert_eq!(gate["next_step"]["fa"], gate["next_step"]["en"], "next step must be English-only");
+        assert!(gate["next_step"]["fa"].is_null() && gate["next_step"]["en"].as_str().is_some_and(|t| !t.is_empty()), "next step must be English-only");
         let limited = find(&events, "domain_rate_limit");
         assert_eq!(limited["cause"]["code"], "NEWS_DOMAIN_RATE_LIMITED");
         assert!(limited["details"]["wait_ms"].as_i64().unwrap() > 0);
@@ -1825,6 +1928,39 @@ mod tests {
         let (health, _) = state.effective_health(PollTier::Normal, later);
         assert_eq!(health, "STALE");
         assert!(state.success_rate().unwrap() > 0.9);
+    }
+
+    #[test]
+    fn wave21_malformed_ingest_fails_and_store_path_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "unified-news-pipeline-{}-{}",
+            std::process::id(),
+            unified_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("news.jsonl");
+        let meta = FeedMeta {
+            source_name: "Wire".into(),
+            feed_url: "https://e.af/feed.xml".into(),
+            ..Default::default()
+        };
+        // Malformed XML: error, and nothing lands in the store.
+        let err = ingest_xml_to_store_path(&path, "<rss><channel><item><title>broken", &meta)
+            .unwrap_err();
+        assert!(err.contains("malformed_feed"), "{err}");
+        assert_eq!(NewsDb::open(&path).unwrap().len(), 0);
+        // Valid feed: persisted and readable back (probe B1 path).
+        let xml = "<rss><channel><item><title>Floods hit Herat city center</title>                   <link>https://e.af/1</link><description>Rescue under way</description>                   </item></channel></rss>";
+        let detailed = ingest_xml_to_store_path(&path, xml, &meta).unwrap();
+        assert_eq!(detailed.report.inserted, 1);
+        assert_eq!(NewsDb::open(&path).unwrap().len(), 1);
+        // Valid empty feed is ok, not an error.
+        assert!(ingest_xml_to_store_path(&path, "<rss><channel></channel></rss>", &meta).is_ok());
+        // Tracked health: malformed = PARSER_ERROR, not success.
+        let mut state = FeedState::new("https://e.af/feed.xml");
+        state.record_failure("malformed_feed: body is not a feed", PollTier::Normal, 1000, 0.5);
+        assert_eq!(state.health, "PARSER_ERROR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

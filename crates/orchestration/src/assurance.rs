@@ -700,7 +700,13 @@ fn scan_private_key_header(lower: &str, spans: &mut Vec<Span>) {
     let mut from = 0;
     while let Some(rel) = lower[from..].find("-----begin") {
         let start = from + rel;
-        let window_end = (start + 48).min(lower.len());
+        // Floor the look-ahead window to a char boundary: agent
+        // output is untrusted and a multibyte char straddling byte
+        // start+48 must not panic the secret scan.
+        let mut window_end = (start + 48).min(lower.len());
+        while !lower.is_char_boundary(window_end) {
+            window_end -= 1;
+        }
         if let Some(rel2) = lower[start..window_end].find("private key-----") {
             let header_end = start + rel2 + "private key-----".len();
             // Cover the key body too, not just the header: redacting
@@ -737,6 +743,13 @@ fn scan_private_key_header(lower: &str, spans: &mut Vec<Span>) {
                     end.min(lower.len())
                 }
             };
+            // Span ends feed redact_secrets slicing: never hand it a
+            // non-boundary or out-of-range end (CRLF body lines make
+            // the line-length arithmetic drift by the '\r').
+            let mut end = end.min(lower.len());
+            while !lower.is_char_boundary(end) {
+                end -= 1;
+            }
             spans.push(Span { kind: "private_key", start, end });
             from = end.max(start + "-----begin".len());
             continue;
@@ -2572,6 +2585,25 @@ mod tests {
 
         let pem = "-----BEGIN RSA PRIVATE KEY-----";
         assert!(scan_secrets(pem).iter().any(|h| h.kind == "private_key"));
+    }
+
+    #[test]
+    fn secret_scan_private_key_window_never_splits_multibyte() {
+        // The 48-byte look-ahead window after "-----begin" must not
+        // slice inside a multibyte char (agent output is untrusted).
+        let malformed = format!("-----begin {}é tail", "a".repeat(36));
+        assert!(scan_secrets(&malformed).is_empty());
+        assert_eq!(redact_secrets(&malformed), malformed);
+        // A real PEM with CRLF body and multibyte trailing text still
+        // redacts the key and keeps the trailing text intact.
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\r\n{}\r\n-----END PRIVATE KEY-----\r\nمتن پایانی",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=".repeat(2)
+        );
+        let redacted = redact_secrets(&pem);
+        assert!(redacted.contains("[REDACTED:private_key]"), "{redacted}");
+        assert!(redacted.ends_with("متن پایانی"), "{redacted}");
+        assert!(!redacted.contains("QUJDREVGR0hJSktM"), "{redacted}");
     }
 
     #[test]

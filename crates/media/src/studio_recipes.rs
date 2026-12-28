@@ -451,6 +451,7 @@ impl StudioRecipe {
             music_bed_id: self.music_bed_id.clone(),
             music_gain_db: self.music_gain_db,
             duck_db: self.duck_db,
+            target_duration_secs: None,
         };
         Ok((project, preset, options))
     }

@@ -16,6 +16,10 @@ members = [
   "crates/ali-studio",
   "crates/unified",
   "crates/kernel-bridge",
+  "crates/agent-ext-ops",
+  "crates/agent-ext-web",
+  "crates/agent-ext-data",
+  "crates/agent-ext-code",
 ]
 
 [workspace.package]

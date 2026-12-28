@@ -235,6 +235,8 @@ pub fn run_export_farm(req: &ExportFarmRequest) -> Result<ExportFarmResult> {
             preset: spec.preset.clone(),
             fit: fit.clone(),
             allow_long: req.allow_long,
+            // The farm regenerates its own package files on re-run.
+            overwrite: true,
             timeout_secs: 1800,
             ffmpeg_skill_dir: PathBuf::new(),
         })?;

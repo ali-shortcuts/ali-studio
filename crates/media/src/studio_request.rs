@@ -10,8 +10,12 @@
 //! Honesty: this is a deterministic native rule/scoring planner,
 //! not a language model. It never invents a script silently: with
 //! no explicit/quoted script it derives narration from the topic
-//! and flags that in `warnings` + `script_source`. Explicit
-//! overrides always win over inference and are validated.
+//! — or, for a plain request with neither script nor topic clause
+//! ("make a 20 second vertical workout video with captions"),
+//! from the request itself — and flags that in `warnings` +
+//! `script_source` so the caller edits it before publishing. A
+//! plain-language request is never rejected for lacking `script:`.
+//! Explicit overrides always win over inference and are validated.
 
 use crate::studio_project::StudioProject;
 use crate::studio_render::{
@@ -61,7 +65,7 @@ pub struct RequestPlan {
     pub target_duration_secs: Option<f64>,
     pub estimated_duration_secs: f64,
     pub script: String,
-    /// explicit | marker | quoted | derived-from-topic
+    /// explicit | marker | quoted | derived-from-topic | derived-from-request
     pub script_source: String,
     /// high | medium | low (template-match confidence)
     pub confidence: String,
@@ -75,6 +79,17 @@ pub struct RequestPlan {
 
 fn norm(s: &str) -> String {
     s.to_lowercase()
+}
+
+/// Byte index of an ASCII `needle` in `hay`, case-insensitively.
+/// Markers are ASCII, so this is exact and the index is always a
+/// char boundary in the original string.
+fn find_ascii_ci(hay: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
 /// Whole-phrase match on word-ish boundaries (so "news" does not
@@ -212,9 +227,8 @@ fn parse_duration(lower: &str) -> Option<f64> {
 
 /// Script after a marker like `script:` / `say:` (rest of request).
 fn script_after_marker(request: &str) -> Option<String> {
-    let lower = norm(request);
     for marker in ["script:", "narration:", "voiceover:", "voice over:", "say:"] {
-        if let Some(pos) = lower.find(marker) {
+        if let Some(pos) = find_ascii_ci(request, marker) {
             let rest = request[pos + marker.len()..].trim().trim_matches('"').trim();
             if rest.chars().count() >= 8 {
                 return Some(rest.to_string());
@@ -247,14 +261,13 @@ fn longest_quoted(request: &str) -> Option<String> {
 
 /// Topic clause after "about"/"on" up to a style clause or sentence end.
 fn topic_clause(request: &str) -> Option<String> {
-    let lower = norm(request);
     for marker in [" about ", " on the topic of "] {
-        if let Some(pos) = lower.find(marker) {
+        if let Some(pos) = find_ascii_ci(request, marker) {
             let rest = &request[pos + marker.len()..];
             let mut end = rest.len();
             for stop in [", with ", " with ", ", script", ". ", "; ", " for youtube",
                          " for shorts", " for reels", " for instagram", " for tiktok"] {
-                if let Some(p) = norm(rest).find(stop) {
+                if let Some(p) = find_ascii_ci(rest, stop) {
                     end = end.min(p);
                 }
             }
@@ -267,10 +280,12 @@ fn topic_clause(request: &str) -> Option<String> {
     None
 }
 
-fn title_from_request(request: &str, script: &str) -> String {
-    let lower = norm(request);
+/// Explicit/topic title only; `None` lets the caller fall back
+/// (script words, or the template name for a derived script —
+/// "Make a 20 second vertical..." is not a title).
+fn title_from_request(request: &str) -> Option<String> {
     for marker in ["titled ", "called ", "named ", "title: "] {
-        if let Some(pos) = lower.find(marker) {
+        if let Some(pos) = find_ascii_ci(request, marker) {
             let rest = request[pos + marker.len()..].trim_start_matches(['"', '\'']);
             let title: String = rest
                 .chars()
@@ -278,7 +293,7 @@ fn title_from_request(request: &str, script: &str) -> String {
                 .collect();
             let title = title.trim();
             if title.chars().count() >= 3 {
-                return title.chars().take(60).collect();
+                return Some(title.chars().take(60).collect());
             }
         }
     }
@@ -287,10 +302,22 @@ fn title_from_request(request: &str, script: &str) -> String {
         if let Some(first) = t.get_mut(0..1) {
             first.make_ascii_uppercase();
         }
-        return t;
+        return Some(t);
     }
-    let words: Vec<&str> = script.split_whitespace().take(6).collect();
-    if words.is_empty() { "Studio video".into() } else { words.join(" ") }
+    None
+}
+
+/// Narration derived from a plain request that carries neither a
+/// script nor a topic clause. The request text itself, as one
+/// sentence — flagged `derived-from-request` with a warning, so
+/// it is an editable placeholder, never a silent invention.
+fn derived_script(request: &str) -> String {
+    let mut s = request.trim().trim_end_matches(['.', '!', '?']).trim().to_string();
+    if let Some(first) = s.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    s.push('.');
+    s
 }
 
 fn decide(decisions: &mut Vec<PlanDecision>, field: &str, value: &str, reason: String) {
@@ -311,6 +338,29 @@ pub fn plan_from_request(
     let request = request.trim();
     if request.chars().count() < 8 {
         return Err("request is too short; describe the video you want".into());
+    }
+    // Bounded planning: template scoring scans the request once
+    // per keyword, and the script becomes scenes verbatim.
+    if request.len() > 100_000 {
+        return Err("request is too long (max 100000 bytes); shorten it or pass the script separately".into());
+    }
+    if let Some(script) = &overrides.script {
+        if script.len() > 100_000 {
+            return Err("script override is too long (max 100000 bytes)".into());
+        }
+    }
+    if let Some(title) = &overrides.title {
+        if title.chars().count() > 200 {
+            return Err("title override is too long (max 200 characters)".into());
+        }
+    }
+    if let Some(language) = &overrides.language {
+        let l = language.trim();
+        if l.is_empty() || l.len() > 16
+            || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(format!("invalid language override: {language:?}"));
+        }
     }
     let lower = norm(request);
     let mut decisions = Vec::new();
@@ -339,11 +389,17 @@ pub fn plan_from_request(
             }
             (s, "derived-from-topic")
         } else {
-            return Err(
-                "no script found: add `script: ...`, quote the narration, \
-                 or say what the video is about"
+            // Plain-language request (wave 21 UI #9): "Make a 20
+            // second vertical workout video with captions" must
+            // plan, not bounce off a `script:` requirement the UI
+            // never stated. Derive an editable placeholder from
+            // the request and say so loudly.
+            warnings.push(
+                "no script supplied; narration was derived from your request -- \
+                 edit the script before publishing (or add `script: ...`)"
                     .into(),
             );
+            (derived_script(request), "derived-from-request")
         };
     decide(&mut decisions, "script", script_source,
            format!("{} words of narration", script.split_whitespace().count()));
@@ -529,31 +585,72 @@ pub fn plan_from_request(
     let project_name = overrides.title.clone()
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| title_from_request(request, &script));
+        .or_else(|| title_from_request(request))
+        .unwrap_or_else(|| {
+            if script_source == "derived-from-request" {
+                format!("{} video", template.name)
+            } else {
+                let words: Vec<&str> = script.split_whitespace().take(6).collect();
+                if words.is_empty() { "Studio video".into() } else { words.join(" ") }
+            }
+        });
     let language = overrides.language.clone()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .unwrap_or_else(|| "en".into());
-    let project = apply_template_by_id(&template_id, &project_name, &language, &script)?;
+    let mut project = apply_template_by_id(&template_id, &project_name, &language, &script)?;
     project.validate().map_err(|e| e.join("; "))?;
-    let estimated = project.total_duration_secs();
-    let target = parse_duration(&lower);
+    // Duration comes from the instruction, never the script body
+    // (narration mentioning "15 seconds" is content, not a target).
+    let target = parse_duration(instruction).filter(|t| t.is_finite() && *t <= 86_400.0);
+    let mut estimated = project.total_duration_secs();
+    let mut fitted_target: Option<f64> = None;
     if let Some(t) = target {
-        decide(&mut decisions, "target_duration_secs", &format!("{t:.0}"),
-               "parsed from request; narration is never truncated to fit".into());
-        if estimated > t * 1.25 {
-            let cut_words = ((estimated - t) * 2.5).ceil() as usize;
-            warnings.push(format!(
-                "script runs about {estimated:.0}s but the target is {t:.0}s; \
-                 cut roughly {cut_words} words or accept a longer video"
-            ));
-        } else if estimated < t * 0.6 {
-            warnings.push(format!(
-                "script runs about {estimated:.0}s, well under the {t:.0}s target; \
-                 add narration or accept a shorter video"
-            ));
+        let ratio = t / estimated;
+        if (0.5..=2.5).contains(&ratio) {
+            // Honour the requested duration (wave 21): scene timing
+            // is fitted to exactly the target; narration text is
+            // never truncated -- the renderer time-compresses or
+            // pads speech to the fitted scenes.
+            if let Some(scale) =
+                crate::studio_project::fit_project_to_duration(&mut project, t)
+            {
+                fitted_target = Some(t);
+                decide(&mut decisions, "target_duration_secs", &format!("{t:.0}"),
+                       format!("parsed from request; scene timing fitted from \
+                                {estimated:.1}s to exactly {t:.0}s (scale {scale:.2})"));
+                if scale < 0.85 {
+                    warnings.push(format!(
+                        "narration is time-compressed to honour the {t:.0}s target \
+                         (script naturally runs about {estimated:.0}s); \
+                         cut words for a more natural pace"));
+                } else if scale > 1.4 {
+                    warnings.push(format!(
+                        "scenes are padded to honour the {t:.0}s target \
+                         (script naturally runs about {estimated:.0}s)"));
+                }
+                estimated = project.total_duration_secs();
+            }
+        }
+        if fitted_target.is_none() {
+            decide(&mut decisions, "target_duration_secs", &format!("{t:.0}"),
+                   "parsed from request; too far from the script length to fit \
+                    honestly, narration is never truncated".into());
+            if estimated > t {
+                let cut_words = ((estimated - t) * 2.5).ceil() as usize;
+                warnings.push(format!(
+                    "script runs about {estimated:.0}s but the target is {t:.0}s; \
+                     cut roughly {cut_words} words or accept a longer video"
+                ));
+            } else {
+                warnings.push(format!(
+                    "script runs about {estimated:.0}s, well under the {t:.0}s target; \
+                     add narration or accept a shorter video"
+                ));
+            }
         }
     }
+    project.validate().map_err(|e| e.join("; "))?;
 
     Ok(RequestPlan {
         version: 1,
@@ -578,6 +675,7 @@ pub fn plan_from_request(
             burn_captions,
             caption_style_id,
             music_bed_id,
+            target_duration_secs: fitted_target,
             ..RenderOptions::default()
         },
         planner_note: "deterministic native keyword planner (not a language model); \
@@ -668,7 +766,11 @@ mod tests {
             assert!(plan_from_request("a video about something nice today", &bad).is_err());
         }
         assert!(plan_from_request("hi", &RequestOverrides::default()).is_err());
-        assert!(plan_from_request("make a video please now", &RequestOverrides::default()).is_err());
+        // A plain request with no script/topic still plans, with
+        // the derivation flagged (wave 21 UI #9).
+        let plain = plan_from_request("make a video please now", &RequestOverrides::default()).unwrap();
+        assert_eq!(plain.script_source, "derived-from-request");
+        assert!(plain.warnings.iter().any(|w| w.contains("derived from your request")));
     }
 
     #[test]
@@ -688,5 +790,73 @@ mod tests {
         // Word-boundary matching: no false template hits inside words.
         assert!(!has("the newsletter arrived", "news"));
         assert!(has("the news arrived", "news"));
+    }
+
+    #[test]
+    fn requested_duration_is_fitted_not_just_warned() {
+        // Wave 21 cycle 2: "15 second" must produce a 15.0s plan
+        // with the specific title on the intro card, not a generic
+        // "Promo" narration/subtitle at whatever length the
+        // word-count estimate produced.
+        let p = plan("Make a 15 second vertical promo titled Kabul Bakery Opening, \
+                      with bright music. Script: What makes a kabul bakery opening \
+                      worth a closer look? Here is a kabul bakery opening up close. \
+                      That is a kabul bakery opening. Follow for the next one.");
+        assert_eq!(p.target_duration_secs, Some(15.0));
+        assert_eq!(p.estimated_duration_secs, 15.0);
+        assert!((p.project.total_duration_secs() - 15.0).abs() < 1e-9);
+        assert_eq!(p.render_options.target_duration_secs, Some(15.0));
+        assert_eq!(p.music_bed_id.as_deref(), Some("bright-pad"));
+        let intro = &p.project.scenes[0];
+        assert_eq!(intro.title, "Kabul Bakery Opening");
+        assert_eq!(intro.narration, "Kabul Bakery Opening");
+        assert!(p.project.scenes.iter().all(|s| s.narration != "Promo"
+            && s.narration != "Get started"));
+        // A duration mentioned only inside the script is content,
+        // not a target.
+        let content = plan("Make a promo video for our shop. Script: \
+                            Our ovens bake for 15 seconds exactly, every time.");
+        assert_eq!(content.target_duration_secs, None);
+    }
+
+    #[test]
+    fn plain_language_request_without_script_plans() {
+        // Exact wave 21 UI repro: no `script:`, no "about" clause.
+        let p = plan("Make a 20 second vertical workout video with captions");
+        assert_eq!(p.template_id, "fitness-workout");
+        assert_eq!(p.preset_id, "reels-1080");
+        assert!(p.burn_captions);
+        assert_eq!(p.target_duration_secs, Some(20.0));
+        assert_eq!(p.script_source, "derived-from-request");
+        assert!(p.warnings.iter().any(|w| w.contains("derived from your request")),
+            "{:?}", p.warnings);
+        assert!(!p.script.is_empty());
+        assert!(p.project.validate().is_ok());
+        assert!(p.project.scenes.len() >= 3);
+        // Title is the template, not the instruction sentence.
+        assert_eq!(p.project_name, "Fitness workout video");
+    }
+
+    #[test]
+    fn unicode_before_marker_does_not_panic() {
+        // 'İ' lowercases to two chars / more bytes; indices taken
+        // from a lowercased copy used to slice the original at a
+        // non-boundary and panic.
+        let p = plan("\u{130}stanbul workout video, titled Morning Moves. Script: Warm up gently today. Then stretch slowly.");
+        assert_eq!(p.script_source, "marker");
+        assert!(p.script.starts_with("Warm up"), "{}", p.script);
+        let q = plan("Make a video about \u{130}stanbul markets and old streets");
+        assert_eq!(q.script_source, "derived-from-topic");
+        assert!(q.script.contains("\u{130}stanbul"), "{}", q.script);
+    }
+
+    #[test]
+    fn oversized_request_and_overrides_refuse() {
+        let huge = format!("Make a workout video. Script: {}", "word ".repeat(30_000));
+        assert!(plan_from_request(&huge, &RequestOverrides::default()).is_err());
+        let bad_lang = RequestOverrides {
+            language: Some("en\r\nInjected".into()), ..Default::default()
+        };
+        assert!(plan_from_request("a video about something nice today", &bad_lang).is_err());
     }
 }

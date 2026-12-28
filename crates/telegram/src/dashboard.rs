@@ -15,7 +15,7 @@ use crate::analytics::Analytics;
 use crate::automation::ReviewQueueStats;
 use crate::bot_api::WebhookInfo;
 use crate::ingestion::IngestHealth;
-use crate::model::ManagedChat;
+use crate::model::{redact_token_like, ManagedChat};
 use crate::readiness::ReadinessReport;
 use crate::reporting::{CaseStatus, ReportCase};
 use crate::schedule::{OccurrenceStatus, Schedule};
@@ -66,8 +66,11 @@ pub fn dashboard_snapshot(inputs: &DashboardInputs) -> Value {
             let snapshot = inputs.analytics.map(|a| a.snapshot(chat.chat_id));
             json!({
                 "chatId": chat.chat_id,
-                "title": chat.title,
-                "username": chat.username,
+                // A chat title/username is attacker-controlled data:
+                // a token pasted into it must never reach the
+                // dashboard JSON or HTML.
+                "title": redact_token_like(&chat.title),
+                "username": chat.username.as_deref().map(redact_token_like),
                 "type": chat_type_label(chat),
                 "memberCount": chat.member_count,
                 "automationEnabled": chat.automation_enabled,
@@ -139,14 +142,14 @@ pub fn dashboard_snapshot(inputs: &DashboardInputs) -> Value {
         "readiness": inputs.readiness.map(|r| json!({
             "verdict": r.verdict.as_str(),
             "mock": r.mock,
-            "botUsername": r.bot_username,
+            "botUsername": r.bot_username.as_deref().map(redact_token_like),
             "pendingScamReviews": r.pending_scam_reviews,
             "pendingAutomationReviews": r.pending_automation_reviews,
             "pendingJoinRequests": r.pending_join_requests,
             "checks": r.checks.iter().map(|c| json!({
-                "id": c.id, "label": c.label,
-                "status": c.status.as_str(), "detail": c.detail,
-                "nextStep": c.next_step,
+                "id": redact_token_like(&c.id), "label": redact_token_like(&c.label),
+                "status": c.status.as_str(), "detail": redact_token_like(&c.detail),
+                "nextStep": c.next_step.as_deref().map(redact_token_like),
             })).collect::<Vec<_>>(),
         })),
         // Wave 20 sections: webhook health, schedule, reporting.
@@ -196,7 +199,8 @@ pub fn dashboard_snapshot(inputs: &DashboardInputs) -> Value {
         }),
         "totals": {
             "chats": inputs.chats.len(),
-            "members": inputs.chats.iter().map(|c| c.member_count).sum::<i64>(),
+            "members": inputs.chats.iter()
+                .fold(0i64, |acc, c| acc.saturating_add(c.member_count.max(0))),
             "automationOn": inputs.chats.iter().filter(|c| c.automation_enabled).count(),
             "dryRun": inputs.chats.iter().filter(|c| c.dry_run).count(),
             "channels": inputs.chats.iter()
@@ -799,6 +803,37 @@ mod tests {
         assert!(html.contains("Human review queue"));
         assert!(html.contains("Mock data"));
         assert!(!html.contains("<script>alert"), "title must be escaped");
+    }
+
+    #[test]
+    fn dashboard_redacts_token_shaped_title_and_bounds_totals() {
+        use crate::model::{BotPermissions, ChatType};
+        let chats = vec![ManagedChat {
+            chat_id: -1,
+            chat_type: ChatType::Supergroup,
+            title: "leak 123456789:AAEexampleTokenValue_1234567890abc".into(),
+            username: None,
+            member_count: i64::MAX,
+            permissions: BotPermissions::default(),
+            automation_enabled: false,
+            dry_run: true,
+            registered_at: 1,
+        }, ManagedChat {
+            chat_id: -2,
+            chat_type: ChatType::Supergroup,
+            title: "second".into(),
+            username: None,
+            member_count: i64::MAX,
+            permissions: BotPermissions::default(),
+            automation_enabled: false,
+            dry_run: true,
+            registered_at: 1,
+        }];
+        let inputs = DashboardInputs { chats: &chats, now_unix: 1_700_000_000, ..Default::default() };
+        let snapshot = dashboard_snapshot(&inputs);
+        assert!(!snapshot.to_string().contains("AAEexample"));
+        assert!(!render_dashboard_html(&inputs).contains("AAEexample"));
+        assert_eq!(snapshot["totals"]["members"], json!(i64::MAX));
     }
 
     #[test]

@@ -136,6 +136,8 @@ fn schemas_validate_required_types_and_unknown_fields() {
     let scripter = specialist(SpecialistId::Scripter);
     let good = payload(&[
         ("script", serde_json::json!("script.md")),
+        // Wave 21: a complete title is a required scripter output.
+        ("title", serde_json::json!("Kabul Bakery Opening")),
         ("scenes", serde_json::json!(["hook", "body", "close"])),
         ("summary", serde_json::json!("three scenes")),
     ]);
@@ -420,6 +422,7 @@ fn team_timeline_orders_levels_handoffs_and_monitor() {
         SpecialistId::Scripter,
         &payload(&[
             ("script", serde_json::json!("script.md")),
+            ("title", serde_json::json!("Solar Pumps")),
             ("scenes", serde_json::json!(["hook"])),
             ("summary", serde_json::json!("one scene")),
         ]),

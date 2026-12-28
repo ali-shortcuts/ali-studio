@@ -448,6 +448,26 @@ fn project_output_path(project_file: &str, suffix: &str, ext: &str) -> PathBuf {
 /// one-liners from mcp-tools.json; inputSchemas are the same required
 /// fields and key options, restated (the full draft is the source).
 pub fn tools_list() -> Value {
+    // The catalogue literal below is ~2,000 lines / 179 tools; in
+    // debug builds its single stack frame exceeds the Windows
+    // main-thread stack (~1 MB) and overflowed `media-tools` and
+    // doctor on Windows CI. Build it once, on a thread with an
+    // explicit large stack, and clone the cached value after.
+    static CACHE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            std::thread::Builder::new()
+                .name("tools-list-build".into())
+                .stack_size(64 * 1024 * 1024)
+                .spawn(build_tools_list)
+                .expect("spawn tools-list builder")
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))
+        })
+        .clone()
+}
+
+fn build_tools_list() -> Value {
     let tool = |name: &str, description: &str, schema: Value| {
         json!({
             "name": tool_wire_name(name),
@@ -2718,6 +2738,9 @@ async fn dispatch(
                     preset,
                     fit: arg_str(args, "fit").unwrap_or("pad").to_string(),
                     allow_long: arg_bool(args, "allow_long", false),
+                    // Schema default false: an existing output is
+                    // refused, never silently replaced (wave 21 B8).
+                    overwrite: arg_bool(args, "overwrite", false),
                     timeout_secs: timeout_secs(args, 300),
                     ffmpeg_skill_dir: ffmpeg_skill_dir(),
                 })

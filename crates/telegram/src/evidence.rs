@@ -48,10 +48,26 @@ pub enum TargetType { Username, Link, Chat, User, Bot, Channel }
 /// and leading @, lowercase. No private data is derived or scraped.
 pub fn normalize_target(raw: &str) -> String {
     let mut t = raw.trim().to_lowercase();
-    for prefix in ["https://t.me/", "http://t.me/", "t.me/"] {
+    for prefix in [
+        "https://t.me/", "http://t.me/", "https://telegram.me/",
+        "http://telegram.me/", "https://www.t.me/", "t.me/", "telegram.me/",
+    ] {
         if let Some(rest) = t.strip_prefix(prefix) { t = rest.to_string(); break; }
     }
+    // Query/fragment are not part of the target identity.
+    if let Some(i) = t.find(['?', '#']) { t.truncate(i); }
     t.trim_start_matches('@').trim_end_matches('/').to_string()
+}
+
+/// True only for a real `https://t.me/...` permalink (exact host),
+/// not any string that merely contains `t.me/`.
+fn is_t_me_permalink(link: &str) -> bool {
+    link.strip_prefix("https://t.me/")
+        .map(|rest| {
+            !rest.is_empty()
+                && !rest.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        })
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -95,6 +111,17 @@ impl MessageRef {
         if timestamp_unix <= 0 {
             return Err(EvidenceError::InvalidTimestamp(timestamp_unix));
         }
+        if chat_id == 0 || message_id <= 0 || sender_id.map(|id| id <= 0).unwrap_or(false) {
+            return Err(EvidenceError::InvalidTimestamp(timestamp_unix));
+        }
+        if sender_username.as_deref().map(|u| u.chars().count() > 64).unwrap_or(false) {
+            return Err(EvidenceError::TextTooLong);
+        }
+        if let Some(link) = &permalink {
+            if !is_t_me_permalink(link) {
+                return Err(EvidenceError::HashMismatch);
+            }
+        }
         if text.chars().count() > MAX_TEXT_CHARS {
             return Err(EvidenceError::TextTooLong);
         }
@@ -119,16 +146,6 @@ impl MessageRef {
         (self.chat_id, self.message_id)
     }
 
-    fn canonical_line(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}",
-            self.chat_id,
-            self.message_id,
-            self.sender_id.map(|v| v.to_string()).unwrap_or_default(),
-            self.timestamp_unix,
-            self.text_hash
-        )
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,8 +195,24 @@ impl EvidenceBundle {
         if items.len() > MAX_ITEMS {
             return Err(EvidenceError::TooManyItems(items.len()));
         }
-        // Canonical order + dedup identical message references.
+        if case_id.chars().count() > 128
+            || title.chars().count() > 500
+            || description.chars().count() > 10_000
+            || target_value.chars().count() > 512
+            || exact_category.as_deref().map(|c| c.chars().count() > 200).unwrap_or(false)
+        {
+            return Err(EvidenceError::TextTooLong);
+        }
+        // Canonical order + dedup identical message references. The
+        // same message with different text is a conflict, never a
+        // silent drop (merge() already refuses it; construction must
+        // not be the weaker path).
         items.sort_by_key(|i| i.key());
+        for pair in items.windows(2) {
+            if pair[0].key() == pair[1].key() && pair[0].text_hash != pair[1].text_hash {
+                return Err(EvidenceError::DuplicateItem(pair[0].chat_id, pair[0].message_id));
+            }
+        }
         items.dedup_by_key(|i| i.key());
         let mut bundle = Self {
             schema_version: SCHEMA_VERSION,
@@ -200,10 +233,43 @@ impl EvidenceBundle {
     }
 
     fn compute_hash(&self) -> String {
-        let mut material = format!("v{}|{}|{:?}\n", self.schema_version, self.case_id, self.category);
-        let mut lines: Vec<String> = self.items.iter().map(|i| i.canonical_line()).collect();
-        lines.sort();
-        material.push_str(&lines.join("\n"));
+        // Cover every bundle and item field, length-prefixed so field
+        // boundaries cannot be smuggled. (The previous hash covered
+        // only case/category/item lines: a bundle could be retargeted
+        // at a different person, or its description rewritten, and
+        // still "verify".) Note: bundles hashed by older builds fail
+        // verification under this material and must be re-created.
+        fn field(material: &mut String, value: &str) {
+            material.push_str(&value.len().to_string());
+            material.push(':');
+            material.push_str(value);
+            material.push('\n');
+        }
+        let mut material = String::new();
+        field(&mut material, &format!("v{}", self.schema_version));
+        field(&mut material, &self.case_id);
+        field(&mut material, &format!("{:?}", self.category));
+        field(&mut material, &self.created_unix.to_string());
+        field(&mut material, &self.reporter_note);
+        field(&mut material, &format!("{:?}", self.target_type));
+        field(&mut material, &self.target_value);
+        field(&mut material, &self.title);
+        field(&mut material, &self.description);
+        field(&mut material, self.exact_category.as_deref().unwrap_or(""));
+        let mut items: Vec<&MessageRef> = self.items.iter().collect();
+        items.sort_by_key(|i| i.key());
+        for i in items {
+            field(&mut material, &i.chat_id.to_string());
+            field(&mut material, &i.message_id.to_string());
+            field(&mut material, &i.sender_id.map(|v| v.to_string()).unwrap_or_default());
+            field(&mut material, i.sender_username.as_deref().unwrap_or(""));
+            field(&mut material, &i.timestamp_unix.to_string());
+            field(&mut material, &i.text);
+            field(&mut material, &i.text_hash);
+            field(&mut material, i.permalink.as_deref().unwrap_or(""));
+            field(&mut material, &format!("{:?}", i.kind));
+            field(&mut material, &i.observed_at_unix.map(|v| v.to_string()).unwrap_or_default());
+        }
         sha256_hex(material.as_bytes())
     }
 
@@ -218,6 +284,52 @@ impl EvidenceBundle {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Wave-21 readiness wording: a description is the reporter's
+    /// account, not evidence. A bundle with zero items is a draft
+    /// that is not ready to submit, however detailed the
+    /// description — the wording says exactly what to add next.
+    pub fn readiness_en(&self) -> String {
+        let completeness = self.completeness();
+        if self.items.is_empty() {
+            return "Draft only: 0 evidence items. The description is your \
+                    account, not evidence, so this case is not ready to \
+                    submit. Add at least one referenced message (chat id + \
+                    message id, quote or t.me permalink) before submitting \
+                    through Telegram's official flow."
+                .to_string();
+        }
+        if completeness.ready_to_submit {
+            format!(
+                "Ready to submit through Telegram's official flow: {} evidence \
+                 item(s), completeness {}%. Telegram decides the outcome; \
+                 no ban is guaranteed.",
+                self.items.len(),
+                completeness.score_pct
+            )
+        } else {
+            format!(
+                "Not ready yet: {} evidence item(s), completeness {}%. \
+                 Missing: {}",
+                self.items.len(),
+                completeness.score_pct,
+                completeness.missing_en.join(" ")
+            )
+        }
+    }
+
+    /// Machine-readable evidence summary for case listings, so
+    /// `evidence_items: 0` always travels with its meaning.
+    pub fn evidence_summary(&self) -> serde_json::Value {
+        let completeness = self.completeness();
+        serde_json::json!({
+            "evidence_items": self.items.len(),
+            "ready_to_submit": completeness.ready_to_submit,
+            "completeness_pct": completeness.score_pct,
+            "missing_en": completeness.missing_en,
+            "readiness_en": self.readiness_en(),
+        })
     }
 
     /// Fingerprint for duplicate-case detection: same category + same set
@@ -240,29 +352,84 @@ impl EvidenceBundle {
     /// official abuse channels. Guidance is explicit: Telegram decides,
     /// no ban is guaranteed, never mass/fake-report.
     pub fn export_markdown(&self) -> String {
+        // Every reporter/evidence field is data: flatten line breaks
+        // and escape HTML/Markdown structure so a crafted title or
+        // quote cannot forge sections (e.g. a second, fake
+        // "Submission guidance") or inject markup into a renderer.
+        fn esc(text: &str) -> String {
+            let mut out = String::with_capacity(text.len());
+            for c in text.chars() {
+                match c {
+                    '\n' | '\r' => out.push(' '),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '&' => out.push_str("&amp;"),
+                    '#' | '`' | '[' | ']' | '(' | ')' | '|' => {
+                        out.push('\\');
+                        out.push(c);
+                    }
+                    _ => out.push(c),
+                }
+            }
+            out
+        }
         let mut out = format!(
             "# Telegram report evidence\n\n- Case: {}\n- Category: {:?}{}\n- Target: {:?} {}\n- Title: {}\n- Bundle hash (SHA-256): {}\n\n## Description\n{}\n\n## Reporter note\n{}\n\n## Evidence\n",
-            self.case_id, self.category,
-            self.exact_category.as_deref().map(|c| format!(" ({c})")).unwrap_or_default(),
-            self.target_type, self.target_value, self.title, self.bundle_hash,
-            self.description, self.reporter_note);
+            esc(&self.case_id), self.category,
+            self.exact_category.as_deref().map(|c| format!(" ({})", esc(c))).unwrap_or_default(),
+            self.target_type, esc(&self.target_value), esc(&self.title), esc(&self.bundle_hash),
+            esc(&self.description), esc(&self.reporter_note));
+        if self.items.is_empty() {
+            out.push_str(
+                "> Draft only: 0 evidence items. The description above is \
+                 not evidence; add at least one referenced message before \
+                 submitting.\n\n",
+            );
+        }
         for i in &self.items {
             out.push_str(&format!(
                 "- [{:?}] chat {} message {} at {} hash {}{}\n  > {}\n",
-                i.kind, i.chat_id, i.message_id, i.timestamp_unix, i.text_hash,
-                i.permalink.as_deref().map(|l| format!(" link {l}")).unwrap_or_default(),
-                i.text.replace('\n', " ")));
+                i.kind, i.chat_id, i.message_id, i.timestamp_unix, esc(&i.text_hash),
+                i.permalink.as_deref().map(|l| format!(" link {}", esc(l))).unwrap_or_default(),
+                esc(&i.text)));
         }
         out.push_str("\n## Submission guidance\nSubmit once, truthfully, through Telegram's official in-app Report flow or official abuse channels. Telegram decides the outcome; no ban is guaranteed. Never mass-report or submit fake/duplicate reports.\n");
         out
     }
 
     pub fn import_json(json: &str) -> Result<Self, EvidenceError> {
-        let bundle: Self =
+        if json.len() > 4 * 1024 * 1024 {
+            return Err(EvidenceError::TextTooLong);
+        }
+        let mut bundle: Self =
             serde_json::from_str(json).map_err(|e| EvidenceError::Export(e.to_string()))?;
         if bundle.schema_version != SCHEMA_VERSION {
             return Err(EvidenceError::UnsupportedSchema(bundle.schema_version));
         }
+        if bundle.created_unix <= 0 {
+            return Err(EvidenceError::InvalidTimestamp(bundle.created_unix));
+        }
+        // Title/description/note/target sit outside the bundle hash,
+        // so hash verification alone cannot stop a crafted import
+        // smuggling a bot token into storage and later exports.
+        // Reject token-shaped text in every string field, exactly as
+        // the constructor redacts it on the way in.
+        let token_free = |s: &str| redact_tokens(s) == s;
+        if !token_free(&bundle.case_id)
+            || !token_free(&bundle.reporter_note)
+            || !token_free(&bundle.target_value)
+            || !token_free(&bundle.title)
+            || !token_free(&bundle.description)
+            || bundle.exact_category.as_deref().map(token_free) == Some(false)
+            || bundle.items.iter().any(|i| {
+                !token_free(&i.text)
+                    || i.sender_username.as_deref().map(token_free) == Some(false)
+                    || i.permalink.as_deref().map(token_free) == Some(false)
+            })
+        {
+            return Err(EvidenceError::HashMismatch);
+        }
+        bundle.target_value = normalize_target(&bundle.target_value);
         // Wave 13: import must not bypass the constructor's caps —
         // a crafted bundle cannot smuggle oversized or duplicate
         // evidence past storage limits.
@@ -275,6 +442,14 @@ impl EvidenceBundle {
         if bundle.reporter_note.chars().count() > MAX_NOTE_CHARS {
             return Err(EvidenceError::NoteTooLong);
         }
+        if bundle.case_id.chars().count() > 128
+            || bundle.title.chars().count() > 500
+            || bundle.description.chars().count() > 10_000
+            || bundle.target_value.chars().count() > 512
+            || bundle.exact_category.as_deref().map(|c| c.chars().count() > 200).unwrap_or(false)
+        {
+            return Err(EvidenceError::TextTooLong);
+        }
         let mut keys = std::collections::HashSet::new();
         for item in &bundle.items {
             if item.text.chars().count() > MAX_TEXT_CHARS {
@@ -282,6 +457,15 @@ impl EvidenceBundle {
             }
             if item.timestamp_unix <= 0 {
                 return Err(EvidenceError::InvalidTimestamp(item.timestamp_unix));
+            }
+            if item.chat_id == 0
+                || item.message_id <= 0
+                || item.sender_id.map(|id| id <= 0).unwrap_or(false)
+                || item.sender_username.as_deref().map(|u| u.chars().count() > 64).unwrap_or(false)
+                || item.permalink.as_deref().map(|l| !is_t_me_permalink(l)).unwrap_or(false)
+                || item.observed_at_unix.map(|t| t <= 0).unwrap_or(false)
+            {
+                return Err(EvidenceError::HashMismatch);
             }
             if !keys.insert(item.key()) {
                 return Err(EvidenceError::DuplicateItem(item.chat_id, item.message_id));
@@ -321,7 +505,7 @@ impl EvidenceBundle {
               "Category Other must name the exact genuine category.");
         let located = self.items.iter().any(|i| {
             (i.chat_id != 0 && i.message_id > 0)
-                || i.permalink.as_deref().map(|l| l.contains("t.me/")).unwrap_or(false)
+                || i.permalink.as_deref().map(is_t_me_permalink).unwrap_or(false)
         });
         check("message_located", true, located,
               "At least one item needs real chat/message ids or a t.me permalink.");
@@ -343,7 +527,7 @@ impl EvidenceBundle {
               "Description of what happened (20+ characters).");
         check("reporter_note", false, !self.reporter_note.trim().is_empty(),
               "Reporter's own note: what was asked, when, any loss.");
-        let times_ok = self.items.iter().all(|i| i.timestamp_unix <= self.created_unix + 86_400);
+        let times_ok = self.items.iter().all(|i| i.timestamp_unix <= self.created_unix.saturating_add(86_400));
         check("timestamps_plausible", false, times_ok,
               "Evidence timestamps should not be after the case was created.");
         match self.category {
@@ -382,7 +566,16 @@ impl EvidenceBundle {
     /// message is rejected rather than silently overwritten, and the
     /// merged bundle is rehashed. Different target/category refuses.
     pub fn merge(&self, other: &EvidenceBundle) -> Result<EvidenceBundle, EvidenceError> {
-        if self.target_value != other.target_value || self.category != other.category {
+        // Never rehash tampered evidence into a clean bundle, and
+        // never merge across target types (same string, different
+        // person/chat/channel).
+        if !self.verify() || !other.verify() {
+            return Err(EvidenceError::HashMismatch);
+        }
+        if self.target_value != other.target_value
+            || self.target_type != other.target_type
+            || self.category != other.category
+        {
             return Err(EvidenceError::MergeMismatch);
         }
         let mut items = self.items.clone();
@@ -429,14 +622,14 @@ impl EvidenceBundle {
             if redact_tokens(&item.text) != item.text {
                 findings.push("item text still contains a token-shaped string".to_string());
             }
-            if item.timestamp_unix > self.created_unix + 86_400 {
+            if item.timestamp_unix > self.created_unix.saturating_add(86_400) {
                 findings.push(format!(
                     "item {}:{} is timestamped after case creation",
                     item.chat_id, item.message_id
                 ));
             }
             if let Some(link) = &item.permalink {
-                if !link.starts_with("https://t.me/") {
+                if !is_t_me_permalink(link) {
                     findings.push(format!("permalink is not an https://t.me/ link: {link}"));
                 }
             }
@@ -474,6 +667,8 @@ pub enum EvidenceError {
     HashMismatch,
     DuplicateItem(i64, i64),
     MergeMismatch,
+    /// A report draft was requested from a flag a human has not confirmed.
+    NotConfirmed,
     Export(String),
 }
 
@@ -487,29 +682,33 @@ impl std::error::Error for EvidenceError {}
 /// Redact bot-token-shaped substrings (`<digits>:<35 url-safe chars>`)
 /// so a token pasted into a message or note can never reach storage/logs.
 pub fn redact_tokens(s: &str) -> String {
+    // Single left-to-right scan (the previous version rescanned the
+    // digit run from every position: quadratic on long digit strings).
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < bytes.len() {
-        // Try to match token shape starting at i.
-        let mut j = i;
-        while j < bytes.len() && bytes[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > i && j - i >= 5 && j < bytes.len() && bytes[j] == b':' {
-            let mut k = j + 1;
-            while k < bytes.len()
-                && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'-')
-            {
-                k += 1;
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
             }
-            if k - (j + 1) >= 20 {
-                out.push_str("[REDACTED-TOKEN]");
-                i = k;
-                continue;
+            if i - start >= 5 && i < bytes.len() && bytes[i] == b':' {
+                let mut j = i + 1;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+                {
+                    j += 1;
+                }
+                if j - (i + 1) >= 20 {
+                    out.push_str("[REDACTED-TOKEN]");
+                    i = j;
+                    continue;
+                }
             }
+            out.push_str(&s[start..i]);
+            continue;
         }
-        // Copy one UTF-8 char verbatim (fa/ps text preserved).
         let ch_len = utf8_len(bytes[i]);
         out.push_str(&s[i..i + ch_len]);
         i += ch_len;
@@ -617,10 +816,16 @@ mod tests {
             1_760_000_100,
             "سود تضمینی خواست", // Persian data preserved
             TargetType::Username, "https://t.me/Suspect", "Guaranteed-profit scam", "Asked for money", None,
-            vec![item(-100, 7, "send money"), item(-100, 7, "dup"), item(-100, 8, "now")],
+            vec![item(-100, 7, "send money"), item(-100, 7, "send money"), item(-100, 8, "now")],
         )
         .unwrap();
         assert_eq!(b.items.len(), 2, "duplicate refs deduped");
+        // Same message, different text is a conflict, not a dedup.
+        assert!(EvidenceBundle::new(
+            "case-2", ReportCategory::ScamFraud, 1_760_000_100, "note",
+            TargetType::Username, "@suspect", "t", "d", None,
+            vec![item(-100, 7, "send money"), item(-100, 7, "different")],
+        ).is_err());
         assert!(b.verify());
         let json = b.export_json().unwrap();
         assert!(json.contains("سود تضمینی"));
@@ -638,6 +843,35 @@ mod tests {
         assert!(MessageRef::new(-1, 1, None, None, 0, "x", None).is_err());
         assert!(EvidenceBundle::new(" ", ReportCategory::Other, 1, "", TargetType::User, "x", "t", "d", Some("other-genuine".into()), vec![]).is_err());
     }
+    #[test]
+    fn import_rejects_token_shaped_fields_and_bad_created() {
+        let b = EvidenceBundle::new(
+            "case-1", ReportCategory::ScamFraud, 1_760_000_100, "note",
+            TargetType::Username, "@suspect", "title here", "description here", None,
+            vec![item(-100, 7, "send money")],
+        )
+        .unwrap();
+        // Description/title are outside the bundle hash, so a crafted
+        // import could otherwise smuggle a bot token into storage.
+        let fake = "123456789:AAEabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut value: serde_json::Value =
+            serde_json::from_str(&b.export_json().unwrap()).unwrap();
+        value["description"] = serde_json::json!(format!("leak {fake}"));
+        assert!(EvidenceBundle::import_json(&value.to_string()).is_err());
+        let mut value: serde_json::Value =
+            serde_json::from_str(&b.export_json().unwrap()).unwrap();
+        value["created_unix"] = serde_json::json!(-5);
+        assert!(EvidenceBundle::import_json(&value.to_string()).is_err());
+        // Import normalizes the target like the constructor does.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&b.export_json().unwrap()).unwrap();
+        value["target_value"] = serde_json::json!("https://t.me/Suspect/");
+        assert_eq!(
+            EvidenceBundle::import_json(&value.to_string()).unwrap().target_value,
+            "suspect"
+        );
+    }
+
     #[test]
     fn wave13_completeness_merge_and_strict_import() {
         let weak = EvidenceBundle::new(

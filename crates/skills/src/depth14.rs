@@ -78,6 +78,43 @@ fn args<'a>(input: &'a Value) -> Result<&'a Map<String, Value>, SkillError> {
 fn a_str<'a>(a: &'a Map<String, Value>, field: &str, default: &'a str) -> &'a str {
     a.get(field).and_then(Value::as_str).unwrap_or(default)
 }
+
+/// Parse a note name (`C4`, `F#3`, `C-1`) to a MIDI number.
+///
+/// The octave is the trailing signed integer, so negative (`C-1`
+/// = MIDI 0) and two-digit octaves parse too. Splitting at
+/// `len - 1` bytes instead panicked inside multibyte chars
+/// (`é`, `Cé`) and rejected those valid names. The octave is
+/// bounded before any arithmetic so huge digit strings are a
+/// clean `invalid_input`, never an overflow.
+fn note_to_midi(name: &str) -> Result<i64, SkillError> {
+    const NAMES: &[&str] = &["C", "C#", "D", "D#", "E", "F",
+        "F#", "G", "G#", "A", "A#", "B"];
+    let name = name.trim();
+    let digits_start = name
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_digit())
+        .last()
+        .map(|(i, _)| i)
+        .ok_or_else(|| SkillError::invalid_input("note must end with octave digit"))?;
+    let (pitch, octave) = if digits_start > 0 && name[..digits_start].ends_with('-') {
+        (&name[..digits_start - 1], &name[digits_start - 1..])
+    } else {
+        (&name[..digits_start], &name[digits_start..])
+    };
+    let octave: i64 = octave
+        .parse()
+        .map_err(|_| SkillError::invalid_input("note must end with octave digit"))?;
+    if !(-2..=10).contains(&octave) {
+        return Err(SkillError::invalid_input("note octave out of range"));
+    }
+    let index = NAMES
+        .iter()
+        .position(|n| *n == pitch.to_uppercase())
+        .ok_or_else(|| SkillError::invalid_input("unknown note name"))? as i64;
+    Ok((octave + 1) * 12 + index)
+}
 fn a_f64(a: &Map<String, Value>, field: &str, default: f64) -> f64 {
     a.get(field).and_then(Value::as_f64).unwrap_or(default)
 }
@@ -1941,17 +1978,71 @@ pub fn depth14_skills() -> Vec<Arc<dyn Skill>> {
             }
             let insensitive = input.get("case_insensitive").and_then(Value::as_bool).unwrap_or(false);
             let overlapping = input.get("overlapping").and_then(Value::as_bool).unwrap_or(false);
-            let (hay, ndl) = if insensitive {
-                (text.to_lowercase(), needle.to_lowercase())
+            // Positions are byte offsets into the *original* text.
+            // Lowercasing can change byte length (e.g. U+0130
+            // expands, U+212A shrinks), so offsets into the
+            // lowercased haystack are wrong in the original.
+            // Keep the existing match semantics (substring search
+            // in the lowercased strings) and map each match start
+            // back through per-char segments: a match starting
+            // inside one char's lowercase expansion maps to that
+            // char's start in the original.
+            let (hay, ndl, segments) = if insensitive {
+                let hay = text.to_lowercase();
+                // (lowercase byte start, original byte start) per
+                // original char. Per-char lowercase byte lengths
+                // match the whole-string form (the one contextual
+                // mapping, final sigma, is length-preserving).
+                let mut segments: Vec<(usize, usize)> = Vec::new();
+                let mut lower_at = 0;
+                for (orig_at, ch) in text.char_indices() {
+                    segments.push((lower_at, orig_at));
+                    lower_at += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                }
+                if lower_at == hay.len() {
+                    (hay, needle.to_lowercase(), segments)
+                } else {
+                    // Defensive fallback if a future Unicode
+                    // mapping breaks the length assumption: build
+                    // both sides per char so segments stay exact.
+                    let mut hay = String::new();
+                    let mut segments: Vec<(usize, usize)> = Vec::new();
+                    for (orig_at, ch) in text.char_indices() {
+                        segments.push((hay.len(), orig_at));
+                        hay.extend(ch.to_lowercase());
+                    }
+                    let ndl: String =
+                        needle.chars().flat_map(char::to_lowercase).collect();
+                    (hay, ndl, segments)
+                }
             } else {
-                (text.to_string(), needle.to_string())
+                (text.to_string(), needle.to_string(), Vec::new())
+            };
+            let original_at = |lower_at: usize| -> usize {
+                if segments.is_empty() {
+                    return lower_at;
+                }
+                match segments.binary_search_by_key(&lower_at, |(start, _)| *start) {
+                    Ok(i) => segments[i].1,
+                    // Inside a char's expansion (or past the last
+                    // segment start): that char's original start.
+                    Err(0) => 0,
+                    Err(i) => segments[i - 1].1,
+                }
             };
             let mut positions = Vec::new();
             let mut start = 0;
             while let Some(found) = hay[start..].find(&ndl) {
                 let at = start + found;
-                positions.push(at);
-                start = at + if overlapping { 1 } else { ndl.len() };
+                positions.push(original_at(at));
+                // Overlapping advance is one *char*, not one byte:
+                // `at + 1` lands inside a multibyte char and the
+                // next slice panics.
+                start = at + if overlapping {
+                    hay[at..].chars().next().map(char::len_utf8).unwrap_or(1)
+                } else {
+                    ndl.len()
+                };
                 if start > hay.len() {
                     break;
                 }
@@ -2513,17 +2604,41 @@ pub fn depth14_skills() -> Vec<Arc<dyn Skill>> {
         |input| {
             let pattern = req_str(input, "pattern")?;
             let path = req_str(input, "path")?;
-            fn glob_match(pattern: &[char], text: &[char]) -> bool {
+            // Memoized on (pattern pos, text pos): the plain
+            // recursion is exponential on many-star patterns.
+            fn glob_match(
+                pattern: &[char],
+                text: &[char],
+                memo: &mut std::collections::HashMap<(usize, usize), bool>,
+            ) -> bool {
+                let key = (pattern.len(), text.len());
+                if let Some(hit) = memo.get(&key) {
+                    return *hit;
+                }
+                let result = glob_match_inner(pattern, text, memo);
+                memo.insert(key, result);
+                result
+            }
+            fn glob_match_inner(
+                pattern: &[char],
+                text: &[char],
+                memo: &mut std::collections::HashMap<(usize, usize), bool>,
+            ) -> bool {
                 if pattern.is_empty() {
                     return text.is_empty();
                 }
+                if pattern == ['*', '*'] {
+                    // Bare ** (also the tail of `src/**`) crosses
+                    // directories and matches everything left.
+                    return true;
+                }
                 if pattern.starts_with(&['*', '*', '/']) {
                     // **/ matches zero or more path segments.
-                    if glob_match(&pattern[3..], text) {
+                    if glob_match(&pattern[3..], text, memo) {
                         return true;
                     }
                     for i in 0..text.len() {
-                        if text[i] == '/' && glob_match(&pattern[3..], &text[i + 1..]) {
+                        if text[i] == '/' && glob_match(&pattern[3..], &text[i + 1..], memo) {
                             return true;
                         }
                     }
@@ -2534,7 +2649,7 @@ pub fn depth14_skills() -> Vec<Arc<dyn Skill>> {
                         if i > 0 && text[i - 1] == '/' {
                             break;
                         }
-                        if glob_match(&pattern[1..], &text[i..]) {
+                        if glob_match(&pattern[1..], &text[i..], memo) {
                             return true;
                         }
                     }
@@ -2547,13 +2662,14 @@ pub fn depth14_skills() -> Vec<Arc<dyn Skill>> {
                     return false;
                 }
                 if pattern[0] == '?' || pattern[0] == text[0] {
-                    return glob_match(&pattern[1..], &text[1..]);
+                    return glob_match(&pattern[1..], &text[1..], memo);
                 }
                 false
             }
             let matched = glob_match(
                 &pattern.chars().collect::<Vec<_>>(),
-                &path.chars().collect::<Vec<_>>());
+                &path.chars().collect::<Vec<_>>(),
+                &mut std::collections::HashMap::new());
             Ok(json!({"result": {"matches": matched, "pattern": pattern, "path": path}}))
         }));
 
@@ -2567,13 +2683,7 @@ pub fn depth14_skills() -> Vec<Arc<dyn Skill>> {
             const NAMES: &[&str] = &["C", "C#", "D", "D#", "E", "F",
                 "F#", "G", "G#", "A", "A#", "B"];
             let midi = if let Some(name) = input.get("name").and_then(Value::as_str) {
-                let name = name.trim();
-                let (note, octave) = name.split_at(name.len().saturating_sub(1));
-                let octave: i64 = octave.parse()
-                    .map_err(|_| SkillError::invalid_input("name must end with octave digit"))?;
-                let index = NAMES.iter().position(|n| *n == note.to_uppercase())
-                    .ok_or_else(|| SkillError::invalid_input("unknown note name"))? as i64;
-                (octave + 1) * 12 + index
+                note_to_midi(name)?
             } else {
                 req_f64(input, "midi")? as i64
             };
@@ -2600,12 +2710,10 @@ pub fn depth14_skills() -> Vec<Arc<dyn Skill>> {
             for note in req_arr(input, "notes")? {
                 let name = note.as_str()
                     .ok_or_else(|| SkillError::invalid_input("notes must be strings"))?;
-                let (pitch, octave) = name.split_at(name.len().saturating_sub(1));
-                let octave: i64 = octave.parse()
-                    .map_err(|_| SkillError::invalid_input("note must end with octave digit"))?;
-                let index = NAMES.iter().position(|n| *n == pitch.to_uppercase())
-                    .ok_or_else(|| SkillError::invalid_input("unknown note name"))? as i64;
-                let midi = (octave + 1) * 12 + index + shift;
+                let midi = note_to_midi(name)?
+                    .checked_add(shift)
+                    .ok_or_else(|| SkillError::invalid_input(
+                        "transposed note out of MIDI range"))?;
                 if !(0..=127).contains(&midi) {
                     return Err(SkillError::invalid_input("transposed note out of MIDI range"));
                 }
@@ -2627,22 +2735,12 @@ pub fn depth14_skills() -> Vec<Arc<dyn Skill>> {
         result_out(), &["music", "interval", "theory"],
         json!({"from": "C4", "to": "G4"}),
         |input| {
-            const NAMES: &[&str] = &["C", "C#", "D", "D#", "E", "F",
-                "F#", "G", "G#", "A", "A#", "B"];
             const INTERVALS: &[&str] = &["unison", "minor second", "major second",
                 "minor third", "major third", "perfect fourth", "tritone",
                 "perfect fifth", "minor sixth", "major sixth", "minor seventh",
                 "major seventh", "octave"];
-            let to_midi = |name: &str| -> Result<i64, SkillError> {
-                let (pitch, octave) = name.split_at(name.len().saturating_sub(1));
-                let octave: i64 = octave.parse()
-                    .map_err(|_| SkillError::invalid_input("note must end with octave digit"))?;
-                let index = NAMES.iter().position(|n| *n == pitch.to_uppercase())
-                    .ok_or_else(|| SkillError::invalid_input("unknown note name"))? as i64;
-                Ok((octave + 1) * 12 + index)
-            };
-            let semitones = to_midi(req_str(input, "to")?)?
-                - to_midi(req_str(input, "from")?)?;
+            let semitones = note_to_midi(req_str(input, "to")?)?
+                - note_to_midi(req_str(input, "from")?)?;
             let name = if (0..=12).contains(&semitones) {
                 INTERVALS[semitones as usize].to_string()
             } else if semitones > 12 {

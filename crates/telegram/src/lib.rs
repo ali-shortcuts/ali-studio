@@ -105,13 +105,13 @@ pub mod schedule;
 
 pub use analytics::{
     Analytics, AnalyticsRollup, ChatAnalytics, ChatAttention, ChatInsights, ChatTrend,
-    DayBucket, TrendDirection,
+    DayBucket, TrendDirection, MAX_TRACKED_CHATS, MAX_TRACKED_SENDERS_PER_CHAT,
 };
-pub use antispam::{score_message, ScoreContext, SpamScore};
+pub use antispam::{normalize_scam_text, score_message, ScoreContext, SpamScore};
 pub use automation::{
     AutomationEngine, Decision, ReportCategory, ReportStatus, ReportingCenter, ReviewQueue,
     ReviewQueueStats, Rule, RuleAction, RuleExplanation, Trigger, MAX_KEYWORDS_PER_RULE,
-    MAX_RULES,
+    MAX_RULES, MAX_TRACKED_WARNING_SENDERS,
 };
 pub use bot_api::{
     validate_webhook_registration, ApiError, BackoffPolicy, BotApi, HttpTransport,
@@ -163,10 +163,44 @@ pub use ingestion::{
     IngestOutcome, IngestSource, PendingSummary,
     IngestStats, IngestStore, Ingestor, MemoryStore, MonitorSink, PendingJoinRequest,
     PollLoopOutcome, PollOutcome, UpdateKind, VecMonitorSink, WebhookReceiver, WebhookSecret,
-    MAX_WEBHOOK_BODY_BYTES, WEBHOOK_SECRET_ENV, WEBHOOK_SECRET_HEADER,
+    MAX_CONTEXT_TIMESTAMPS, MAX_JOURNAL_ENTRIES, MAX_JOURNAL_LINE_BYTES,
+    MAX_JOURNAL_LOAD_BYTES, MAX_JOURNAL_WRITE_BYTES, MAX_SENDER_CONTEXT_ENTRIES,
+    MAX_SNAPSHOT_LOAD_BYTES, MAX_SNAPSHOT_WRITE_BYTES, MAX_WEBHOOK_BODY_BYTES,
+    WEBHOOK_SECRET_ENV, WEBHOOK_SECRET_HEADER,
 };
 
 use unified_core::bug_monitor::Outcome;
+
+/// Canonical `unified telegram <subcommand>` catalogue (wave 21).
+/// The unified binary's monitor operation naming must come from
+/// here: its hand-kept list missed `health`, so a real health run
+/// was logged as `telegram_cli_unknown`.
+pub const TELEGRAM_CLI_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "doctor",
+    "chats",
+    "analytics",
+    "health",
+    "automation",
+    "reporting",
+    "scam-review",
+    "ingest",
+    "webhook",
+    "review",
+    "help",
+];
+
+/// Monitor operation name for one telegram CLI subcommand:
+/// `telegram_cli_health` for health, `telegram_cli_unknown` only
+/// for a subcommand that really is not in the catalogue. The
+/// subcommand name only — never arguments or free text.
+pub fn telegram_cli_operation_name(subcommand: &str) -> String {
+    if TELEGRAM_CLI_SUBCOMMANDS.contains(&subcommand) {
+        format!("telegram_cli_{}", subcommand.replace('-', "_"))
+    } else {
+        "telegram_cli_unknown".to_string()
+    }
+}
 
 
 // ---------------------------------------------------------------------------

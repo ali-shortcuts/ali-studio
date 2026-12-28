@@ -328,8 +328,17 @@ pub fn clean_visible_label(raw: &str) -> Option<String> {
             "current model", "selected model", "model",
         ] {
             if let Some(rest) = lower.strip_prefix(prefix) {
+                // Chrome separators are "Model: X" / "Model - X";
+                // a directly attached hyphen is part of a name
+                // ("Model-5" is a model, not "5").
+                let spaced = rest.starts_with(char::is_whitespace);
                 let rest = rest.trim_start();
-                if let Some(name) = rest.strip_prefix([':', '：', '-', '—', '|']) {
+                let separator = if spaced {
+                    rest.strip_prefix([':', '：', '-', '—', '|'])
+                } else {
+                    rest.strip_prefix([':', '：', '|'])
+                };
+                if let Some(name) = separator {
                     let name = name.trim();
                     if !name.is_empty() {
                         // Byte offset of `name` in the original:
@@ -497,7 +506,15 @@ pub fn display_name(
     } else {
         ""
     };
-    if label.to_ascii_lowercase().starts_with(&site.to_ascii_lowercase()) {
+    // The label stands alone only when it really carries the
+    // site name (boundary after it), not merely its first letters
+    // ("Arenaxyz" is not an "Arena ..." row).
+    let lower_label = label.to_ascii_lowercase();
+    let lower_site = site.to_ascii_lowercase();
+    let carries_site = lower_label.strip_prefix(&lower_site).is_some_and(|rest| {
+        rest.chars().next().is_none_or(|c| !c.is_alphanumeric())
+    });
+    if carries_site {
         format!("{label}{router_suffix}")
     } else {
         format!("{site} · {label}{router_suffix}")
@@ -508,13 +525,20 @@ pub fn display_name(
 /// duplicates removed (two rows a human cannot tell apart render
 /// once; identity-level ambiguity is the catalogue layer's job,
 /// not the display layer's). Internal codes never appear.
+///
+/// Input is capped like the discovery pass: only the first
+/// [`MAX_DISCOVERY_ROWS`] rows are processed (the iterator is
+/// not consumed past them), so a picker flood cannot make
+/// cleaning/dedup unbounded or quadratic. Rows past the cap are
+/// dropped, matching `discover_display_models` truncation
+/// semantics (rows processed, not names returned).
 pub fn display_names<'a>(
     site_id: &str,
     rows: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut keys: Vec<String> = Vec::new();
-    for (label, internal) in rows {
+    for (label, internal) in rows.into_iter().take(MAX_DISCOVERY_ROWS) {
         let name = display_name(site_id, label, internal);
         let key = display_dedup_key(&name);
         if !keys.contains(&key) {
@@ -1212,6 +1236,33 @@ mod wave11_tests {
         let report = discover_display_models("gemma", rows);
         assert_eq!(report.selectable.len(), MAX_DISCOVERY_ROWS);
         assert_eq!(report.rows_truncated, 5000 - MAX_DISCOVERY_ROWS);
+    }
+
+    #[test]
+    fn display_names_input_is_capped_like_discovery() {
+        // A picker flood must not be processed unboundedly (the
+        // dedup scan is quadratic in rows kept): only the first
+        // MAX_DISCOVERY_ROWS rows are consumed, in order.
+        let labels: Vec<String> = (0..5000).map(|i| format!("Model {i}")).collect();
+        let consumed = std::cell::Cell::new(0usize);
+        let names = display_names(
+            "gemma",
+            labels.iter().inspect(|_| consumed.set(consumed.get() + 1)).map(|label| {
+                (Some(label.as_str()), None)
+            }),
+        );
+        assert_eq!(names.len(), MAX_DISCOVERY_ROWS);
+        assert_eq!(consumed.get(), MAX_DISCOVERY_ROWS);
+        assert!(names[0].contains("Model 0"), "{}", names[0]);
+        assert!(
+            names[MAX_DISCOVERY_ROWS - 1].contains(&format!("Model {}", MAX_DISCOVERY_ROWS - 1)),
+            "{}",
+            names[MAX_DISCOVERY_ROWS - 1]
+        );
+        assert!(!names.iter().any(|n| n.contains(&format!("Model {MAX_DISCOVERY_ROWS}"))));
+        // Under the cap, behaviour is unchanged.
+        let names = display_names("gemma", [(Some("Model A"), None), (Some("Model A"), None)]);
+        assert_eq!(names.len(), 1);
     }
 }
 

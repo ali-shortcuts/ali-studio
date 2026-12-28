@@ -1306,7 +1306,15 @@ impl AnthropicToOpenAi {
     /// (+cache) tokens, `message_delta` the running output total.
     /// Merge field-wise, replacing — never adding — reported values.
     fn merge_usage(&mut self, u: &Value) {
-        let parsed = Usage::from_anthropic_json(u).unwrap_or_default();
+        // Field-wise merge input: each side may be absent in this
+        // event, so parse partial parts (presence is checked
+        // below before any field is applied).
+        let parsed = Usage::from_anthropic_parts(
+            u["input_tokens"].as_u64().unwrap_or(0) as usize,
+            u["output_tokens"].as_u64().unwrap_or(0) as usize,
+            u["cache_read_input_tokens"].as_u64().unwrap_or(0) as usize,
+            u["cache_creation_input_tokens"].as_u64().unwrap_or(0) as usize,
+        );
         let mut usage = self.usage.unwrap_or_default();
         // prompt_tokens is the total; recompute it from whichever
         // components this event carries (a delta may report cache

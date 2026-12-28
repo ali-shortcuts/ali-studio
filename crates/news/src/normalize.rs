@@ -683,12 +683,24 @@ pub fn parse_search_query(raw: &str) -> SearchQuery {
                     query.source = Some(search_fold(value));
                     true
                 }
-                "lang" | "language" => {
-                    query.language = Some(value.to_ascii_lowercase());
-                    true
-                }
+                "lang" | "language" => match normalize_language_tag(value) {
+                    // lang:dari / lang:en-US mean fa / en; an
+                    // unknown tag stays a plain token instead of
+                    // silently matching nothing.
+                    Some(lang) => {
+                        query.language = Some(lang.to_string());
+                        true
+                    }
+                    None => false,
+                },
                 "category" | "cat" => {
-                    query.category = Some(value.to_ascii_lowercase());
+                    // Public aliases: category:tenders is the
+                    // stored tender category, category:job is jobs.
+                    query.category = Some(match value.to_ascii_lowercase().as_str() {
+                        "tenders" => "tender".to_string(),
+                        "job" => "jobs".to_string(),
+                        other => other.to_string(),
+                    });
                     true
                 }
                 "province" => {
@@ -849,6 +861,22 @@ fn pashto_only_words() -> &'static [&'static str] {
 /// Deterministic script analysis: Pashto letters/words -> `ps`, other
 /// Arabic-script text -> `fa`, Latin text -> `en`; the feed-declared
 /// language wins over the fa/en guess but not over a Pashto signal.
+/// Normalize a user/client language tag to the contract codes
+/// `fa` | `ps` | `en`: case and region are ignored (`EN`, `en-US`,
+/// `fa_AF`, `prs`, `pus` all map), anything else is `None` so the
+/// caller can refuse it instead of silently storing a language no
+/// article will ever match.
+pub fn normalize_language_tag(raw: &str) -> Option<&'static str> {
+    let primary = raw.trim().to_ascii_lowercase();
+    let primary = primary.split(['-', '_']).next().unwrap_or("");
+    match primary {
+        "fa" | "prs" | "per" | "dari" => Some("fa"),
+        "ps" | "pus" | "pashto" => Some("ps"),
+        "en" | "eng" => Some("en"),
+        _ => None,
+    }
+}
+
 pub fn detect_language(feed_language: &str, title: &str, summary: &str) -> String {
     let text = fold_script(&format!("{title} {summary}"));
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -950,6 +978,8 @@ fn month_number(name: &str) -> Option<u32> {
 }
 
 fn tz_offset_minutes(tok: &str) -> Option<i64> {
+    // RFC 822 comment form "(GMT)" appears in real feeds.
+    let tok = tok.trim_matches(|c| c == '(' || c == ')');
     match tok {
         "GMT" | "UTC" | "UT" | "Z" => Some(0),
         "EST" => Some(-300), "EDT" => Some(-240),
@@ -962,22 +992,39 @@ fn tz_offset_minutes(tok: &str) -> Option<i64> {
         "GST" => Some(240), "NPT" => Some(345),
         _ => {
             let bytes = tok.as_bytes();
-            if bytes.len() == 5 && (bytes[0] == b'+' || bytes[0] == b'-') {
+            // Digit fields must be ASCII digits (also keeps the
+            // fixed-offset slices on char boundaries) and hh:mm must
+            // be a real offset, not e.g. +04:99 silently shifting.
+            let digits = |range: std::ops::Range<usize>| {
+                bytes.get(range).is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+            };
+            if bytes.len() == 5 && (bytes[0] == b'+' || bytes[0] == b'-') && digits(1..5) {
                 let hh: i64 = tok[1..3].parse().ok()?;
                 let mm: i64 = tok[3..5].parse().ok()?;
+                if hh > 14 || mm > 59 {
+                    return None;
+                }
                 let total = hh * 60 + mm;
                 Some(if bytes[0] == b'-' { -total } else { total })
-            } else if bytes.len() == 3 && (bytes[0] == b'+' || bytes[0] == b'-') {
+            } else if bytes.len() == 3 && (bytes[0] == b'+' || bytes[0] == b'-') && digits(1..3) {
                 let hh: i64 = tok[1..3].parse().ok()?;
                 if hh > 14 {
                     return None;
                 }
                 Some(if bytes[0] == b'-' { -hh * 60 } else { hh * 60 })
-            } else if bytes.len() == 6 && bytes[3] == b':' {
+            } else if bytes.len() == 6
+                && (bytes[0] == b'+' || bytes[0] == b'-')
+                && bytes[3] == b':'
+                && digits(1..3)
+                && digits(4..6)
+            {
                 // +04:30 (RFC 3339 style)
                 let sign = if bytes[0] == b'-' { -1 } else { 1 };
                 let hh: i64 = tok[1..3].parse().ok()?;
                 let mm: i64 = tok[4..6].parse().ok()?;
+                if hh > 14 || mm > 59 {
+                    return None;
+                }
                 Some(sign * (hh * 60 + mm))
             } else {
                 None
@@ -997,7 +1044,8 @@ fn to_ms(y: i64, mo: u32, d: u32, hh: i64, mi: i64, ss: i64, offset_min: i64) ->
         2 => 28,
         _ => return None,
     };
-    if d == 0 || d > days_in_month || !(0..=23).contains(&hh) || !(0..=59).contains(&mi)
+    if !(0..=9999).contains(&y)
+        || d == 0 || d > days_in_month || !(0..=23).contains(&hh) || !(0..=59).contains(&mi)
         || !(0..=60).contains(&ss) || offset_min.abs() > 14 * 60
     {
         return None;
@@ -1032,7 +1080,14 @@ pub fn parse_date_ms(raw: &str) -> Option<i64> {
         return plausible(if n > 1_000_000_000_000 { n } else if n > 1_000_000_000 { n * 1000 } else { return None });
     }
     // ISO / RFC 3339: 2006-01-02[T ]15:04:05[.frac][Z|+04:30]
-    if raw.len() >= 10
+    // Every fixed-offset field must be ASCII digits before slicing:
+    // a multibyte char in a digit slot (untrusted feed date) would
+    // otherwise slice inside the char and panic.
+    let iso_digits = raw.len() >= 10
+        && raw.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        && raw.as_bytes()[5..7].iter().all(u8::is_ascii_digit)
+        && raw.as_bytes()[8..10].iter().all(u8::is_ascii_digit);
+    if iso_digits
         && (raw.as_bytes()[4] == b'-' || raw.as_bytes()[4] == b'/')
         && (raw.as_bytes()[7] == b'-' || raw.as_bytes()[7] == b'/')
     {
@@ -1076,7 +1131,12 @@ pub fn parse_date_ms(raw: &str) -> Option<i64> {
             let hh: i64 = tp.next()?.parse().ok()?;
             let mi: i64 = tp.next().unwrap_or("0").parse().ok()?;
             let ss: i64 = tp.next().unwrap_or("0").parse().ok()?;
-            let offset = toks.get(4).and_then(|t| tz_offset_minutes(t)).unwrap_or(0);
+            // A present-but-invalid zone token rejects the date
+            // instead of silently reading it as GMT (wrong instant).
+            let offset = match toks.get(4) {
+                None => 0,
+                Some(t) => tz_offset_minutes(t)?,
+            };
             return plausible(to_ms(y, mo, d, hh, mi, ss, offset)?);
         }
         // Jan 2, 2006 ...
@@ -1111,7 +1171,10 @@ pub fn parse_date_ms(raw: &str) -> Option<i64> {
             let hh: i64 = tp.next()?.parse().ok()?;
             let mi: i64 = tp.next().unwrap_or("0").parse().ok()?;
             let ss: i64 = tp.next().unwrap_or("0").parse().ok()?;
-            let offset = dashed.get(4).and_then(|t| tz_offset_minutes(t)).unwrap_or(0);
+            let offset = match dashed.get(4) {
+                None => 0,
+                Some(t) => tz_offset_minutes(t)?,
+            };
             return plausible(to_ms(y, mo, d, hh, mi, ss, offset)?);
         }
     }
@@ -1216,6 +1279,19 @@ mod tests {
         assert_eq!(format_rfc3339_ms(expect), "2026-12-21T06:30:00Z");
         assert_eq!(parse_date_ms("not a date"), None);
         assert_eq!(parse_date_ms(""), None);
+        // Untrusted feed dates: a multibyte char where the day digits
+        // belong must yield None, never a char-boundary panic.
+        assert_eq!(parse_date_ms("2026-01-aé"), None);
+        assert_eq!(parse_date_ms("2026-01-0éT06:30:00Z"), None);
+        // Timezone offsets need a real sign and valid hh:mm fields.
+        assert_eq!(parse_date_ms("Mon, 21 Dec 2026 11:00:00 x04:30"), None);
+        assert_eq!(parse_date_ms("Mon, 21 Dec 2026 11:00:00 +04:99"), None);
+        assert_eq!(parse_date_ms("Mon, 21 Dec 2026 11:00:00 +0499"), None);
+        // Parenthesised zone comment stays accepted.
+        assert_eq!(
+            parse_date_ms("Mon, 21 Dec 2026 06:30:00 (GMT)"),
+            Some(expect)
+        );
         // Implausible future is rejected (§157).
         assert_eq!(parse_date_ms("2099-01-01T00:00:00Z"), None);
     }

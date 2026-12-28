@@ -36,7 +36,7 @@
 //! (the browser is the real receiver). Production sending uses
 //! ring's ephemeral ECDH and ECDSA throughout.
 
-use crate::api::sanitize_topics;
+use crate::api::{normalize_push_topic, sanitize_topics, validate_push_topics};
 use crate::normalize::{sha256_hex, stable_id};
 use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -310,16 +310,22 @@ impl WebPushSubscription {
             return Err("subscription auth secret must be 16 bytes".into());
         }
         let language = match language {
-            Some(lang) if ["fa", "ps", "en"].contains(&lang) => Some(lang.to_string()),
-            Some(_) => return Err("unsupported language (fa|ps|en)".into()),
-            None => None,
+            Some(lang) if !lang.trim().is_empty() => Some(
+                crate::normalize::normalize_language_tag(lang)
+                    .map(str::to_string)
+                    .ok_or("unsupported language (fa|ps|en)")?,
+            ),
+            _ => None,
         };
+        // Strict topic validation: a bogus topic is refused here,
+        // not stored as a subscription that never matches.
+        let topics = validate_push_topics(topics)?;
         Ok(WebPushSubscription {
             id: stable_id("wpush", &sha256_hex(endpoint.as_bytes())),
             endpoint: endpoint.to_string(),
             p256dh: b64url_encode(&p256dh),
             auth: b64url_encode(&auth),
-            topics: sanitize_topics(topics),
+            topics,
             language,
             active: true,
             created_ms: now_ms,
@@ -387,7 +393,8 @@ impl WebPushRegistry {
 
     /// Active subscriptions following a topic (delivery audience).
     pub fn audience(&self, topic: &str) -> Vec<&WebPushSubscription> {
-        let topic = topic.trim().to_lowercase();
+        let topic = normalize_push_topic(topic)
+            .unwrap_or_else(|| topic.trim().to_ascii_lowercase());
         self.subscriptions
             .iter()
             .filter(|s| s.active && s.topics.iter().any(|t| *t == topic))
@@ -426,11 +433,14 @@ impl WebPushRegistry {
         let mut seen = HashSet::new();
         let mut subscriptions = Vec::with_capacity(rows.len());
         for row in rows {
+            // Rows persisted before topic validation may carry
+            // bogus topics: drop those, keep the subscription.
+            let legacy_topics = sanitize_topics(&row.topics);
             let mut checked = WebPushSubscription::validate(
                 &row.endpoint,
                 &row.p256dh,
                 &row.auth,
-                &row.topics,
+                &legacy_topics,
                 row.language.as_deref(),
                 row.created_ms,
             )?;
@@ -442,6 +452,59 @@ impl WebPushRegistry {
             subscriptions.push(checked);
         }
         Ok(WebPushRegistry { subscriptions })
+    }
+
+    /// Load from `path` (missing file = empty registry).
+    pub fn load_from_path(path: &std::path::Path) -> Result<WebPushRegistry, String> {
+        match crate::persist::read_locked(path)? {
+            Some(raw) => WebPushRegistry::from_json(&raw),
+            None => Ok(WebPushRegistry::new()),
+        }
+    }
+
+    /// Persist atomically under the file lock (see
+    /// [`crate::persist`]); subscription endpoints/keys are
+    /// delivery secrets, so the file should live in a private dir.
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        crate::persist::atomic_write(path, self.to_json()?.as_bytes())
+    }
+
+    /// Subscribe and persist as one locked transaction
+    /// (load-modify-save under the inter-process lock), so
+    /// concurrent subscribes cannot lose each other.
+    pub fn subscribe_persisted(
+        &mut self,
+        path: &std::path::Path,
+        sub: WebPushSubscription,
+    ) -> Result<Value, String> {
+        let _lock = crate::persist::FileLock::acquire(path)?;
+        let mut registry = match crate::persist::read_unlocked(path)? {
+            Some(raw) => WebPushRegistry::from_json(&raw)?,
+            None => WebPushRegistry::new(),
+        };
+        let view = registry.subscribe(sub)?;
+        crate::persist::atomic_write_locked(path, registry.to_json()?.as_bytes())?;
+        *self = registry;
+        Ok(view)
+    }
+
+    /// Unsubscribe and persist as one locked transaction.
+    pub fn unsubscribe_persisted(
+        &mut self,
+        path: &std::path::Path,
+        subscription_id: &str,
+    ) -> Result<bool, String> {
+        let _lock = crate::persist::FileLock::acquire(path)?;
+        let mut registry = match crate::persist::read_unlocked(path)? {
+            Some(raw) => WebPushRegistry::from_json(&raw)?,
+            None => WebPushRegistry::new(),
+        };
+        let removed = registry.unsubscribe(subscription_id);
+        if removed {
+            crate::persist::atomic_write_locked(path, registry.to_json()?.as_bytes())?;
+        }
+        *self = registry;
+        Ok(removed)
     }
 }
 
@@ -879,11 +942,16 @@ impl<T: WebPushTransport> WebPushDelivery<T> {
         article_id: &str,
         now_unix: i64,
     ) -> (Vec<WebPushOutcome>, Vec<String>) {
-        let payload = notification_payload(title, body, article_id, topic);
+        // Unknown topic: no audience can exist for it; deliver to
+        // nobody rather than relabelling it `breaking`.
+        let Some(topic) = normalize_push_topic(topic) else {
+            return (Vec::new(), Vec::new());
+        };
+        let payload = notification_payload(title, body, article_id, &topic);
         let mut outcomes = Vec::new();
         let mut prune = Vec::new();
-        for sub in registry.audience(topic) {
-            let outcome = self.deliver(sub, &payload, 24 * 3600, Urgency::High, Some(topic), now_unix);
+        for sub in registry.audience(&topic) {
+            let outcome = self.deliver(sub, &payload, 24 * 3600, Urgency::High, Some(&topic), now_unix);
             if matches!(outcome, WebPushOutcome::Gone { .. }) {
                 prune.push(outcome.subscription_id().to_string());
             }

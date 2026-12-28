@@ -506,12 +506,18 @@ table.data tbody tr:hover{background:var(--surface-2)}
 
 /* dialogs / toasts / overlay */
 .backdrop{position:fixed;inset:0;background:var(--overlay);backdrop-filter:blur(5px);z-index:120;
-  display:flex;align-items:center;justify-content:center;padding:16px;animation:fade .18s var(--ease)}
+  display:flex;align-items:center;justify-content:center;padding:16px;animation:fade .18s var(--ease);
+  overflow-y:auto}
 @keyframes fade{from{opacity:0}}
-.dialog{width:min(560px,100%);max-height:92dvh;overflow-y:auto;background:var(--surface);
+.dialog{width:min(560px,100%);max-height:calc(100dvh - 32px);overflow-y:auto;background:var(--surface);
   border:1px solid var(--border);border-radius:var(--r-xl);box-shadow:var(--shadow);padding:22px;
   display:flex;flex-direction:column;gap:15px;animation:pop .2s var(--ease)}
-.dialog-head{display:flex;align-items:center;justify-content:space-between}
+.dialog>*{flex:none}
+.dialog-head{display:flex;align-items:center;justify-content:space-between;
+  position:sticky;top:-22px;background:var(--surface);padding:14px 0 8px;z-index:2}
+.dialog-actions{position:sticky;bottom:-22px;background:var(--surface);
+  padding:12px 0 14px;z-index:2}
+input::placeholder,textarea::placeholder{color:var(--faint);opacity:.8;font-style:italic}
 .dialog-head h2{margin:0;font-size:var(--fs-lg)}
 .field{display:flex;flex-direction:column;gap:6px;font-weight:700;font-size:14px}
 .field small{color:var(--muted);font-weight:400}
@@ -523,7 +529,11 @@ table.data tbody tr:hover{background:var(--surface-2)}
 .dialog-actions{display:flex;justify-content:flex-end;gap:9px}
 .shortcut-list{display:grid;grid-template-columns:auto 1fr;gap:11px 20px;margin:0;font-size:14px}
 .shortcut-list dt{text-align:end}.shortcut-list dd{margin:0;color:var(--muted)}
-#toasts{position:fixed;bottom:20px;right:20px;z-index:150;display:flex;flex-direction:column;gap:9px;max-width:min(380px,90vw)}
+/* Toasts must never eat clicks (wave 21: the "Agent mode on" toast
+   sat over Send and made it dead). Only the close button is live. */
+#toasts{position:fixed;bottom:20px;right:20px;z-index:150;display:flex;flex-direction:column;gap:9px;max-width:min(380px,90vw);pointer-events:none}
+.toast{pointer-events:none}
+.toast-close{pointer-events:auto}
 .toast{background:var(--surface);border:1px solid var(--border);border-inline-start:4px solid var(--accent-2);
   border-radius:var(--r-md);padding:12px 16px;box-shadow:var(--shadow);font-size:13.5px;font-weight:650;
   animation:toast-in .25s var(--ease)}
@@ -559,11 +569,12 @@ table.data tbody tr:hover{background:var(--surface-2)}
   #rail{width:100%;flex:0 0 auto;flex-direction:row;align-items:center;padding:8px 10px;
     border-inline-end:0;border-top:1px solid var(--border-soft)}
   .rail-brand,.rail-foot,.rail-version{display:none}
-  .rail-tabs{flex-direction:row;overflow-x:auto;scrollbar-width:none}
-  .rail-tabs::-webkit-scrollbar{display:none}
-  .rail-tab{flex:1 0 58px;min-width:0;min-height:52px;padding:7px 1px;font-size:10.5px;gap:2px}
-  .rail-tab svg{width:20px;height:20px}
-  .rail-tab span{max-width:100%;line-height:1.15;overflow-wrap:anywhere}
+  .rail-tabs{flex-direction:row;overflow-x:visible;width:100%}
+  /* All 8 sections fit a 390px phone (wave 21: Pipeline/Skills
+     were clipped offscreen behind horizontal scroll). */
+  .rail-tab{flex:1 1 0;min-width:0;min-height:52px;padding:7px 0;font-size:8.8px;letter-spacing:-.02em;gap:2px}
+  .rail-tab svg{width:18px;height:20px}
+  .rail-tab span{max-width:100%;line-height:1.15;overflow-wrap:break-word;text-align:center}
   #appbar{flex-wrap:nowrap}
   .conn{display:none}
   .agent-toggle{display:none}
@@ -675,3 +686,7 @@ table.data tbody tr:hover{background:var(--surface-2)}
 .agent-card details .agent-note{margin-top:6px}
 .agent-row input[type="text"]{flex:1;width:auto;min-width:0}
 .agent-card>input[type="text"]{margin:0}
+
+/* wave 21: bundled-source rows */
+.source-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.source-row .ghost-btn{margin-inline-start:auto}

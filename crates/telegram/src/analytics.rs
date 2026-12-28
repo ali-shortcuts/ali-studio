@@ -11,8 +11,10 @@
 //!
 //! Retention is bounded: daily buckets and per-sender day sets keep
 //! the last [`DAILY_RETENTION_DAYS`] days relative to the newest event,
-//! member-count history keeps [`MAX_MEMBER_HISTORY`] snapshots, and
-//! tracked polls keep [`MAX_TRACKED_POLLS`] entries.
+//! member-count history keeps [`MAX_MEMBER_HISTORY`] snapshots,
+//! tracked polls keep [`MAX_TRACKED_POLLS`] entries, per-sender maps
+//! keep [`MAX_TRACKED_SENDERS_PER_CHAT`] senders per chat, and at
+//! most [`MAX_TRACKED_CHATS`] chats are tracked.
 
 use crate::model::Update;
 use serde::{Deserialize, Serialize};
@@ -21,11 +23,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const DAILY_RETENTION_DAYS: i64 = 180;
 pub const MAX_MEMBER_HISTORY: usize = 512;
 pub const MAX_TRACKED_POLLS: usize = 512;
+/// Most distinct senders tracked per chat (per-user counts, first
+/// day, active days, daily active sets). A flood of distinct
+/// sender ids must not grow these maps without bound; message
+/// totals still count, only new-sender tracking stops at the cap.
+pub const MAX_TRACKED_SENDERS_PER_CHAT: usize = 10_000;
+/// Most chats tracked at once, for the same reason.
+pub const MAX_TRACKED_CHATS: usize = 4_096;
 const DAY: i64 = 86_400;
 
 fn day_start(at: i64) -> i64 {
-    at.div_euclid(DAY) * DAY
+    // Saturating: a hostile timestamp near i64::MIN must not
+    // overflow-panic the bucket math.
+    at.div_euclid(DAY).saturating_mul(DAY)
 }
+
+fn sat_add(a: u64, b: u64) -> u64 { a.saturating_add(b) }
 
 /// One UTC day of observed activity in one chat (counts only).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +123,8 @@ pub struct ChatAnalytics {
 impl ChatAnalytics {
     /// Net member change from observed join/leave events.
     pub fn net_member_change(&self) -> i64 {
-        self.joins as i64 - self.leaves as i64
+        (self.joins.min(i64::MAX as u64) as i64)
+            .saturating_sub(self.leaves.min(i64::MAX as u64) as i64)
     }
     /// English one-line summary for the dashboard.
     pub fn summary_en(&self) -> String {
@@ -274,7 +288,7 @@ impl ChatState {
     }
     fn prune(&mut self) {
         if let Some(latest) = self.daily.keys().next_back().copied() {
-            let cutoff = latest - (DAILY_RETENTION_DAYS - 1) * DAY;
+            let cutoff = latest.saturating_sub((DAILY_RETENTION_DAYS - 1) * DAY);
             self.daily.retain(|d, _| *d >= cutoff);
             if self.sender_days.len() > 4_096 {
                 self.sender_days.retain(|_, days| {
@@ -305,6 +319,9 @@ impl Analytics {
 
     /// Record a member-count snapshot (`getChatMemberCount`).
     pub fn set_member_count(&mut self, chat_id: i64, count: i64) {
+        if !self.chats.contains_key(&chat_id) && self.chats.len() >= MAX_TRACKED_CHATS {
+            return;
+        }
         self.chats.entry(chat_id).or_default().member_count = count.max(0);
     }
 
@@ -312,8 +329,17 @@ impl Analytics {
     /// Out-of-order timestamps are kept sorted; a same-timestamp
     /// snapshot replaces the previous one.
     pub fn set_member_count_at(&mut self, chat_id: i64, count: i64, at_unix: i64) {
+        if !self.chats.contains_key(&chat_id) && self.chats.len() >= MAX_TRACKED_CHATS {
+            return;
+        }
         let st = self.chats.entry(chat_id).or_default();
-        st.member_count = count.max(0);
+        // Only the newest snapshot is the current count: a
+        // late-arriving older snapshot joins the history but must
+        // not rewind the present.
+        let newest = st.member_history.last().map(|e| e.0).unwrap_or(i64::MIN);
+        if at_unix >= newest {
+            st.member_count = count.max(0);
+        }
         if at_unix > 0 {
             match st.member_history.binary_search_by_key(&at_unix, |e| e.0) {
                 Ok(i) => st.member_history[i].1 = count.max(0),
@@ -330,7 +356,7 @@ impl Analytics {
     }
 
     fn track_poll(&mut self, poll_id: &str, chat_id: i64, total_voters: i64) {
-        if poll_id.is_empty() {
+        if poll_id.is_empty() || poll_id.len() > 256 {
             return;
         }
         if let Some(entry) = self.polls.iter_mut().find(|(id, _, _)| id == poll_id) {
@@ -424,8 +450,8 @@ impl Analytics {
         }
         if let Some(c) = &update.chat_member {
             let r = ensure!(c.chat.id, c.date);
-            let was_in = matches!(c.old_chat_member.status.as_str(), "member" | "administrator" | "creator" | "restricted");
-            let is_in = matches!(c.new_chat_member.status.as_str(), "member" | "administrator" | "creator" | "restricted");
+            let was_in = c.old_chat_member.is_in_chat();
+            let is_in = c.new_chat_member.is_in_chat();
             if !was_in && is_in {
                 r.joins += 1;
             } else if was_in && !is_in {
@@ -445,7 +471,8 @@ impl Analytics {
         if let Some(ans) = &update.poll_answer {
             if let Some(chat_id) = self.poll_chat(&ans.poll_id) {
                 let r = ensure!(chat_id, 0);
-                r.poll_votes += 1;
+                // Empty option_ids is a retracted vote, not a vote.
+                r.poll_votes += u64::from(!ans.option_ids.is_empty());
                 r.poll_id = Some(ans.poll_id.clone());
             }
         }
@@ -466,7 +493,10 @@ impl Analytics {
             .iter()
             .enumerate()
             .filter(|(_, n)| **n > 0)
-            .max_by_key(|(_, n)| *n)
+            .fold(None::<(usize, u64)>, |best, (h, n)| match best {
+                Some((_, bn)) if bn >= *n => best,
+                _ => Some((h, *n)),
+            })
             .map(|(h, _)| h as u32);
         let top_share = if st.messages > 0 {
             top.first().map(|(_, n)| *n as f64 * 100.0 / st.messages as f64).unwrap_or(0.0)
@@ -506,7 +536,7 @@ impl Analytics {
                 .iter()
                 .filter(|(_, c, _)| *c == chat_id)
                 .map(|(_, _, v)| (*v).max(0) as u64)
-                .sum(),
+                .fold(0u64, |a, n| a.saturating_add(n)),
             daily: st
                 .daily
                 .values()
@@ -542,17 +572,17 @@ impl Analytics {
         let (mut active7, mut prior7) = (HashSet::new(), HashSet::new());
         if let Some(st) = self.chats.get(&chat_id) {
             for (d, ds) in &st.daily {
-                let age_days = (today - d) / DAY;
+                let age_days = today.saturating_sub(*d) / DAY;
                 if (0..7).contains(&age_days) {
-                    out.messages_7d += ds.bucket.messages;
-                    out.joins_7d += ds.bucket.joins;
-                    out.leaves_7d += ds.bucket.leaves;
+                    out.messages_7d = sat_add(out.messages_7d, ds.bucket.messages);
+                    out.joins_7d = sat_add(out.joins_7d, ds.bucket.joins);
+                    out.leaves_7d = sat_add(out.leaves_7d, ds.bucket.leaves);
                     active7.extend(ds.users.iter().copied());
                 }
                 if (0..30).contains(&age_days) {
-                    out.messages_30d += ds.bucket.messages;
-                    out.joins_30d += ds.bucket.joins;
-                    out.leaves_30d += ds.bucket.leaves;
+                    out.messages_30d = sat_add(out.messages_30d, ds.bucket.messages);
+                    out.joins_30d = sat_add(out.joins_30d, ds.bucket.joins);
+                    out.leaves_30d = sat_add(out.leaves_30d, ds.bucket.leaves);
                 }
                 if (7..14).contains(&age_days) {
                     prior7.extend(ds.users.iter().copied());
@@ -564,7 +594,7 @@ impl Analytics {
                 .filter(|d| d.bucket.messages > 0)
                 .max_by_key(|d| d.bucket.messages)
                 .map(|d| d.bucket.day_start_unix);
-            let week_start = today - 6 * DAY;
+            let week_start = today.saturating_sub(6 * DAY);
             for user in &active7 {
                 match st.sender_first_day.get(user) {
                     Some(first) if *first >= week_start => out.new_senders_7d += 1,
@@ -572,16 +602,16 @@ impl Analytics {
                 }
             }
         }
-        out.net_7d = out.joins_7d as i64 - out.leaves_7d as i64;
-        out.net_30d = out.joins_30d as i64 - out.leaves_30d as i64;
+        out.net_7d = (out.joins_7d.min(i64::MAX as u64) as i64).saturating_sub(out.leaves_7d.min(i64::MAX as u64) as i64);
+        out.net_30d = (out.joins_30d.min(i64::MAX as u64) as i64).saturating_sub(out.leaves_30d.min(i64::MAX as u64) as i64);
         out.active_users_7d = active7.len() as u64;
         if let (Some(first), Some(last)) =
             (snap.member_count_history.first(), snap.member_count_history.last())
         {
-            out.member_count_delta_history = last.1 - first.1;
+            out.member_count_delta_history = last.1.saturating_sub(first.1);
             if first.1 > 0 {
                 out.growth_pct_history =
-                    (last.1 - first.1) as f64 * 100.0 / first.1 as f64;
+                    last.1.saturating_sub(first.1) as f64 * 100.0 / first.1 as f64;
             }
         }
         if snap.member_count > 0 {
@@ -616,17 +646,17 @@ impl Analytics {
         let (mut prior_day_messages, mut prior_day_joins) = (Vec::new(), Vec::new());
         if let Some(st) = self.chats.get(&chat_id) {
             for (d, ds) in &st.daily {
-                let age = (today - d) / DAY;
+                let age = today.saturating_sub(*d) / DAY;
                 if (0..7).contains(&age) {
-                    t.messages_current_7d += ds.bucket.messages;
-                    t.joins_current_7d += ds.bucket.joins;
-                    t.leaves_current_7d += ds.bucket.leaves;
+                    t.messages_current_7d = sat_add(t.messages_current_7d, ds.bucket.messages);
+                    t.joins_current_7d = sat_add(t.joins_current_7d, ds.bucket.joins);
+                    t.leaves_current_7d = sat_add(t.leaves_current_7d, ds.bucket.leaves);
                     cur_users.extend(ds.users.iter().copied());
                 }
                 if (7..14).contains(&age) {
-                    t.messages_prior_7d += ds.bucket.messages;
-                    t.joins_prior_7d += ds.bucket.joins;
-                    t.leaves_prior_7d += ds.bucket.leaves;
+                    t.messages_prior_7d = sat_add(t.messages_prior_7d, ds.bucket.messages);
+                    t.joins_prior_7d = sat_add(t.joins_prior_7d, ds.bucket.joins);
+                    t.leaves_prior_7d = sat_add(t.leaves_prior_7d, ds.bucket.leaves);
                     prior_users.extend(ds.users.iter().copied());
                 }
                 if age == 0 {
@@ -639,8 +669,8 @@ impl Analytics {
                 }
             }
         }
-        t.net_current_7d = t.joins_current_7d as i64 - t.leaves_current_7d as i64;
-        t.net_prior_7d = t.joins_prior_7d as i64 - t.leaves_prior_7d as i64;
+        t.net_current_7d = (t.joins_current_7d.min(i64::MAX as u64) as i64).saturating_sub(t.leaves_current_7d.min(i64::MAX as u64) as i64);
+        t.net_prior_7d = (t.joins_prior_7d.min(i64::MAX as u64) as i64).saturating_sub(t.leaves_prior_7d.min(i64::MAX as u64) as i64);
         t.active_senders_current_7d = cur_users.len() as u64;
         t.active_senders_prior_7d = prior_users.len() as u64;
         if t.messages_prior_7d > 0 {
@@ -659,7 +689,7 @@ impl Analytics {
         // Anomaly notes: today against the mean of the previous
         // observed days, with absolute floors so tiny chats do not
         // flag noise. Figures are named so a human can judge.
-        let mean = |v: &[u64]| if v.is_empty() { 0.0 } else { v.iter().sum::<u64>() as f64 / v.len() as f64 };
+        let mean = |v: &[u64]| if v.is_empty() { 0.0 } else { v.iter().fold(0u64, |a, n| a.saturating_add(*n)) as f64 / v.len() as f64 };
         let (mm, jm) = (mean(&prior_day_messages), mean(&prior_day_joins));
         if today_messages >= 20 && mm > 0.0 && today_messages as f64 >= 3.0 * mm {
             t.anomalies_en.push(format!(
@@ -711,10 +741,10 @@ impl Analytics {
             let ins = self.insights(chat_id, now_unix);
             let snap = self.snapshot(chat_id);
             r.chats += 1;
-            r.total_members += snap.member_count.max(0);
-            r.messages_7d += ins.messages_7d;
-            r.joins_7d += ins.joins_7d;
-            r.leaves_7d += ins.leaves_7d;
+            r.total_members = r.total_members.saturating_add(snap.member_count.max(0));
+            r.messages_7d = sat_add(r.messages_7d, ins.messages_7d);
+            r.joins_7d = sat_add(r.joins_7d, ins.joins_7d);
+            r.leaves_7d = sat_add(r.leaves_7d, ins.leaves_7d);
             if ins.messages_7d > 0 && busiest.map_or(true, |(_, n)| ins.messages_7d > n) {
                 busiest = Some((chat_id, ins.messages_7d));
             }
@@ -742,7 +772,7 @@ impl Analytics {
                 r.attention.push(ChatAttention { chat_id, reasons_en: reasons });
             }
         }
-        r.net_7d = r.joins_7d as i64 - r.leaves_7d as i64;
+        r.net_7d = (r.joins_7d.min(i64::MAX as u64) as i64).saturating_sub(r.leaves_7d.min(i64::MAX as u64) as i64);
         r.busiest_chat_id = busiest.map(|(id, _)| id);
         r.summary_en = format!(
             "{} chats, {} members, {} messages and net {:+} members in the last 7 days; {} chat(s) need a human look.",
@@ -775,66 +805,94 @@ impl Analytics {
         if let Some(poll_id) = &r.poll_id {
             self.track_poll(poll_id, r.chat_id, r.poll_total_voters);
         }
+        if !self.chats.contains_key(&r.chat_id) && self.chats.len() >= MAX_TRACKED_CHATS {
+            return;
+        }
         let st = self.chats.entry(r.chat_id).or_default();
         st.touch(r.at_unix);
-        st.joins += r.joins;
-        st.leaves += r.leaves;
-        st.join_requests += r.join_requests;
-        st.messages += r.messages;
-        st.edited_messages += r.edited_messages;
-        st.channel_posts += r.channel_posts;
-        st.forwarded_messages += r.forwarded_messages;
-        st.messages_with_links += r.messages_with_links;
-        st.edited_channel_posts += r.edited_channel_posts;
-        st.service_events += r.service_events;
-        st.media_messages += r.media_messages;
-        st.reactions_added += r.reactions_added;
-        st.reactions_removed += r.reactions_removed;
-        st.reaction_count_updates += r.reaction_count_updates;
-        st.callback_queries += r.callback_queries;
-        st.polls_seen += r.polls_seen;
-        st.poll_votes += r.poll_votes;
+        st.joins = sat_add(st.joins, r.joins);
+        st.leaves = sat_add(st.leaves, r.leaves);
+        st.join_requests = sat_add(st.join_requests, r.join_requests);
+        st.messages = sat_add(st.messages, r.messages);
+        st.edited_messages = sat_add(st.edited_messages, r.edited_messages);
+        st.channel_posts = sat_add(st.channel_posts, r.channel_posts);
+        st.forwarded_messages = sat_add(st.forwarded_messages, r.forwarded_messages);
+        st.messages_with_links = sat_add(st.messages_with_links, r.messages_with_links);
+        st.edited_channel_posts = sat_add(st.edited_channel_posts, r.edited_channel_posts);
+        st.service_events = sat_add(st.service_events, r.service_events);
+        st.media_messages = sat_add(st.media_messages, r.media_messages);
+        st.reactions_added = sat_add(st.reactions_added, r.reactions_added);
+        st.reactions_removed = sat_add(st.reactions_removed, r.reactions_removed);
+        st.reaction_count_updates = sat_add(st.reaction_count_updates, r.reaction_count_updates);
+        st.callback_queries = sat_add(st.callback_queries, r.callback_queries);
+        st.polls_seen = sat_add(st.polls_seen, r.polls_seen);
+        st.poll_votes = sat_add(st.poll_votes, r.poll_votes);
         if r.messages > 0 {
             if r.sender_is_bot {
-                st.bot_messages += r.messages;
+                st.bot_messages = sat_add(st.bot_messages, r.messages);
             } else if r.sender_is_anonymous {
-                st.anonymous_messages += r.messages;
+                st.anonymous_messages = sat_add(st.anonymous_messages, r.messages);
             } else if r.sender_id.is_some() {
-                st.human_messages += r.messages;
+                st.human_messages = sat_add(st.human_messages, r.messages);
             }
             if r.at_unix > 0 {
                 let hour = ((r.at_unix.rem_euclid(DAY)) / 3_600) as usize;
-                st.messages_by_hour[hour] += r.messages;
+                st.messages_by_hour[hour] = sat_add(st.messages_by_hour[hour], r.messages);
             }
             if let Some(sender) = r.sender_id {
-                *st.per_user.entry(sender).or_default() += r.messages;
-                if r.at_unix > 0 {
-                    let d = day_start(r.at_unix);
-                    st.sender_first_day
-                        .entry(sender)
-                        .and_modify(|f| *f = (*f).min(d))
-                        .or_insert(d);
-                    st.sender_days.entry(sender).or_default().insert(d);
+                // Bounded per-sender tracking: a sender already
+                // tracked always updates; a new sender is tracked
+                // only below the cap (totals above still count).
+                let tracked = st.per_user.contains_key(&sender)
+                    || st.per_user.len() < MAX_TRACKED_SENDERS_PER_CHAT;
+                if tracked {
+                    let e = st.per_user.entry(sender).or_default();
+                    *e = sat_add(*e, r.messages);
+                    if r.at_unix > 0 {
+                        let d = day_start(r.at_unix);
+                        st.sender_first_day
+                            .entry(sender)
+                            .and_modify(|f| *f = (*f).min(d))
+                            .or_insert(d);
+                        let days = st.sender_days.entry(sender).or_default();
+                        days.insert(d);
+                        // Keep only the retention window for this
+                        // sender, not just when the whole map is
+                        // large: one long-lived sender must not
+                        // accumulate a day set forever.
+                        let cutoff = d.saturating_sub((DAILY_RETENTION_DAYS - 1) * DAY);
+                        days.retain(|day| *day >= cutoff);
+                    }
                 }
             }
         }
-        let daily_relevant = r.messages + r.joins + r.leaves + r.join_requests
-            + r.edited_messages + r.channel_posts + r.reactions_added > 0;
+        let daily_relevant = r.messages
+            .saturating_add(r.joins)
+            .saturating_add(r.leaves)
+            .saturating_add(r.join_requests)
+            .saturating_add(r.edited_messages)
+            .saturating_add(r.channel_posts)
+            .saturating_add(r.reactions_added)
+            > 0;
         if r.at_unix > 0 && daily_relevant {
             let sender = r.sender_id;
             let ds = st.day(r.at_unix);
-            ds.bucket.messages += r.messages;
-            ds.bucket.joins += r.joins;
-            ds.bucket.leaves += r.leaves;
-            ds.bucket.join_requests += r.join_requests;
-            ds.bucket.edited_messages += r.edited_messages;
-            ds.bucket.channel_posts += r.channel_posts;
-            ds.bucket.reactions_added += r.reactions_added;
-            ds.bucket.link_messages += r.messages_with_links;
-            ds.bucket.forwarded_messages += r.forwarded_messages;
+            ds.bucket.messages = sat_add(ds.bucket.messages, r.messages);
+            ds.bucket.joins = sat_add(ds.bucket.joins, r.joins);
+            ds.bucket.leaves = sat_add(ds.bucket.leaves, r.leaves);
+            ds.bucket.join_requests = sat_add(ds.bucket.join_requests, r.join_requests);
+            ds.bucket.edited_messages = sat_add(ds.bucket.edited_messages, r.edited_messages);
+            ds.bucket.channel_posts = sat_add(ds.bucket.channel_posts, r.channel_posts);
+            ds.bucket.reactions_added = sat_add(ds.bucket.reactions_added, r.reactions_added);
+            ds.bucket.link_messages = sat_add(ds.bucket.link_messages, r.messages_with_links);
+            ds.bucket.forwarded_messages = sat_add(ds.bucket.forwarded_messages, r.forwarded_messages);
             if r.messages > 0 {
                 if let Some(sender) = sender {
-                    ds.users.insert(sender);
+                    if ds.users.contains(&sender)
+                        || ds.users.len() < MAX_TRACKED_SENDERS_PER_CHAT
+                    {
+                        ds.users.insert(sender);
+                    }
                 }
             }
             st.prune();
@@ -898,13 +956,101 @@ impl Analytics {
     }
 
     pub fn import_state(state: AnalyticsState) -> Analytics {
+        // Saved state is untrusted input: enforce the same caps the
+        // live path enforces, or a crafted snapshot bypasses every
+        // retention bound and resurrects negative counts.
         let mut analytics = Analytics::new();
-        analytics.polls = state.polls.into_iter().take(MAX_TRACKED_POLLS).collect();
-        for c in state.chats {
+        let mut polls: Vec<(String, i64, i64)> = Vec::new();
+        for (id, chat_id, voters) in state.polls {
+            if id.is_empty() || id.len() > 256 {
+                continue;
+            }
+            if let Some(entry) = polls.iter_mut().find(|(p, _, _)| *p == id) {
+                entry.1 = chat_id;
+                entry.2 = entry.2.max(voters.max(0));
+            } else {
+                polls.push((id, chat_id, voters.max(0)));
+            }
+        }
+        if polls.len() > MAX_TRACKED_POLLS {
+            polls.drain(..polls.len() - MAX_TRACKED_POLLS);
+        }
+        analytics.polls = polls;
+        for c in state.chats.into_iter().take(MAX_TRACKED_CHATS) {
+            let mut member_history: Vec<(i64, i64)> = c
+                .member_history
+                .into_iter()
+                .filter(|(at, _)| *at > 0)
+                .map(|(at, n)| (at, n.max(0)))
+                .collect();
+            member_history.sort_by_key(|e| e.0);
+            member_history.dedup_by_key(|e| e.0);
+            if member_history.len() > MAX_MEMBER_HISTORY {
+                member_history.drain(..member_history.len() - MAX_MEMBER_HISTORY);
+            }
+            let mut daily: BTreeMap<i64, DayState> = c
+                .daily
+                .into_iter()
+                .map(|d| {
+                    (
+                        d.bucket.day_start_unix,
+                        DayState { bucket: d.bucket, users: d.users.into_iter().collect() },
+                    )
+                })
+                .collect();
+            if let Some(latest) = daily.keys().next_back().copied() {
+                let cutoff = latest.saturating_sub((DAILY_RETENTION_DAYS - 1) * DAY);
+                daily.retain(|d, _| *d >= cutoff);
+            }
+            // Hostile keys need not be day starts, so the window
+            // retain alone does not bound the bucket count.
+            while daily.len() > DAILY_RETENTION_DAYS as usize {
+                let oldest = *daily.keys().next().unwrap();
+                daily.remove(&oldest);
+            }
+            for ds in daily.values_mut() {
+                if ds.users.len() > MAX_TRACKED_SENDERS_PER_CHAT {
+                    let mut users: Vec<i64> = ds.users.iter().copied().collect();
+                    users.sort_unstable();
+                    users.truncate(MAX_TRACKED_SENDERS_PER_CHAT);
+                    ds.users = users.into_iter().collect();
+                }
+            }
+            // Per-sender maps: keep the highest-count senders.
+            let mut per_user = c.per_user;
+            per_user.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            per_user.dedup_by_key(|e| e.0);
+            per_user.truncate(MAX_TRACKED_SENDERS_PER_CHAT);
+            let tracked: std::collections::HashSet<i64> =
+                per_user.iter().map(|(id, _)| *id).collect();
+            let mut sender_first_day: Vec<(i64, i64)> = c
+                .sender_first_day
+                .into_iter()
+                .filter(|(id, _)| tracked.is_empty() || tracked.contains(id))
+                .collect();
+            sender_first_day.sort_unstable();
+            sender_first_day.dedup_by_key(|e| e.0);
+            sender_first_day.truncate(MAX_TRACKED_SENDERS_PER_CHAT);
+            let mut sender_days: Vec<(i64, Vec<i64>)> = c
+                .sender_days
+                .into_iter()
+                .filter(|(id, _)| tracked.is_empty() || tracked.contains(id))
+                .map(|(id, mut days)| {
+                    days.sort_unstable();
+                    days.dedup();
+                    if days.len() > DAILY_RETENTION_DAYS as usize {
+                        days.drain(..days.len() - DAILY_RETENTION_DAYS as usize);
+                    }
+                    (id, days)
+                })
+                .collect();
+            sender_days.sort_unstable_by_key(|e| e.0);
+            sender_days.dedup_by_key(|e| e.0);
+            sender_days.truncate(MAX_TRACKED_SENDERS_PER_CHAT);
             analytics.chats.insert(
                 c.chat_id,
                 ChatState {
-                    member_count: c.member_count,
+                    member_count: c.member_count.max(0),
                     joins: c.joins,
                     leaves: c.leaves,
                     join_requests: c.join_requests,
@@ -914,9 +1060,9 @@ impl Analytics {
                     forwarded_messages: c.forwarded_messages,
                     messages_with_links: c.messages_with_links,
                     messages_by_hour: c.messages_by_hour,
-                    per_user: c.per_user.into_iter().collect(),
-                    first_event_at: c.first_event_at,
-                    last_event_at: c.last_event_at,
+                    per_user: per_user.into_iter().collect(),
+                    first_event_at: c.first_event_at.filter(|t| *t > 0),
+                    last_event_at: c.last_event_at.filter(|t| *t > 0),
                     edited_channel_posts: c.edited_channel_posts,
                     service_events: c.service_events,
                     media_messages: c.media_messages,
@@ -929,20 +1075,10 @@ impl Analytics {
                     callback_queries: c.callback_queries,
                     polls_seen: c.polls_seen,
                     poll_votes: c.poll_votes,
-                    daily: c
-                        .daily
-                        .into_iter()
-                        .map(|d| {
-                            (
-                                d.bucket.day_start_unix,
-                                DayState { bucket: d.bucket, users: d.users.into_iter().collect() },
-                            )
-                        })
-                        .collect(),
-                    member_history: c.member_history,
-                    sender_first_day: c.sender_first_day.into_iter().collect(),
-                    sender_days: c
-                        .sender_days
+                    daily,
+                    member_history,
+                    sender_first_day: sender_first_day.into_iter().collect(),
+                    sender_days: sender_days
                         .into_iter()
                         .map(|(k, v)| (k, v.into_iter().collect()))
                         .collect(),
@@ -1235,5 +1371,70 @@ mod tests {
         assert_eq!(r.messages_7d, 6);
         assert_eq!(r.busiest_chat_id, Some(-1001));
         assert!(r.summary_en.contains("2 chats"), "{}", r.summary_en);
+    }
+
+    #[test]
+    fn member_count_restricted_and_retracted_vote_edges() {
+        let mut a = Analytics::new();
+        // A late-arriving older snapshot must not rewind the
+        // current member count.
+        a.set_member_count_at(-1001, 200, 1_700_100_000);
+        a.set_member_count_at(-1001, 150, 1_700_000_000);
+        assert_eq!(a.snapshot(-1001).member_count, 200);
+        // Restricted but not a member (is_member=false) is not a join;
+        // restricted member leaving to that state is a leave.
+        let member = |id: i64, old: &str, old_in: bool, new: &str, new_in: bool| {
+            update(&format!(
+                r#"{{"update_id":{id},"chat_member":{{"chat":{{"id":-1001,"type":"supergroup"}},
+                "from":{{"id":1,"is_bot":true,"first_name":"B"}},"date":1700100000,
+                "old_chat_member":{{"user":{{"id":50,"is_bot":false,"first_name":"U"}},"status":"{old}","is_member":{old_in}}},
+                "new_chat_member":{{"user":{{"id":50,"is_bot":false,"first_name":"U"}},"status":"{new}","is_member":{new_in}}}}}}}"#
+            ))
+        };
+        a.ingest(&member(1, "left", false, "restricted", false));
+        assert_eq!(a.snapshot(-1001).joins, 0);
+        a.ingest(&member(2, "restricted", true, "restricted", false));
+        assert_eq!(a.snapshot(-1001).leaves, 1);
+        // A retracted poll vote (empty option_ids) is not a vote.
+        a.ingest(&update(r#"{"update_id":3,"message":{"message_id":9,"date":1700100000,
+            "chat":{"id":-1001,"type":"supergroup"},
+            "from":{"id":7,"is_bot":true,"first_name":"B"},
+            "poll":{"id":"p9","question":"q","options":[],"total_voter_count":1}}}"#));
+        a.ingest(&update(r#"{"update_id":4,"poll_answer":{"poll_id":"p9",
+            "user":{"id":42,"is_bot":false,"first_name":"U"},"option_ids":[]}}"#));
+        assert_eq!(a.snapshot(-1001).poll_votes, 0);
+    }
+
+    #[test]
+    fn per_sender_maps_are_capped() {
+        let mut a = Analytics::new();
+        for sender in 0..(MAX_TRACKED_SENDERS_PER_CHAT as i64 + 5) {
+            a.apply_recorded(&RecordedEvent {
+                chat_id: -1001,
+                at_unix: 1_700_000_000,
+                messages: 1,
+                sender_id: Some(sender),
+                ..Default::default()
+            });
+        }
+        let snap = a.snapshot(-1001);
+        assert_eq!(snap.messages, MAX_TRACKED_SENDERS_PER_CHAT as u64 + 5,
+            "totals still count past the sender cap");
+        assert_eq!(snap.active_users, MAX_TRACKED_SENDERS_PER_CHAT as u64);
+        assert!(snap.daily[0].active_users <= MAX_TRACKED_SENDERS_PER_CHAT as u64);
+        // Import enforces the same caps on hostile saved state.
+        let state = AnalyticsState {
+            chats: vec![ChatStateSnapshot {
+                chat_id: -1001,
+                per_user: (0..(MAX_TRACKED_SENDERS_PER_CHAT as i64 + 5))
+                    .map(|id| (id, 1)).collect(),
+                sender_days: vec![(1, (0..400).collect())],
+                ..Default::default()
+            }],
+            polls: vec![],
+        };
+        let imported = Analytics::import_state(state);
+        assert_eq!(imported.snapshot(-1001).active_users,
+            MAX_TRACKED_SENDERS_PER_CHAT as u64);
     }
 }

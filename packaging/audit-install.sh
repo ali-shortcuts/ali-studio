@@ -39,12 +39,16 @@ mkdir -p "$WORK/extract"
 tar -xzf "$TARBALL" -C "$WORK/extract"
 PKG_DIR="$WORK/extract/unified-$VERSION-linux-x86_64"
 [ -x "$PKG_DIR/install.sh" ] && [ -x "$PKG_DIR/unified" ] || fail "tarball layout wrong"
+for f in index.html style.css logic.js app.js README.md; do
+    [ -f "$PKG_DIR/webchat/$f" ] || fail "tarball omits webchat/$f"
+done
 
 # --- A: fresh prefix, full run, complete uninstall -----------------------
 PREFIX="$WORK/prefix"
 APP_DIR="$PREFIX/share/unified"
 "$PKG_DIR/install.sh" --prefix="$PREFIX" > "$WORK/install.log"
 [ -x "$PREFIX/bin/unified" ] || fail "binary not installed"
+[ -f "$APP_DIR/webchat/index.html" ] || fail "webchat not installed"
 grep -q "\"data_dir\": \"$APP_DIR/data\"" "$APP_DIR/config/unified.json" \
     || fail "installed config does not pin data_dir inside owned tree"
 export UNIFIED_HOME="$APP_DIR/data"

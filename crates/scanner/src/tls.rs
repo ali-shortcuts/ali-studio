@@ -1155,37 +1155,64 @@ pub(crate) fn inspect_tls_at_monitored(
         record(&crate::monitor::classify_scanner_error(err), &|ev| ev);
     };
 
-    let addr = match std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)) {
-        Ok(mut addrs) => match addrs.next() {
-            Some(a) => a,
-            None => {
-                result.error = Some(format!("dns {host}: no addresses"));
+    // Wave 21: try every resolved address, not just the first.
+    // `localhost` commonly resolves to ::1 first while the service
+    // listens on 127.0.0.1 only; first-address-only inspection
+    // reported a live self-signed TLS service as unreachable and
+    // collected no certificate evidence.
+    if crate::is_invalid_ip_literal(&host) {
+        result.error = Some(format!(
+            "invalid IP literal {host:?}: dotted numeric address is not a valid IPv4 address"
+        ));
+        record_err(result.error.as_deref().unwrap());
+        return result;
+    }
+    let addrs: Vec<std::net::SocketAddr> =
+        match std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)) {
+            Ok(addrs) => {
+                let addrs: Vec<_> = addrs.collect();
+                if addrs.is_empty() {
+                    result.error = Some(format!("dns {host}: no addresses"));
+                    record_err(result.error.as_deref().unwrap());
+                    return result;
+                }
+                addrs
+            }
+            Err(e) => {
+                result.error = Some(format!("dns {host}: {e}"));
                 record_err(result.error.as_deref().unwrap());
                 return result;
             }
-        },
-        Err(e) => {
-            result.error = Some(format!("dns {host}: {e}"));
-            record_err(result.error.as_deref().unwrap());
-            return result;
-        }
-    };
+        };
+    let mut addr = addrs[0];
 
     // Probe 1: TLS 1.2 ceiling so the Certificate message is plaintext.
     // Wave 15: a protocol_version alert (70) with no certificate
     // means an old-protocol-only server; retry once with the legacy
     // hello so it is detected and named, not just refused.
-    let flight = match probe_once(addr, sni.as_deref(), false, timeout) {
-        Ok(f) if f.certificates_der.is_empty()
-            && f.alert.as_deref().is_some_and(|a| a.contains("description 70")) =>
-        {
-            match probe_legacy(addr, sni.as_deref(), timeout) {
-                Ok(legacy) if !legacy.certificates_der.is_empty() => Ok(legacy),
-                _ => Ok(f),
+    let mut flight = Err("connect: no address tried".to_string());
+    for candidate in &addrs {
+        addr = *candidate;
+        flight = match probe_once(addr, sni.as_deref(), false, timeout) {
+            Ok(f) if f.certificates_der.is_empty()
+                && f.alert.as_deref().is_some_and(|a| a.contains("description 70")) =>
+            {
+                match probe_legacy(addr, sni.as_deref(), timeout) {
+                    Ok(legacy) if !legacy.certificates_der.is_empty() => Ok(legacy),
+                    _ => Ok(f),
+                }
             }
+            other => other,
+        };
+        match &flight {
+            Ok(_) => break,
+            // Connect-level failure on this address: the next
+            // resolved address may still serve TLS. A TLS-level
+            // answer (alert/parse) is evidence — stop there.
+            Err(e) if e.starts_with("connect ") => continue,
+            Err(_) => break,
         }
-        other => other,
-    };
+    }
     let flight = match flight {
         Ok(f) => f,
         Err(e) => {
@@ -1536,7 +1563,7 @@ mod tests {
         assert_eq!(mismatch["outcome"], "refused");
         assert_eq!(mismatch["details"]["port"], mismatch_port);
         assert!(mismatch["details"]["san_count"].as_i64().unwrap() >= 1);
-        assert_eq!(mismatch["next_step"]["fa"], mismatch["next_step"]["en"], "next step must be English-only");
+        assert!(mismatch["next_step"]["fa"].is_null() || mismatch["next_step"]["fa"] == mismatch["next_step"]["en"], "next step must be English-only");
         assert!(!mismatch["next_step"]["en"].as_str().unwrap().is_empty());
         let _ = find(&events, "tls_inspect");
         let _ = std::fs::remove_file(&path);

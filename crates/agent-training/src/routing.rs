@@ -225,6 +225,7 @@ pub fn eval_tasks() -> Vec<EvalTask> {
 }
 /// Wave-12 held-out v2 (60 tasks, en/fa/hard/error style), disjoint
 /// from every training request. Never train on these.
+#[cfg_attr(not(feature = "fa-training-data"), allow(unused_mut))]
 pub fn eval_tasks_v2() -> Vec<EvalTask> {
     let mut out: Vec<EvalTask> =
         serde_json::from_str(EVAL_V2_JSON).expect("embedded eval v2 tasks parse");
@@ -247,6 +248,7 @@ pub fn routing_examples_wave12() -> Vec<RoutingExample> {
 }
 /// Wave-13 held-out v3 (70 tasks en/fa, new topics, round-3 modes),
 /// disjoint from every training request. Never train on these.
+#[cfg_attr(not(feature = "fa-training-data"), allow(unused_mut))]
 pub fn eval_tasks_v3() -> Vec<EvalTask> {
     let mut out: Vec<EvalTask> =
         serde_json::from_str(EVAL_V3_JSON).expect("embedded eval v3 tasks parse");
@@ -269,6 +271,7 @@ pub fn routing_examples_wave13() -> Vec<RoutingExample> {
 }
 /// Wave-15 held-out v4 (70 tasks en/fa, new topics, round-5
 /// modes), disjoint from every training request. Never train on these.
+#[cfg_attr(not(feature = "fa-training-data"), allow(unused_mut))]
 pub fn eval_tasks_v4() -> Vec<EvalTask> {
     let mut out: Vec<EvalTask> =
         serde_json::from_str(EVAL_V4_JSON).expect("embedded eval v4 tasks parse");
@@ -289,6 +292,7 @@ pub fn routing_examples_wave15() -> Vec<RoutingExample> {
 }
 /// Wave-16 held-out v5 (70 tasks en/fa, new topics, round-6
 /// modes), disjoint from every training request. Never train on these.
+#[cfg_attr(not(feature = "fa-training-data"), allow(unused_mut))]
 pub fn eval_tasks_v5() -> Vec<EvalTask> {
     let mut out: Vec<EvalTask> =
         serde_json::from_str(EVAL_V5_JSON).expect("embedded eval v5 tasks parse");
@@ -315,8 +319,34 @@ pub fn routing_examples_pre_wide() -> Vec<RoutingExample> {
 }
 
 /// Normalised request text for leakage checks (Unicode-aware).
+/// Script variants of the same request must normalise alike, or a
+/// held-out item leaks into training undetected: Arabic-script
+/// letter variants fold to the Persian forms, ZWNJ/ZWJ/tatweel and
+/// vowel marks drop out (joining, not splitting, the word), and
+/// fullwidth Latin folds to ASCII.
 pub fn normalize_request(text: &str) -> String {
-    text.to_lowercase()
+    let folded: String = text.chars().filter_map(|c| {
+        Some(match c {
+            // Zero-width joiners, tatweel, Arabic vowel marks and
+            // combining diacritics carry no word identity here.
+            '\u{200c}' | '\u{200d}' | '\u{0640}' | '\u{0670}'
+            | '\u{064b}'..='\u{0652}' | '\u{0300}'..='\u{036f}' => return None,
+            // Arabic letter variants -> Persian forms.
+            '\u{064a}' | '\u{0649}' => '\u{06cc}', // yeh / alef maksura
+            '\u{0643}' => '\u{06a9}',             // kaf
+            '\u{0629}' => '\u{0647}',             // teh marbuta -> heh
+            '\u{0622}' | '\u{0623}' | '\u{0625}' => '\u{0627}', // alef forms
+            '\u{0624}' => '\u{0648}',             // waw with hamza
+            '\u{0626}' => '\u{06cc}',             // yeh with hamza
+            // Fullwidth ASCII and ideographic space.
+            '\u{ff01}'..='\u{ff5e}' => {
+                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+            }
+            '\u{3000}' => ' ',
+            other => other,
+        })
+    }).collect();
+    folded.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
@@ -336,13 +366,43 @@ pub fn validate_examples(examples: &[RoutingExample]) -> Vec<String> {
     let mut ids = BTreeSet::new();
     for e in examples {
         if !ids.insert(e.id.clone()) { problems.push(format!("duplicate id {}", e.id)); }
+        if e.id.trim().is_empty() || e.id.chars().any(char::is_whitespace) {
+            problems.push(format!("{}: id is blank or holds whitespace", e.id));
+        }
         if !sections.contains(e.section.as_str()) { problems.push(format!("{}: unknown section {}", e.id, e.section)); }
-        if e.request.trim().len() < 8 { problems.push(format!("{}: request too short", e.id)); }
+        // Characters, not bytes: a 4-char Persian request is 8
+        // bytes and used to pass the minimum-length check.
+        if e.request.trim().chars().count() < 8 { problems.push(format!("{}: request too short", e.id)); }
         if e.plan.len() < 3 { problems.push(format!("{}: plan needs >=3 steps", e.id)); }
+        // Blank or duplicated entries are dead steps/names the pack
+        // would teach verbatim.
+        for (name, entries) in [("plan", &e.plan), ("skills", &e.skills),
+                                ("tools", &e.tools), ("stop_rules", &e.stop_rules)] {
+            if entries.iter().any(|x| x.trim().is_empty()) {
+                problems.push(format!("{}: {name} holds a blank entry", e.id));
+            }
+            let unique: BTreeSet<&str> = entries.iter().map(String::as_str).collect();
+            if unique.len() != entries.len() {
+                problems.push(format!("{}: {name} holds a duplicate entry", e.id));
+            }
+        }
+        // Ambiguous/refusal/clarify rows exist to teach asking
+        // first; ask_first=false teaches the opposite of the mode.
+        // (ambiguity_v2 is resolvable ambiguity and stays exempt.)
+        if matches!(e.mode.as_str(),
+                    "ambiguous" | "refusal_safety" | "refusal_safety_v4"
+                    | "wide_clarify" | "wide_safety") && !e.ask_first {
+            problems.push(format!("{}: mode {} needs ask_first", e.id, e.mode));
+        }
         if e.skills.is_empty() { problems.push(format!("{}: no skills", e.id)); }
         for s in &e.skills {
             if !s.starts_with(&format!("{}.", e.section)) && !s.starts_with("core.") {
                 problems.push(format!("{}: skill {s} not in section {}", e.id, e.section));
+            }
+            // "news." or "news..fetch" names no skill; an empty or
+            // whitespace-bearing segment is a dead name.
+            if s.split('.').any(|seg| seg.is_empty() || seg.chars().any(char::is_whitespace)) {
+                problems.push(format!("{}: skill {s} has an empty or blank segment", e.id));
             }
         }
         if e.tools.is_empty() { problems.push(format!("{}: no tools", e.id)); }
@@ -355,7 +415,7 @@ pub fn validate_examples(examples: &[RoutingExample]) -> Vec<String> {
                 }
             }
         }
-        if e.verification.trim().len() < 12 { problems.push(format!("{}: verification too short", e.id)); }
+        if e.verification.trim().chars().count() < 12 { problems.push(format!("{}: verification too short", e.id)); }
         if e.stop_rules.is_empty() { problems.push(format!("{}: no stop rules", e.id)); }
         if !MODES.contains(&e.mode.as_str()) {
             problems.push(format!("{}: unknown mode {}", e.id, e.mode));
@@ -369,6 +429,18 @@ pub fn validate_examples(examples: &[RoutingExample]) -> Vec<String> {
         if e.lang != "en" && e.lang != "fa" {
             problems.push(format!("{}: unknown lang {}", e.id, e.lang));
         }
+        // Mode and language labels must agree: a paraphrase_fa row
+        // labelled lang=en (or paraphrase_en labelled fa) teaches
+        // the wrong language routing and skews per-language counts.
+        let fa_mode = matches!(e.mode.as_str(),
+            "paraphrase_fa" | "multi_step_fa" | "natural_scenario_v2_fa");
+        let en_mode = matches!(e.mode.as_str(), "paraphrase_en" | "paraphrase_en_v2");
+        if fa_mode && e.lang != "fa" {
+            problems.push(format!("{}: mode {} needs lang=fa", e.id, e.mode));
+        }
+        if en_mode && e.lang != "en" {
+            problems.push(format!("{}: mode {} needs lang=en", e.id, e.mode));
+        }
         // English-only product strings: plan, verification and stop
         // rules must be ASCII English. The request itself is user
         // DATA and may be Persian (lang=fa) -- that is the point of
@@ -379,6 +451,9 @@ pub fn validate_examples(examples: &[RoutingExample]) -> Vec<String> {
         }
         if e.lang == "en" && !e.request.is_ascii() {
             problems.push(format!("{}: lang=en but request is non-ASCII", e.id));
+        }
+        if e.lang == "fa" && e.request.is_ascii() {
+            problems.push(format!("{}: lang=fa but request is pure ASCII", e.id));
         }
     }
     problems

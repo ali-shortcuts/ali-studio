@@ -4295,7 +4295,7 @@ mod wave19_tests {
 
     #[test]
     fn guide_mode_annotates_without_executing_overlay_hover_x() {
-        let mut vd = VirtualDesktop::fixture();
+        let vd = VirtualDesktop::fixture();
         let before = vd.observation.structural_fingerprint();
         let mut overlay = Overlay::default();
         let save = center_of(&vd, "save");

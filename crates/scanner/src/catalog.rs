@@ -586,6 +586,12 @@ pub fn findings_from_headers(audit: &HeaderAudit, exposure: Exposure) -> Vec<Fin
 /// Extra header checks the base audit does not cover: CORS, COEP/CORP.
 /// Works on a raw response; header block only, body never inspected.
 pub fn audit_extra_headers(raw: &str, exposure: Exposure) -> Vec<Finding> {
+    // Interim-only capture: no final response, so no header
+    // findings at all (missing COEP/CORP/Cache-Control against a
+    // 103 Early Hints block would be invented evidence).
+    if crate::checks::skip_interim_blocks_str(raw).1.is_some() {
+        return Vec::new();
+    }
     // Final response status (interim 1xx blocks skipped).
     let status = crate::checks::audit_http_headers(raw).status;
     audit_extra_header_pairs_status(&crate::http::sanitized_headers(raw), status, exposure)
@@ -964,6 +970,28 @@ pub fn findings_from_cookies(cookies: &[CookieFinding], exposure: Exposure) -> V
 }
 
 pub fn findings_from_http(audit: &HttpAudit, exposure: Exposure) -> Vec<Finding> {
+    // Wave 21: no response = no header evidence. A refused/timed-out
+    // HTTP probe used to emit the full missing-header catalogue
+    // (HSTS, CSP, COEP/CORP, cache-control, ...) against a port
+    // where nothing answered — false findings that also inflated
+    // the risk score. The failure itself is represented in the
+    // audit summaries/monitor, not as header findings.
+    if let Some(error) = &audit.error {
+        // A reply that is not HTTP at all is evidence for exactly
+        // one finding (no status line) — not for the missing-header
+        // catalogue. Refused/timeout/DNS errors emit nothing.
+        let lower = error.to_ascii_lowercase();
+        if lower.contains("not http") || lower.contains("not parseable http") {
+            return vec![make_finding(
+                "headers.no-status",
+                S::Medium,
+                0.9,
+                format!("{}:{} replied with a non-HTTP response", audit.host, audit.port),
+                exposure,
+            )];
+        }
+        return Vec::new();
+    }
     let mut out = findings_from_headers(&audit.header_audit, exposure);
     out.extend(audit_extra_header_pairs_status(&audit.headers, audit.status, exposure));
     out.extend(findings_from_cookies(&audit.cookies, exposure));
@@ -1012,6 +1040,14 @@ pub fn findings_from_http(audit: &HttpAudit, exposure: Exposure) -> Vec<Finding>
 }
 
 pub fn findings_from_tls(tls: &TlsInspection, exposure: Exposure) -> Vec<Finding> {
+    // Wave 21: an unreachable TLS endpoint (refused/timeout/DNS)
+    // is not a certificate finding. It used to emit
+    // tls.no-certificate (Medium) for every closed 443, including
+    // audits where the user never asked for that port. Only a
+    // server that actually answered can produce TLS findings.
+    if !tls.reachable && tls.certificate.is_none() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     match tls.validity {
         Some(CertValidity::Expired) => out.push(make_finding("tls.expired", S::High, 0.98,
@@ -1037,14 +1073,31 @@ pub fn findings_from_tls(tls: &TlsInspection, exposure: Exposure) -> Vec<Finding
     }
     if let Some(cert) = &tls.certificate {
         if cert.self_signed {
+            // Wave 21 evidence: name both sides, the SANs and the
+            // validity window, and say what was NOT verified
+            // (signature/root trust) so the finding can be checked
+            // against the certificate instead of trusted blindly.
             out.push(make_finding("tls.self-signed", S::Medium, 0.7,
-                format!("issuer == subject (cn={:?})", cert.subject_cn), exposure));
+                format!(
+                    "{}:{} issuer == subject (subject cn={:?} org={:?}, issuer cn={:?} org={:?}, \
+                     serial={}, SAN dns={:?} ip={:?}, valid {}..{}, chain_len={}; \
+                     name equality observed locally, signature/root trust not verified)",
+                    tls.host, tls.port, cert.subject_cn, cert.subject_org,
+                    cert.issuer_cn, cert.issuer_org, cert.serial_hex,
+                    cert.san_dns, cert.san_ips,
+                    cert.not_before_iso, cert.not_after_iso, tls.chain_len),
+                exposure));
         }
-    } else if tls.reachable || tls.error.is_some() {
+    } else if tls.reachable && tls.protocol_version.is_some() {
+        // A TLS ServerHello arrived but no Certificate followed.
+        // (Reachable-with-error alone — e.g. a plain-HTTP reply to
+        // a ClientHello — is not evidence about certificates.)
         out.push(make_finding("tls.no-certificate", S::Medium, 0.6,
             tls.error.clone().unwrap_or_else(|| "no certificate".into()), exposure));
     }
-    if tls.tls13_supported == Some(false) {
+    if tls.tls13_supported == Some(false)
+        && (tls.certificate.is_some() || tls.protocol_version.is_some())
+    {
         out.push(make_finding("tls.no-tls13", S::Low, 0.75,
             format!("{}:{} protocol={:?}", tls.host, tls.port, tls.protocol_version), exposure));
     }
@@ -1594,8 +1647,16 @@ pub fn redact_evidence(text: &str, level: RedactionLevel) -> String {
     if level == RedactionLevel::None {
         return text.to_string();
     }
-    let mut out = String::with_capacity(text.len());
-    for token in text.split_inclusive(char::is_whitespace) {
+    // Secret scrubbing is the core bug-monitor redactor's job: it is
+    // stateful across tokens, so spaced forms (`Authorization:
+    // Bearer <v>`, `Cookie: session=<v>; …`, `x-api-key: <v>`,
+    // `"api_key": "<v>"`) are caught. The token-local pass below
+    // only adds scanner-specific IP/email/path handling; on its own
+    // it leaked every spaced secret value (only the label token was
+    // redacted, the credential after it survived verbatim).
+    let scrubbed = unified_core::bug_monitor::redact_text_uncapped(text);
+    let mut out = String::with_capacity(scrubbed.len());
+    for token in scrubbed.split_inclusive(char::is_whitespace) {
         let trimmed = token.trim_end();
         let suffix = &token[trimmed.len()..];
         out.push_str(&redact_token(trimmed, level));
@@ -1608,9 +1669,23 @@ fn redact_token(token: &str, level: RedactionLevel) -> String {
     let lower = token.to_ascii_lowercase();
     for key in ["token=", "password=", "passwd=", "api_key=", "apikey=", "secret=",
                 "authorization:", "bearer", "set-cookie:"] {
-        if lower.starts_with(key) || lower.contains(&format!(";{key}")) {
-            let cut = token.find('=').map(|i| i + 1).unwrap_or(key.len());
-            return format!("{}<redacted>", &token[..cut.min(token.len())]);
+        // Attached-value forms only (`token=<v>`, `;token=<v>`,
+        // `Bearer<v>`): the cut is the end of the matched ASCII key
+        // in `lower` (same byte layout as `token`), never a guessed
+        // offset — the old `key.len()` fallback sliced inside a
+        // multibyte character before `;bearer…` and panicked. A bare
+        // label (`Authorization:`) carries no value in this token;
+        // the core pass already redacted the following credential.
+        let pos = if lower.starts_with(key) {
+            Some(0)
+        } else {
+            lower.find(&format!(";{key}")).map(|i| i + 1)
+        };
+        if let Some(pos) = pos {
+            let cut = pos + key.len();
+            if cut < token.len() {
+                return format!("{}<redacted>", &token[..cut]);
+            }
         }
     }
     if token.contains('@') && token.rsplit('@').next().is_some_and(|d| d.contains('.')) {
@@ -1814,14 +1889,14 @@ mod tests {
 
         let report = PortScanReport {
             host: "example.test".into(), resolved: vec![], open_ports: vec![23, 443],
-            concurrency: 8, rate_limit_per_sec: None, elapsed_ms: 1,
+            concurrency: 8, rate_limit_per_sec: None, elapsed_ms: 1, elapsed_us: 1000,
             ports: vec![
                 crate::portscan::PortScanResult { port: 23, state: PortState::Open, open: true,
-                    banner: None, fingerprint: None, latency_ms: 1, error: None },
+                    banner: None, fingerprint: None, latency_ms: 1, latency_us: 1000, error: None },
                 crate::portscan::PortScanResult { port: 443, state: PortState::Open, open: true,
-                    banner: None, fingerprint: None, latency_ms: 1, error: None },
+                    banner: None, fingerprint: None, latency_ms: 1, latency_us: 1000, error: None },
                 crate::portscan::PortScanResult { port: 22, state: PortState::FilteredOrTimeout,
-                    open: false, banner: None, fingerprint: None, latency_ms: 1, error: None },
+                    open: false, banner: None, fingerprint: None, latency_ms: 1, latency_us: 1000, error: None },
             ],
         };
         let findings = findings_from_ports(&report, Exposure::Public);
@@ -1863,6 +1938,39 @@ mod tests {
         let csv = findings_csv(&evil, RedactionLevel::None);
         assert!(csv.contains("'=cmd"), "{csv}");
         assert!(csv.contains("\"\"quoted\"\""), "{csv}");
+    }
+
+    #[test]
+    fn redact_evidence_catches_spaced_secrets() {
+        // Regression: the old token-local redactor only scrubbed the
+        // label token, so the credential after it leaked verbatim
+        // into exported evidence / scrubbed API strings.
+        for (evidence, secret) in [
+            ("Authorization: Bearer hunter2value end", "hunter2value"),
+            ("Authorization: Basic dXNlcjpwYXNz end", "dXNlcjpwYXNz"),
+            ("Cookie: session=hunter2value; theme=dark", "hunter2value"),
+            ("Set-Cookie: sid=hunter2value; Path=/", "hunter2value"),
+            ("x-api-key: hunter2value end", "hunter2value"),
+            ("\"api_key\": \"hunter2value\"", "hunter2value"),
+            ("token= hunter2value end", "hunter2value"),
+            ("password: hunter2value end", "hunter2value"),
+        ] {
+            let out = redact_evidence(evidence, RedactionLevel::Standard);
+            assert!(!out.contains(secret), "leaked {secret}: {out}");
+        }
+        // Multibyte text before an attached label must not panic
+        // (old fallback sliced at a guessed byte offset).
+        let out = redact_evidence("\u{1f600}\u{1f600};bearerhunter2value", RedactionLevel::Standard);
+        assert!(!out.contains("hunter2value"), "{out}");
+        // Long evidence keeps its tail: the core redactor's 512-char
+        // cap must not truncate scanner exports.
+        let long = format!("token=hunter2value {} tail-marker", "word ".repeat(200));
+        let out = redact_evidence(&long, RedactionLevel::Standard);
+        assert!(!out.contains("hunter2value") && out.contains("tail-marker"), "{out}");
+        // Scanner-specific pass still applies after core scrubbing.
+        let out = redact_evidence("host 192.168.1.5 mail user@example.test /home/ali/x",
+            RedactionLevel::Standard);
+        assert!(!out.contains("192.168.1.5") && !out.contains("/home/ali"), "{out}");
     }
 
     #[test]
@@ -1909,11 +2017,11 @@ mod tests {
             host: "example.test".into(),
             answers: vec![
                 crate::dns::ResolverAnswer { resolver_id: "a".into(), source: "udp".into(),
-                    addresses: vec!["192.168.1.5".into()], rtt_ms: 1, error: None },
+                    addresses: vec!["192.168.1.5".into()], rtt_ms: 1, rtt_us: 1000, error: None },
                 crate::dns::ResolverAnswer { resolver_id: "b".into(), source: "udp".into(),
-                    addresses: vec!["192.168.1.5".into()], rtt_ms: 1, error: None },
+                    addresses: vec!["192.168.1.5".into()], rtt_ms: 1, rtt_us: 1000, error: None },
                 crate::dns::ResolverAnswer { resolver_id: "c".into(), source: "udp".into(),
-                    addresses: vec![], rtt_ms: 1, error: Some("timeout".into()) },
+                    addresses: vec![], rtt_ms: 1, rtt_us: 1000, error: Some("timeout".into()) },
             ],
             answering_resolvers: 2, intersection: vec!["192.168.1.5".into()],
             union: vec!["192.168.1.5".into()], divergent: vec![], consistent: true,
@@ -1942,13 +2050,13 @@ mod tests {
         // Ports: new sensitive services + many-open aggregate.
         let mut ports: Vec<crate::portscan::PortScanResult> = (0..12u16).map(|i| {
             crate::portscan::PortScanResult { port: 9000 + i, state: PortState::Open, open: true,
-                banner: None, fingerprint: None, latency_ms: 1, error: None }
+                banner: None, fingerprint: None, latency_ms: 1, latency_us: 1000, error: None }
         }).collect();
         ports.push(crate::portscan::PortScanResult { port: 2375, state: PortState::Open, open: true,
-            banner: None, fingerprint: None, latency_ms: 1, error: None });
+            banner: None, fingerprint: None, latency_ms: 1, latency_us: 1000, error: None });
         let report = PortScanReport { host: "example.test".into(), resolved: vec![],
             open_ports: ports.iter().map(|p| p.port).collect(), concurrency: 8,
-            rate_limit_per_sec: Some(20), elapsed_ms: 1, ports };
+            rate_limit_per_sec: Some(20), elapsed_ms: 1, elapsed_us: 1000, ports };
         let findings = findings_from_ports(&report, Exposure::Public);
         assert!(findings.iter().any(|f| f.check_id == "ports.many-open"));
         assert!(findings.iter().any(|f| f.evidence.contains("Docker") && f.severity == S::High));
@@ -2000,6 +2108,26 @@ mod tests {
     }
 
     #[test]
+    fn wave21_refused_http_and_tls_produce_no_findings() {
+        // Live localhost, both ports closed: header/TLS findings
+        // would be fabricated evidence — there must be none.
+        let closed_http = std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+            .local_addr().unwrap().port();
+        let http = crate::http::audit_http(
+            "127.0.0.1", closed_http, std::time::Duration::from_millis(500));
+        assert!(http.status.is_none() && http.error.is_some());
+        assert!(findings_from_http(&http, Exposure::Loopback).is_empty(),
+            "refused HTTP emitted header findings");
+        let closed_tls = std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+            .local_addr().unwrap().port();
+        let tls = crate::tls::inspect_tls(
+            "127.0.0.1", closed_tls, std::time::Duration::from_millis(500));
+        assert!(!tls.reachable && tls.certificate.is_none());
+        assert!(findings_from_tls(&tls, Exposure::Loopback).is_empty(),
+            "refused TLS emitted certificate findings");
+    }
+
+    #[test]
     fn localhost_live_proof_end_to_end() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2023,9 +2151,13 @@ mod tests {
         let findings = findings_from_audit(&audit);
         let ids: Vec<&str> = findings.iter().map(|f| f.check_id.as_str()).collect();
         for want in ["headers.hsts", "headers.server-disclosure",
-                     "cookies.missing-secure", "ports.open", "tls.no-certificate"] {
+                     "cookies.missing-secure", "ports.open"] {
             assert!(ids.contains(&want), "missing {want} in {ids:?}");
         }
+        // Wave 21: the closed TLS port was not in --ports, so it is
+        // neither probed nor reported as a certificate finding.
+        assert!(!ids.contains(&"tls.no-certificate"), "{ids:?}");
+        assert!(audit.tls.is_none(), "TLS outside --ports must be skipped: {:?}", audit.summaries);
         // auth_token on loopback: upgraded to High raw, loopback -> Medium.
         let cookie = findings.iter().find(|f| f.check_id == "cookies.missing-secure").unwrap();
         assert_eq!(cookie.raw_severity, S::High);
@@ -2274,12 +2406,12 @@ mod tests {
         });
         let result = |port, fingerprint| crate::portscan::PortScanResult {
             port, state: PortState::Open, open: true, banner: None,
-            fingerprint, latency_ms: 1, error: None,
+            fingerprint, latency_ms: 1, latency_us: 1000, error: None,
         };
         let report = PortScanReport {
             host: "example.test".into(), resolved: vec![],
             open_ports: vec![6379, 3389, 3306, 443], concurrency: 8,
-            rate_limit_per_sec: None, elapsed_ms: 1,
+            rate_limit_per_sec: None, elapsed_ms: 1, elapsed_us: 1000,
             ports: vec![
                 result(6379, None),                                  // database, unconfirmed
                 result(3389, None),                                  // remote access
@@ -2421,6 +2553,17 @@ mod tests {
         assert_eq!(a.status, Some(200));
         assert!(a.present.iter().any(|p| p == "Content-Security-Policy"));
         assert_eq!(audit("HTTP/1.1 2000 Weird\r\n\r\n").status, None);
+    }
+
+    #[test]
+    fn interim_only_extra_headers_emit_no_findings() {
+        let raw = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n";
+        assert!(audit_extra_headers(raw, Exposure::Public).is_empty());
+        // Interim then final: extra checks run on the final block.
+        let raw = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+        assert!(audit_extra_headers(raw, Exposure::Public)
+            .iter()
+            .any(|f| f.check_id == "headers.cors-wildcard"));
     }
 
     #[test]
@@ -2605,10 +2748,10 @@ mod tests {
         // Cleartext protocol port routes distinctly; 993 does not.
         let report = |port: u16| PortScanReport {
             host: "example.test".into(), resolved: vec![], open_ports: vec![port],
-            concurrency: 1, rate_limit_per_sec: None, elapsed_ms: 1,
+            concurrency: 1, rate_limit_per_sec: None, elapsed_ms: 1, elapsed_us: 1000,
             ports: vec![crate::portscan::PortScanResult {
                 port, state: PortState::Open, open: true,
-                banner: None, fingerprint: None, latency_ms: 1, error: None }],
+                banner: None, fingerprint: None, latency_ms: 1, latency_us: 1000, error: None }],
         };
         let f = findings_from_ports(&report(143), Exposure::Public);
         assert!(has(&f, "ports.cleartext-protocol-open") && has(&f, "ports.sensitive-open"));

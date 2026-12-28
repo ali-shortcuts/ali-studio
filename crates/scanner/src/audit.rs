@@ -24,6 +24,15 @@ use crate::tls::{inspect_tls_at_monitored, CertValidity, TlsInspection};
 
 #[derive(Debug, Clone)]
 pub struct AuditOptions {
+    /// The authoritative probe list (wave 21). When non-empty, NO
+    /// section probes a port outside this list: the HTTP/TLS
+    /// sections run on `http_port`/`tls_port` only if that port is
+    /// listed (and open), otherwise on a suitable open listed port
+    /// (plain-HTTP fingerprint / known TLS port), otherwise they
+    /// are skipped with a summary saying so. The old behaviour —
+    /// `--ports=<custom>` still probing default 80/443 — is gone.
+    /// When empty, `http_port`/`tls_port` are probed directly
+    /// (section-only audit).
     pub ports: Vec<u16>,
     pub resolvers: Vec<String>,
     pub timeout: Duration,
@@ -141,6 +150,48 @@ fn audit_host_monitored(
     let mut signals: Vec<Signal> = Vec::new();
     let mut summaries: Vec<String> = Vec::new();
     let mut resolved: Vec<String> = Vec::new();
+    let audit_started = std::time::Instant::now();
+
+    // Wave 21: an invalid IP literal (256.256.256.256) is a
+    // validation error with zero network traffic, represented in
+    // summaries + confidence + monitor — not a DNS failure after
+    // probing default ports.
+    if crate::is_invalid_ip_literal(&host) {
+        let error = format!(
+            "invalid IP literal {host:?}: dotted numeric address is not a valid IPv4 address (each part must be 0..=255); not treated as a hostname, no ports probed"
+        );
+        summaries.push(format!("audit: {error}"));
+        signals.push(Signal::abstain(
+            "plugin.host.dnsconsistency",
+            EvidenceClass::Strong,
+            error.clone(),
+        ));
+        crate::monitor::record_error(monitor, parent, "host_audit", Some(&host), &error, |ev| {
+            ev.detail_int("ports_requested", options.ports.len() as i64)
+        });
+        let confidence = compute(&signals);
+        if let Some(op) = op {
+            op.finish_with(Outcome::Observed, |ev| {
+                ev.detail_bool("invalid_ip_literal", true)
+                    .detail_int("ports_requested", options.ports.len() as i64)
+                    .detail_int("latency_us", audit_started.elapsed().as_micros() as i64)
+            });
+        }
+        return HostAudit {
+            host,
+            resolved,
+            dns: None,
+            ports: None,
+            tls: None,
+            http: None,
+            email_auth: None,
+            confidence,
+            summaries,
+            started_at,
+            finished_at: unix_to_iso8601(now_unix()),
+            unproven: UNPROVEN.iter().map(|s| s.to_string()).collect(),
+        };
+    }
 
     // DNS consistency (hostnames only; IP literals have nothing to compare).
     let dns = if options.do_dns && host.parse::<std::net::IpAddr>().is_err() {
@@ -202,9 +253,48 @@ fn audit_host_monitored(
     };
 
     // TLS inspection + SAN signal (mr-scanner plugin.host.snisan classes).
-    let tls = if options.do_tls {
+    // Wave 21 port selection: see AuditOptions::ports.
+    let tls_port_choice: Option<u16> = if !options.do_tls {
+        None
+    } else if options.ports.is_empty() {
+        Some(options.tls_port)
+    } else if options.ports.contains(&options.tls_port)
+        && ports
+            .as_ref()
+            .map(|r| r.open_ports.contains(&options.tls_port))
+            .unwrap_or(true)
+    {
+        // Listed and open (re-probing a known-closed port only
+        // manufactures a refused particle + false findings; a
+        // listed-but-closed 443 falls through to derivation below).
+        Some(options.tls_port)
+    } else {
+        // Default 443 (or any unlisted tls_port) is never probed.
+        // A known TLS port that is listed AND open is used instead.
+        const TLS_PORTS: &[u16] = &[443, 8443, 9443, 993, 995, 465, 636, 853];
+        let derived = ports.as_ref().and_then(|report| {
+            TLS_PORTS.iter().copied().find(|p| report.open_ports.contains(p))
+        });
+        match derived {
+            Some(p) => {
+                summaries.push(format!(
+                    "tls: probing open listed port {p} (default {} not in --ports, not probed)",
+                    options.tls_port
+                ));
+                Some(p)
+            }
+            None => {
+                summaries.push(format!(
+                    "tls: skipped (no open TLS port in --ports {:?}; port {} not probed)",
+                    options.ports, options.tls_port
+                ));
+                None
+            }
+        }
+    };
+    let tls = if let Some(tls_port) = tls_port_choice {
         let inspection = inspect_tls_at_monitored(
-            &host, options.tls_port, options.timeout, now_unix(), monitor, parent,
+            &host, tls_port, options.timeout, now_unix(), monitor, parent,
         );
         match (&inspection.certificate, inspection.hostname_matches) {
             (Some(cert), Some(true)) => {
@@ -262,8 +352,71 @@ fn audit_host_monitored(
     };
 
     // Plain-HTTP audit (abstains, like the Kotlin header plugins).
-    let http = if options.do_http {
-        let audit = audit_http_monitored(&host, options.http_port, options.timeout, monitor, parent);
+    // Wave 21 port selection mirrors TLS, with one addition: a
+    // plain-HTTP service on a custom listed port is found via the
+    // port-scan fingerprint (or as the single unknown open port),
+    // so `--ports=<dev-server-port>` audits that service instead
+    // of default 80.
+    let http_port_choice: Option<u16> = if !options.do_http {
+        None
+    } else if options.ports.is_empty() {
+        Some(options.http_port)
+    } else if options.ports.contains(&options.http_port)
+        && ports
+            .as_ref()
+            .map(|r| r.open_ports.contains(&options.http_port))
+            .unwrap_or(true)
+    {
+        Some(options.http_port)
+    } else {
+        const HTTP_PORTS: &[u16] = &[80, 8000, 8080, 8008, 8888, 3000, 5000, 9000];
+        let derived = ports.as_ref().and_then(|report| {
+            let open: Vec<&crate::portscan::PortScanResult> =
+                report.ports.iter().filter(|r| r.open).collect();
+            // 1. Fingerprinted plain HTTP, any port.
+            open.iter()
+                .find(|r| {
+                    r.fingerprint.as_ref().map(|f| f.service)
+                        == Some(crate::checks::ServiceKind::Http)
+                })
+                .map(|r| r.port)
+                // 2. Known plain-HTTP port, open.
+                .or_else(|| HTTP_PORTS.iter().copied().find(|p| report.open_ports.contains(p)))
+                // 3. A single unknown open port: try plain HTTP
+                //    there (the custom-port dev server shape).
+                //    Identified non-HTTP services are never sent
+                //    an HTTP request by this fallback.
+                .or_else(|| {
+                    let unknown: Vec<u16> = open
+                        .iter()
+                        .filter(|r| {
+                            r.fingerprint.as_ref().map(|f| f.service)
+                                == Some(crate::checks::ServiceKind::Unknown)
+                        })
+                        .map(|r| r.port)
+                        .collect();
+                    if unknown.len() == 1 { Some(unknown[0]) } else { None }
+                })
+        });
+        match derived {
+            Some(p) => {
+                summaries.push(format!(
+                    "http: probing open listed port {p} (default {} not in --ports, not probed)",
+                    options.http_port
+                ));
+                Some(p)
+            }
+            None => {
+                summaries.push(format!(
+                    "http: skipped (no open plain-HTTP port in --ports {:?}; port {} not probed)",
+                    options.ports, options.http_port
+                ));
+                None
+            }
+        }
+    };
+    let http = if let Some(http_port) = http_port_choice {
+        let audit = audit_http_monitored(&host, http_port, options.timeout, monitor, parent);
         match audit.status {
             Some(status) => summaries.push(format!(
                 "http: status={} server={} security-headers score={} grade={} cookies={}",
@@ -281,7 +434,17 @@ fn audit_host_monitored(
         signals.push(Signal::abstain(
             "securityheader",
             EvidenceClass::Weak,
-            format!("header score {}", audit.header_audit.score),
+            match audit.status {
+                Some(status) => format!(
+                    "HTTP {status} on port {}: header score {} grade {}",
+                    audit.port, audit.header_audit.score, audit.header_audit.grade
+                ),
+                None => format!(
+                    "no HTTP response on port {} ({})",
+                    audit.port,
+                    audit.error.as_deref().unwrap_or("unknown")
+                ),
+            },
         ));
         Some(audit)
     } else {
@@ -311,13 +474,28 @@ fn audit_host_monitored(
         let outcome = if section_error { Outcome::Observed } else { Outcome::Ok };
         let open_ports = ports.as_ref().map(|r| r.open_ports.len()).unwrap_or(0);
         let http_status = http.as_ref().and_then(|h| h.status).unwrap_or(0);
+        // Wave 21 monitor representation: which ports were
+        // requested vs actually section-probed (or skipped because
+        // outside --ports / closed), exact latency, and the
+        // confidence verdict — the bug file alone must show that
+        // default 80/443 were not touched.
+        let ports_requested = options.ports.len();
+        let tls_probed_port = tls.as_ref().map(|t| t.port as i64).unwrap_or(-1);
+        let http_probed_port = http.as_ref().map(|h| h.port as i64).unwrap_or(-1);
+        let latency_us = audit_started.elapsed().as_micros() as i64;
+        let verdict = confidence.verdict.label().to_string();
         op.finish_with(outcome, |ev| {
             ev.detail_bool("dns_done", dns.is_some())
                 .detail_bool("ports_done", ports.is_some())
+                .detail_int("ports_requested", ports_requested as i64)
                 .detail_int("open_ports", open_ports as i64)
                 .detail_bool("tls_done", tls.is_some())
+                .detail_int("tls_probed_port", tls_probed_port)
                 .detail_bool("http_done", http.is_some())
+                .detail_int("http_probed_port", http_probed_port)
                 .detail_int("http_status", http_status as i64)
+                .detail_int("latency_us", latency_us)
+                .detail_text("confidence_verdict", &verdict)
         });
     }
     HostAudit {
@@ -373,7 +551,10 @@ mod tests {
         assert_eq!(audit.resolved, vec!["127.0.0.1"]);
         assert_eq!(audit.ports.as_ref().unwrap().open_ports, vec![http_port]);
         assert_eq!(audit.http.as_ref().unwrap().status, Some(200));
-        assert!(audit.tls.as_ref().unwrap().certificate.is_none());
+        // Wave 21: tls_port is outside --ports, so TLS is skipped
+        // entirely — the closed default is never probed.
+        assert!(audit.tls.is_none(), "{:?}", audit.summaries);
+        assert!(audit.summaries.iter().any(|s| s.contains("tls: skipped")), "{:?}", audit.summaries);
         // No decisive signal locally: SAN abstained, HTTP abstains.
         assert_eq!(audit.confidence.verdict, crate::confidence::Verdict::WeakSignalOnly);
         assert!(!audit.unproven.is_empty());
@@ -420,11 +601,82 @@ mod tests {
         let finish = events.iter()
             .find(|e| e["operation"] == "host_audit" && e["phase"] == "finish").unwrap();
         assert_eq!(start["correlation_id"], finish["correlation_id"]);
-        // TLS section failed (closed port) but the audit completed.
-        assert_eq!(finish["outcome"], "observed");
-        let tls = find(&events, "tls_inspect");
-        assert_eq!(tls["cause"]["code"], "SCANNER_CONNECTION_REFUSED");
-        assert_eq!(tls["parent_correlation_id"], start["correlation_id"]);
+        // Wave 21 monitor representation: TLS outside --ports is
+        // skipped (no refused tls_inspect particle), and the finish
+        // event names requested vs probed ports + exact latency.
+        assert_eq!(finish["outcome"], "ok", "{events:?}");
+        assert!(events.iter().all(|e| e["operation"] != "tls_inspect"), "{events:?}");
+        assert_eq!(finish["details"]["ports_requested"], 1);
+        assert_eq!(finish["details"]["tls_probed_port"], -1);
+        assert_eq!(finish["details"]["http_probed_port"], http_port);
+        assert!(finish["details"]["latency_us"].as_i64().unwrap() > 0);
+        assert_eq!(finish["details"]["confidence_verdict"], "WEAK_SIGNAL_ONLY");
+        let _ = find(&events, "host_audit");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wave21_audit_honors_ports_and_rejects_invalid_ip() {
+        // Only a custom plain-HTTP port is listed; defaults for
+        // http_port/tls_port (80/443) stay in the options exactly
+        // as the CLI passes them. The audit must HTTP-probe the
+        // custom port and never touch 80/443.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept() else { return };
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nServer: devserver/3.1\r\nContent-Length: 2\r\n\r\nok",
+                );
+            }
+        });
+        let audit = audit_host(
+            "127.0.0.1",
+            &AuditOptions {
+                ports: vec![port],
+                do_dns: false,
+                timeout: Duration::from_secs(2),
+                ..Default::default() // http_port=80, tls_port=443
+            },
+        );
+        assert_eq!(audit.http.as_ref().map(|h| h.port), Some(port), "{:?}", audit.summaries);
+        assert_eq!(audit.http.as_ref().unwrap().status, Some(200));
+        assert!(audit.tls.is_none(), "{:?}", audit.summaries);
+        assert!(audit.summaries.iter().any(|s| s.contains("not probed")), "{:?}", audit.summaries);
+        // Fingerprint found the plain-HTTP product on the custom port.
+        let fp = audit.ports.as_ref().unwrap().ports[0].fingerprint.as_ref().unwrap();
+        assert_eq!(fp.service, crate::checks::ServiceKind::Http, "{fp:?}");
+        assert_eq!(fp.product.as_deref(), Some("devserver"), "{fp:?}");
+        // No false TLS/header findings from unprobed defaults.
+        let findings = crate::catalog::findings_from_audit(&audit);
+        assert!(findings.iter().all(|f| !f.check_id.starts_with("tls.")), "{findings:?}");
+
+        // Listed port closed: sections skipped, zero findings.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let audit = audit_host(
+            "127.0.0.1",
+            &AuditOptions {
+                ports: vec![closed],
+                do_dns: false,
+                timeout: Duration::from_millis(500),
+                ..Default::default()
+            },
+        );
+        assert!(audit.http.is_none() && audit.tls.is_none(), "{:?}", audit.summaries);
+        assert!(crate::catalog::findings_from_audit(&audit).is_empty(),
+            "closed listed port produced findings");
+        assert!(audit.confidence.explanation.contains("Abstained")
+            || audit.confidence.explanation.contains("No check cast a vote"),
+            "{}", audit.confidence.explanation);
+
+        // Invalid IP: validation error, nothing probed.
+        let audit = audit_host("256.256.256.256", &AuditOptions::default());
+        assert!(audit.ports.is_none() && audit.http.is_none() && audit.tls.is_none());
+        assert!(audit.summaries[0].contains("invalid IP literal"), "{:?}", audit.summaries);
+        assert!(audit.confidence.explanation.contains("invalid IP literal"),
+            "{}", audit.confidence.explanation);
     }
 }

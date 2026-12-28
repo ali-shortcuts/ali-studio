@@ -615,9 +615,19 @@ pub fn wave18_skills() -> Vec<Arc<dyn Skill>> {
                 // Hard-split over-long sentences on word boundaries.
                 let mut rest = sentence.as_str();
                 while rest.chars().count() > max_chars {
-                    let cut = rest[..rest.char_indices().nth(max_chars).map(|(i, _)| i).unwrap_or(rest.len())]
+                    // Byte index just past the max_chars-th char.
+                    // The no-space fallback must be this boundary,
+                    // not `max_chars` bytes, which lands inside a
+                    // multibyte char and panics on split_at.
+                    let window_end = rest
+                        .char_indices()
+                        .nth(max_chars)
+                        .map(|(i, _)| i)
+                        .unwrap_or(rest.len());
+                    let cut = rest[..window_end]
                         .rfind(' ')
-                        .unwrap_or(max_chars.min(rest.len()));
+                        .filter(|&at| at > 0)
+                        .unwrap_or(window_end);
                     let (head, tail) = rest.split_at(cut);
                     chunks.push(head.trim().to_string());
                     rest = tail.trim_start();

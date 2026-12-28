@@ -973,6 +973,12 @@ fn cross_validate(set: &OptionSet, problems: &mut Vec<String>) {
     if !server.trim().is_empty() && crate::console::validate_server_url(server.trim()).is_err() {
         problems.push("reader.server_url must be https (http only for loopback)".into());
     }
+    for topic in split_list(&set.get_text("reader.topics")) {
+        if crate::classify::category_ref(&crate::api::normalize_category_id(&topic)).is_none() {
+            problems.push(format!("reader.topics holds unknown topic {topic:?}"));
+            break;
+        }
+    }
     for language in split_list(&set.get_text("sources.languages")) {
         if !matches!(language.as_str(), "fa" | "ps" | "en") {
             problems.push("sources.languages entries must be fa, ps or en".into());
@@ -1266,7 +1272,7 @@ impl OptionSet {
     pub fn to_reader_settings(&self) -> crate::console::ReaderSettings {
         let server = self.get_text("reader.server_url");
         let province = self.get_text("reader.followed_province");
-        crate::console::ReaderSettings {
+        let mut settings = crate::console::ReaderSettings {
             language: self.get_text("reader.language"),
             theme: self.get_text("reader.theme"),
             text_scale: self.get_int("reader.text_scale_percent") as f64 / 100.0,
@@ -1277,7 +1283,9 @@ impl OptionSet {
             topics: split_list(&self.get_text("reader.topics")),
             followed_province: (!province.trim().is_empty())
                 .then(|| province.trim().to_string()),
-        }
+        };
+        settings.normalize();
+        settings
     }
 
     pub fn to_reader_state(&self) -> crate::console::ReaderState {

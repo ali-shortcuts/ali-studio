@@ -35,7 +35,19 @@ pub enum OptValue {
 }
 impl OptValue {
     pub fn as_bool(&self) -> Option<bool> { if let OptValue::Bool(v) = self { Some(*v) } else { None } }
-    pub fn as_i64(&self) -> Option<i64> { match self { OptValue::Int(v) => Some(*v), OptValue::Float(v) => Some(*v as i64), _ => None } }
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            OptValue::Int(v) => Some(*v),
+            // NaN/inf/huge floats used to saturate silently to
+            // 0 / i64::MAX through the `as` cast.
+            OptValue::Float(v) if v.is_finite()
+                && *v >= i64::MIN as f64 && *v <= i64::MAX as f64 =>
+            {
+                Some(*v as i64)
+            }
+            _ => None,
+        }
+    }
     pub fn as_f64(&self) -> Option<f64> { match self { OptValue::Int(v) => Some(*v as f64), OptValue::Float(v) => Some(*v), _ => None } }
     pub fn as_text(&self) -> Option<&str> { if let OptValue::Text(v) = self { Some(v) } else { None } }
     pub fn kind_name(&self) -> &'static str {
@@ -191,7 +203,14 @@ fn validate_value(def: &OptionDef, value: &OptValue, errors: &mut Vec<String>) -
         },
         OptKind::Choice => match value.as_text() {
             Some(v) if def.choices.contains(&v) => Some(value.clone()),
-            Some(v) => { errors.push(format!("{id}: '{v}' is not one of {}", def.choices.join(", "))); None }
+            Some(v) => {
+                errors.push(format!(
+                    "{id}: '{}' is not one of {}",
+                    crate::bug_monitor::redact_text(&v.chars().take(64).collect::<String>()),
+                    def.choices.join(", ")
+                ));
+                None
+            }
             None => { errors.push(format!("{id}: expected choice text, got {}", value.kind_name())); None }
         },
         OptKind::Text => match value.as_text() {
@@ -211,10 +230,14 @@ fn validate_value(def: &OptionDef, value: &OptValue, errors: &mut Vec<String>) -
                         return None;
                     }
                 }
-                if id.ends_with("_url") && !v.is_empty()
-                    && !v.starts_with("https://") && !v.starts_with("http://") {
-                    errors.push(format!("{id}: URL must start with http:// or https://"));
-                    return None;
+                if id.ends_with("_url") && !v.is_empty() {
+                    // A prefix check accepted "http://" alone,
+                    // embedded credentials and padded values, and
+                    // rejected the valid uppercase scheme.
+                    if let Err(reason) = crate::validate::validate_http_url(v) {
+                        errors.push(format!("{id}: invalid URL: {reason}"));
+                        return None;
+                    }
                 }
                 Some(value.clone())
             }
@@ -232,13 +255,18 @@ pub fn validate_options(pairs: &[(String, OptValue)]) -> Result<OptionMap, Vec<S
     let mut map = defaults();
     let mut seen: Vec<&str> = Vec::new();
     for (id, value) in pairs {
+        // Error strings land in logs/monitor: an unknown id is
+        // user input (possibly a pasted secret or a forged log
+        // line), so echo only its safe stored form.
+        let shown = crate::bug_monitor::safe_stored_identifier(
+            &id.chars().take(128).collect::<String>());
         if seen.contains(&id.as_str()) {
-            errors.push(format!("{id}: given more than once"));
+            errors.push(format!("{shown}: given more than once"));
             continue;
         }
         seen.push(id.as_str());
         match find_option(id) {
-            None => errors.push(format!("{id}: unknown option")),
+            None => errors.push(format!("{shown}: unknown option")),
             Some(def) => {
                 if let Some(v) = validate_value(&def, value, &mut errors) {
                     map.insert(id.clone(), v);
@@ -285,7 +313,8 @@ pub fn apply_preset(preset_id: &str, overrides: &[(String, OptValue)])
 pub fn diff_from_defaults(map: &OptionMap) -> Vec<(String, OptValue)> {
     let base = defaults();
     map.iter().filter(|(k, v)| base.get(*k) != Some(*v)).map(|(k, v)| {
-        let redacted = find_option(k).map(|d| d.sensitive).unwrap_or(false);
+        // Unknown keys cannot be proven non-sensitive: redact.
+        let redacted = find_option(k).map(|d| d.sensitive).unwrap_or(true);
         (k.clone(), if redacted { OptValue::Text("<redacted>".into()) } else { v.clone() })
     }).collect()
 }
@@ -555,6 +584,10 @@ fn cross_validate(map: &OptionMap, errors: &mut Vec<String>) {
     if get_text(map, "config.bind_address") != "loopback"
         && !get_bool(map, "security.require_auth") {
         errors.push("security.require_auth: a non-loopback bind needs authentication".into());
+    }
+    if get_bool(map, "security.require_auth")
+        && get_text(map, "security.auth_mode") == "none" {
+        errors.push("security.auth_mode: require_auth needs a real auth mode, not \"none\"".into());
     }
     if get_bool(map, "security.allow_lan_access")
         && get_text(map, "config.bind_address") == "loopback" {

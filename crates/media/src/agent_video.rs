@@ -336,6 +336,209 @@ pub fn style_preset_by_id(id: &str) -> Option<StylePreset> {
     all_style_presets().into_iter().find(|s| s.id == want)
 }
 
+
+/// Video brief supplied by an upstream planner/agent (wave 21):
+/// a real title, timed script beats and a music direction, in
+/// the shape orchestration's `VideoBrief` serialises
+/// (`title`/`topic`/`hook`/`script_lines`/`music_mood`/
+/// `music_tempo_bpm`/`music_direction`), plus the generic
+/// `script` / `music` / `music_bed_id` spellings. Before this,
+/// a brief was silently ignored (unknown JSON field) and the
+/// plan fell back to a truncated narration-fragment title,
+/// generic script and no music. Explicit request fields always
+/// win over the brief; the brief only fills what is absent.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VideoBriefInput {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub hook: Option<String>,
+    #[serde(default)]
+    pub script: Option<String>,
+    /// Timed beats, e.g. "[0-3s hook] What makes ...?" — the
+    /// timing bracket is direction, not narration, and is stripped.
+    #[serde(default)]
+    pub script_lines: Vec<String>,
+    #[serde(default)]
+    pub music_mood: Option<String>,
+    #[serde(default)]
+    pub music_tempo_bpm: Option<u32>,
+    #[serde(default)]
+    pub music_direction: Option<String>,
+    #[serde(default)]
+    pub music_bed_id: Option<String>,
+    /// "bright-pad" | "none" | a mood word, or a MusicOptions object.
+    #[serde(default)]
+    pub music: Option<BriefMusic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BriefMusic {
+    Name(String),
+    Options(MusicOptions),
+}
+
+fn brief_script(brief: &VideoBriefInput) -> Option<String> {
+    if let Some(s) = brief.script.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    let lines: Vec<String> = brief.script_lines.iter()
+        .map(|l| {
+            let l = l.trim().trim_start_matches("- ").trim();
+            // Strip a leading "[0-3s hook]" timing bracket.
+            if l.starts_with('[') {
+                if let Some(end) = l.find(']') {
+                    return l[end + 1..].trim().to_string();
+                }
+            }
+            l.to_string()
+        })
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !lines.is_empty() {
+        return Some(lines.join("\n\n"));
+    }
+    brief.hook.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// Map a brief's music direction onto a native bed. The beds are
+/// synthesized pads, so this is a mood/tempo match, labelled as
+/// such in the plan decision — never a claim of the named genre.
+fn brief_music_bed(brief: &VideoBriefInput) -> Option<Option<&'static str>> {
+    // Some(None) = brief explicitly wants no music.
+    if let Some(id) = brief.music_bed_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if id.eq_ignore_ascii_case("none") {
+            return Some(None);
+        }
+        return MusicBed::from_id(id).map(|b| Some(b.id()));
+    }
+    // Mood is the primary signal; direction is production detail
+    // ("gentle fade in/out" must not turn a warm-acoustic brief
+    // into a calm bed). Direction only decides when mood is absent.
+    let mood = brief.music_mood.as_deref().unwrap_or("").trim().to_lowercase();
+    let text = if mood.is_empty() {
+        brief.music_direction.as_deref().unwrap_or("").to_lowercase()
+    } else {
+        mood
+    };
+    if text.trim().is_empty() && brief.music_tempo_bpm.is_none() {
+        return None;
+    }
+    if ["no music", "without music", "music off", "silence"].iter().any(|k| text.contains(k)) {
+        return Some(None);
+    }
+    let bed = if ["deep", "dark", "cinematic", "serious", "dramatic"].iter().any(|k| text.contains(k)) {
+        "deep-pad"
+    } else if ["calm", "neutral", "piano", "soft", "gentle", "restrained", "quiet"]
+        .iter().any(|k| text.contains(k))
+        || brief.music_tempo_bpm.is_some_and(|bpm| bpm <= 85)
+    {
+        "calm-pad"
+    } else {
+        // warm / bright / energetic / uplifting / folk / pop /
+        // electronic / acoustic, or a brisk tempo with no mood word.
+        "bright-pad"
+    };
+    Some(Some(bed))
+}
+
+/// Total duration implied by timed beats ("[14-15s close]" -> 15).
+/// The beats are the brief's own timing plan; ignoring them let a
+/// 15-second brief render at whatever the word-count estimate said.
+fn brief_target_secs(brief: &VideoBriefInput) -> Option<f64> {
+    let mut latest: Option<f64> = None;
+    for line in &brief.script_lines {
+        let line = line.trim().trim_start_matches("- ").trim();
+        let Some(rest) = line.strip_prefix('[') else { continue };
+        let Some(end) = rest.find(']') else { continue };
+        let timing = &rest[..end];
+        // "[0-3s hook]" / "[14-15s close]": take the range end.
+        let Some((_, range_end)) = timing.split_once('-') else { continue };
+        let num: String = range_end.trim().chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if let Ok(secs) = num.parse::<f64>() {
+            if secs.is_finite() && secs > 0.0 {
+                latest = Some(latest.map_or(secs, |l: f64| l.max(secs)));
+            }
+        }
+    }
+    latest.filter(|t| (3.0..=1800.0).contains(t))
+}
+
+/// "ducked -12 dB under narration" -> duck_db 12.
+fn brief_duck_db(brief: &VideoBriefInput) -> Option<f64> {
+    let text = brief.music_direction.as_deref()?.to_lowercase();
+    let pos = text.find("duck")?;
+    let rest = &text[pos..];
+    let num: String = rest.chars()
+        .skip_while(|c| !(c.is_ascii_digit() || *c == '-'))
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    let v: f64 = num.parse().ok()?;
+    let duck = v.abs();
+    (0.0..=24.0).contains(&duck).then_some(duck)
+}
+
+/// Parse the plain-text brief block orchestration embeds in a
+/// produce_video instruction:
+/// `video-brief title=".." topic=".."\nscript:\n- [0-3s hook] ..\n
+///  music: mood=.. tempo_bpm=92 direction=..`
+/// Returns (prompt-without-brief, brief).
+fn brief_from_instruction(prompt: &str) -> Option<(String, VideoBriefInput)> {
+    let start = prompt.find("video-brief title=")?;
+    let head = prompt[..start].trim().to_string();
+    let block = &prompt[start..];
+    let quoted = |key: &str| -> Option<String> {
+        let i = block.find(key)? + key.len();
+        let rest = block[i..].strip_prefix('"')?;
+        let mut end = 0;
+        let bytes = rest.as_bytes();
+        while end < bytes.len() {
+            if bytes[end] == b'\\' { end += 2; continue; }
+            if bytes[end] == b'"' { break; }
+            end += 1;
+        }
+        let raw = &rest[..end.min(rest.len())];
+        serde_json::from_str::<String>(&format!("\"{raw}\""))
+            .ok()
+            .or_else(|| Some(raw.to_string()))
+    };
+    let mut brief = VideoBriefInput {
+        title: quoted("title="),
+        topic: quoted("topic="),
+        ..Default::default()
+    };
+    for line in block.lines() {
+        let line = line.trim();
+        if let Some(beat) = line.strip_prefix("- ") {
+            brief.script_lines.push(beat.trim().to_string());
+        } else if let Some(music) = line.strip_prefix("music:") {
+            if let Some(i) = music.find("mood=") {
+                let rest = &music[i + 5..];
+                let mood = rest.split("tempo_bpm=").next().unwrap_or(rest).trim();
+                if !mood.is_empty() {
+                    brief.music_mood = Some(mood.to_string());
+                }
+            }
+            if let Some(i) = music.find("tempo_bpm=") {
+                let rest = &music[i + 10..];
+                let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                brief.music_tempo_bpm = num.parse().ok();
+            }
+            if let Some(i) = music.find("direction=") {
+                brief.music_direction = Some(music[i + 10..].trim().to_string());
+            }
+        }
+    }
+    if brief.title.is_none() && brief.script_lines.is_empty() && brief.music_mood.is_none() {
+        return None;
+    }
+    Some((head, brief))
+}
+
 // ------------------------------------------------------------------ request
 
 /// Everything the agent needs to make one video alone. Only `prompt`
@@ -344,6 +547,10 @@ pub fn style_preset_by_id(id: &str) -> Option<StylePreset> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentVideoRequest {
     pub prompt: String,
+    /// Upstream video brief (title/script/music); fills only
+    /// fields the request itself leaves absent (wave 21).
+    #[serde(default)]
+    pub brief: Option<VideoBriefInput>,
     #[serde(default)]
     pub title: Option<String>,
     /// Explicit narration script; wins over generated script.
@@ -418,7 +625,7 @@ fn default_true() -> bool {
 impl AgentVideoRequest {
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
-            prompt: prompt.into(), title: None, script: None,
+            prompt: prompt.into(), brief: None, title: None, script: None,
             research_notes: Vec::new(), research_files: Vec::new(),
             language: default_language(), style_id: None, template_id: None,
             preset_id: None, aspect: None, quality: None,
@@ -432,6 +639,97 @@ impl AgentVideoRequest {
         }
     }
 
+    /// Consume a video brief: title/script/music fill only what
+    /// the request leaves absent (explicit fields win). Returns
+    /// human-readable notes for the plan decisions.
+    pub fn apply_video_brief(&mut self, brief: &VideoBriefInput) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            if let Some(title) = brief.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                self.title = Some(title.to_string());
+                notes.push(format!("title from video brief: {title}"));
+            }
+        }
+        if self.script.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            if let Some(script) = brief_script(brief) {
+                notes.push(format!(
+                    "script from video brief: {} beat(s), {} words",
+                    script.split("\n\n").count(),
+                    script.split_whitespace().count()));
+                self.script = Some(script);
+            }
+        }
+        if self.target_duration_secs.is_none() {
+            if let Some(target) = brief_target_secs(brief) {
+                self.target_duration_secs = Some(target);
+                notes.push(format!(
+                    "target duration {target:.0}s from video brief timed beats"));
+            }
+        }
+        // Music: only an untouched auto selection is brief-driven.
+        if self.music.mode.trim().eq_ignore_ascii_case("auto") {
+            match &brief.music {
+                Some(BriefMusic::Options(opts)) => {
+                    self.music = opts.clone();
+                    notes.push("music options from video brief".into());
+                }
+                Some(BriefMusic::Name(name)) => {
+                    let name = name.trim();
+                    if name.eq_ignore_ascii_case("none") {
+                        self.music.mode = "none".into();
+                        notes.push("music: none (video brief)".into());
+                    } else if let Some(bed) = MusicBed::from_id(name) {
+                        self.music.mode = "bed".into();
+                        self.music.bed_id = Some(bed.id().into());
+                        notes.push(format!("music bed {} from video brief", bed.id()));
+                    } else {
+                        let mut mood_brief = brief.clone();
+                        mood_brief.music_mood = Some(name.to_string());
+                        if let Some(bed) = brief_music_bed(&mood_brief) {
+                            match bed {
+                                Some(id) => {
+                                    self.music.mode = "bed".into();
+                                    self.music.bed_id = Some(id.into());
+                                    notes.push(format!(
+                                        "music mood {name:?} from video brief -> native {id} bed"));
+                                }
+                                None => {
+                                    self.music.mode = "none".into();
+                                    notes.push("music: none (video brief)".into());
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if let Some(bed) = brief_music_bed(brief) {
+                        match bed {
+                            Some(id) => {
+                                self.music.mode = "bed".into();
+                                self.music.bed_id = Some(id.into());
+                                notes.push(format!(
+                                    "music direction {:?} tempo {:?} from video brief -> native {id} bed (synthesized pad, mood-matched)",
+                                    brief.music_mood.as_deref().unwrap_or(""),
+                                    brief.music_tempo_bpm));
+                            }
+                            None => {
+                                self.music.mode = "none".into();
+                                notes.push("music: none (video brief)".into());
+                            }
+                        }
+                    }
+                }
+            }
+            if self.music.mode == "bed" {
+                if let Some(duck) = brief_duck_db(brief) {
+                    self.music.duck_db = duck;
+                    notes.push(format!("music duck {duck:.0} dB from video brief"));
+                }
+            }
+        }
+        notes
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let prompt = self.prompt.trim();
         if prompt.chars().count() < 8 {
@@ -439,6 +737,25 @@ impl AgentVideoRequest {
         }
         if prompt.chars().count() > 4000 {
             return Err("prompt over 4000 characters refused".into());
+        }
+        if let Some(brief) = &self.brief {
+            if brief.title.as_deref().is_some_and(|t| t.chars().count() > 200) {
+                return Err("brief title over 200 characters refused".into());
+            }
+            if brief.script_lines.len() > 64
+                || brief.script.as_deref().is_some_and(|s| s.len() > 100_000)
+                || brief.script_lines.iter().map(|l| l.len()).sum::<usize>() > 100_000
+            {
+                return Err("brief script bounded at 64 lines / 100000 bytes".into());
+            }
+            if brief.music_tempo_bpm.is_some_and(|bpm| !(20..=300).contains(&bpm)) {
+                return Err("brief music_tempo_bpm must be 20..=300".into());
+            }
+            if let Some(id) = brief.music_bed_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !id.eq_ignore_ascii_case("none") && MusicBed::from_id(id).is_none() {
+                    return Err(format!("unknown music bed in brief: {id}"));
+                }
+            }
         }
         if self.research_notes.len() > 64 || self.research_files.len() > 8 {
             return Err("research bounded at 64 notes / 8 files".into());
@@ -742,11 +1059,40 @@ fn write_script(req: &AgentVideoRequest, research: &ResearchNotes,
         .map(|s| ensure_sentence(s))
         .collect();
     if body.is_empty() {
-        let hints = template_by_id(template_id)
-            .map(|t| t.scene_hints.to_vec()).unwrap_or_default();
+        // Topic-specific structural beats (wave 21): the template's
+        // scene hints are production direction ("Hook in the first
+        // scene") and must never be narrated or subtitled. These
+        // lines name the actual topic and invent no facts about it;
+        // the plan still warns this is a structural draft.
+        let beats: Vec<String> = match template_id {
+            "promo" | "social-short" | "product-demo" => vec![
+                format!("Here is {topic} up close, so you can judge it for yourself."),
+                format!("Look at the details of {topic} that matter most."),
+                format!("This is {topic}, ready for you today."),
+            ],
+            "news" | "weather-update" => vec![
+                format!("Here is what is happening with {topic}."),
+                format!("The key detail on {topic} is worth knowing before you decide."),
+                format!("We will keep following {topic} as it develops."),
+            ],
+            "tutorial" | "kids-lesson" | "language-lesson" | "explainer" => vec![
+                format!("Start with the basics of {topic}, one step at a time."),
+                format!("Next, see how {topic} works in practice."),
+                format!("Now you know the essentials of {topic}."),
+            ],
+            "fitness-workout" => vec![
+                format!("Warm up gently, then begin {topic} at your own pace."),
+                "Keep your form steady and breathe through every rep.".to_string(),
+                "Finish strong, then cool down and stretch.".to_string(),
+            ],
+            _ => vec![
+                format!("Take a closer look at {topic}."),
+                format!("Here is the part of {topic} that matters most."),
+                format!("That is {topic}, in short."),
+            ],
+        };
         for i in 0..body_slots {
-            let hint = hints.get(i % hints.len().max(1)).copied().unwrap_or("The main point");
-            body.push(ensure_sentence(&format!("{hint}: {topic}")));
+            body.push(ensure_sentence(&beats[i % beats.len()]));
         }
     }
     let mut paragraphs = vec![hook];
@@ -926,6 +1272,29 @@ fn preset_variant(preset_id: &str, quality: Quality) -> String {
 /// except reading caller-supplied research files).
 pub fn plan_agent_video(req: &AgentVideoRequest) -> Result<AgentVideoPlan, String> {
     req.validate()?;
+    // Wave 21: consume an upstream video brief (structured field,
+    // or the plain-text brief block embedded in the prompt) so its
+    // title/script/music actually reach the plan instead of a
+    // truncated title fragment, generic script and no music.
+    // Explicit request fields win; the brief fills the gaps.
+    let mut effective = req.clone();
+    let mut brief_notes: Vec<String> = Vec::new();
+    let mut brief_script_applied = false;
+    if let Some(brief) = &req.brief {
+        let had_script = effective.script.as_deref()
+            .map(str::trim).filter(|s| !s.is_empty()).is_some();
+        brief_notes = effective.apply_video_brief(brief);
+        brief_script_applied = !had_script && effective.script.is_some();
+    } else if let Some((head, brief)) = brief_from_instruction(&req.prompt) {
+        if head.chars().count() >= 8 {
+            effective.prompt = head;
+        }
+        let had_script = effective.script.as_deref()
+            .map(str::trim).filter(|s| !s.is_empty()).is_some();
+        brief_notes = effective.apply_video_brief(&brief);
+        brief_script_applied = !had_script && effective.script.is_some();
+    }
+    let req = &effective;
     let style = req.style_id.as_deref().and_then(style_preset_by_id);
     let research = build_research(req)?;
     let tone = req.tone.or(style.as_ref().map(|s| s.tone)).unwrap_or(Tone::Friendly);
@@ -978,6 +1347,17 @@ pub fn plan_agent_video(req: &AgentVideoRequest) -> Result<AgentVideoPlan, Strin
         d.value = script_source.clone();
         d.reason = format!("{} words of narration ({})",
                            script.split_whitespace().count(), script_source);
+    }
+    let script_source = if brief_script_applied && script_source == "explicit" {
+        "video-brief".to_string()
+    } else {
+        script_source
+    };
+    for d in decisions.iter_mut().filter(|d| d.field == "script") {
+        d.value = script_source.clone();
+    }
+    for note in &brief_notes {
+        decide(&mut decisions, "video_brief", note, "upstream brief consumed; explicit request fields win".into());
     }
     if script_source == "generated-from-prompt" {
         warnings.push(
@@ -1080,6 +1460,49 @@ pub fn plan_agent_video(req: &AgentVideoRequest) -> Result<AgentVideoPlan, Strin
     render_options.title_cards = req.title_cards;
     render_options.music_gain_db = req.music.gain_db;
     render_options.duck_db = req.music.duck_db;
+    // Duration (wave 21): a duration named in the prompt itself
+    // ("make a 15 second video") is the user's request and wins
+    // over a caller-supplied default target; brief timed beats
+    // fill target_duration_secs when neither is present. Scene
+    // timing is fitted to exactly that total (after intro/outro
+    // removal above), and the renderer time-compresses speech to
+    // honour it. Only a target wildly off the script length
+    // (scale outside 0.5..=2.5) is left unfitted, with a warning.
+    let effective_target = plan.target_duration_secs.or(req.target_duration_secs);
+    if let (Some(prompt_target), Some(caller_target)) =
+        (plan.target_duration_secs, req.target_duration_secs)
+    {
+        if (prompt_target - caller_target).abs() > 0.01 {
+            decide(&mut decisions, "target_duration_secs",
+                   &format!("{prompt_target:.0}"),
+                   format!("duration named in the prompt wins over the \
+                            caller target {caller_target:.0}s"));
+        }
+    }
+    if let Some(target) = effective_target {
+        let current = project.total_duration_secs();
+        let ratio = target / current;
+        if (0.5..=2.5).contains(&ratio) {
+            if (current - target).abs() > 0.01 {
+                crate::studio_project::fit_project_to_duration(&mut project, target);
+            }
+            render_options.target_duration_secs = Some(target);
+            decide(&mut decisions, "duration_fit", &format!("{target:.0}s"),
+                   format!("scene timing fitted to exactly {target:.0}s \
+                            (was {current:.1}s); speech time-compressed/padded \
+                            by the renderer, narration never truncated"));
+            if ratio < 0.85 && !warnings.iter().any(|w| w.contains("time-compressed")) {
+                warnings.push(format!(
+                    "narration is time-compressed to honour the {target:.0}s target \
+                     (script naturally runs about {current:.0}s)"));
+            }
+        } else {
+            render_options.target_duration_secs = None;
+            warnings.push(format!(
+                "estimated {current:.0}s cannot honestly fit the {target:.0}s target; \
+                 narration is never truncated to fit"));
+        }
+    }
     let music_label = match music_mode.as_str() {
         "none" => "none".to_string(),
         "user-file" => {
@@ -1114,16 +1537,6 @@ pub fn plan_agent_video(req: &AgentVideoRequest) -> Result<AgentVideoPlan, Strin
     }
     let voiceover_plan = plan_voiceover(&project, &provider);
     let estimated = project.total_duration_secs();
-    if let Some(target) = req.target_duration_secs.or(plan.target_duration_secs) {
-        if estimated > target * 1.3 {
-            warnings.push(format!(
-                "estimated {estimated:.0}s exceeds the {target:.0}s target; \
-                 narration is never truncated to fit"));
-        } else if estimated < target * 0.6 {
-            warnings.push(format!(
-                "estimated {estimated:.0}s is well under the {target:.0}s target"));
-        }
-    }
     let title = plan.project_name.clone();
     let output_name = req.output_name.clone()
         .unwrap_or_else(|| {
@@ -1647,6 +2060,7 @@ pub fn agent_video_catalogue() -> Value {
         "transitions": ["cut", "fade", "dissolve", "slide-left"],
         "visual_modes": ["template-cards", "gradient-posters", "user-assets"],
         "tones": ["friendly", "professional", "energetic", "calm", "news", "playful"],
+        "brief": "optional upstream video brief {title, script|script_lines, music_mood, music_tempo_bpm, music_direction} (or music/music_bed_id); fills title/script/music only where the request is silent, explicit fields win",
         "batch": "1..=32 requests, sequential, duplicate output names refused",
         "honesty": "research/script/visuals/voice/music labels are recorded in every report; \
                     tone placeholder is never speech; generated visuals are not footage",
@@ -1814,6 +2228,143 @@ mod tests {
         let plan = plan_agent_video(&req).unwrap();
         assert_eq!(plan.script_source, "explicit");
         assert_eq!(plan.scenes.len(), 2);
+    }
+
+    #[test]
+    fn video_brief_title_script_music_are_consumed() {
+        // Wave 21: orchestration VideoBrief shape via JSON dispatch.
+        let out = dispatch_agent_video("plan", &json!({"request": {
+            "prompt": "Make a 15 second vertical video ad for a Kabul bakery opening",
+            "brief": {
+                "title": "Kabul Bakery Opening",
+                "topic": "a kabul bakery opening",
+                "hook": "What makes a kabul bakery opening worth a closer look?",
+                "script_lines": [
+                    "[0-3s hook] What makes a kabul bakery opening worth a closer look?",
+                    "[3-7s] Here is a kabul bakery opening up close.",
+                    "[14-15s close] That is a kabul bakery opening. Follow for the next one."
+                ],
+                "music_mood": "warm acoustic",
+                "music_tempo_bpm": 92,
+                "music_direction": "generated/royalty-free warm acoustic bed, ducked -12 dB under narration, gentle fade in/out"
+            }
+        }})).unwrap();
+        assert_eq!(out["title"], "Kabul Bakery Opening", "{out}");
+        assert_eq!(out["script_source"], "video-brief");
+        assert!(out["script"].as_str().unwrap().contains("worth a closer look"));
+        assert!(!out["script"].as_str().unwrap().contains("[0-3s"), "timing bracket is not narration");
+        assert!(out["music_label"].as_str().unwrap().contains("bright-pad"), "{}", out["music_label"]);
+        assert_eq!(out["render_options"]["music_bed_id"], "bright-pad");
+        assert_eq!(out["render_options"]["duck_db"], 12.0);
+        // Wave 21 cycle 2: the requested 15s is honoured exactly in
+        // the plan, the intro card is the brief title (never the
+        // generic template word "Promo"), and no generic card text
+        // reaches narration/subtitles.
+        assert_eq!(out["estimated_duration_secs"], 15.0, "{out}");
+        assert_eq!(out["render_options"]["target_duration_secs"], 15.0);
+        let scenes = out["scenes"].as_array().unwrap();
+        assert_eq!(scenes[0]["title"], "Kabul Bakery Opening");
+        assert_eq!(scenes[0]["narration"], "Kabul Bakery Opening");
+        assert!(scenes.iter().all(|s| s["narration"] != "Promo"
+            && s["narration"] != "Get started"), "{scenes:?}");
+        assert_eq!(scenes.last().unwrap()["narration"], "");
+        assert!(out["decisions"].as_array().unwrap().iter()
+            .any(|d| d["field"] == "video_brief"));
+
+        // Plain-text brief block embedded in the prompt (the
+        // produce_video instruction shape) is consumed the same way.
+        let mut req = AgentVideoRequest::new(
+            "produce video file for goal: Make a 15 second vertical video ad for a Kabul bakery opening\n\
+             video-brief title=\"Kabul Bakery Opening\" topic=\"a kabul bakery opening\"\n\
+             script:\n\
+             - [0-3s hook] What makes a kabul bakery opening worth a closer look?\n\
+             - [14-15s close] That is a kabul bakery opening. Follow for the next one.\n\
+             music: mood=warm acoustic tempo_bpm=92 direction=generated bed, ducked -12 dB under narration\n\
+             honesty: structural brief only");
+        req.scene_count = Some(3);
+        // A caller default target must not override the 15s the
+        // user actually asked for in the prompt.
+        req.target_duration_secs = Some(12.0);
+        let plan = plan_agent_video(&req).unwrap();
+        assert_eq!(plan.title, "Kabul Bakery Opening");
+        assert_eq!(plan.script_source, "video-brief");
+        assert!(plan.music_label.contains("bright-pad"), "{}", plan.music_label);
+        assert_eq!(plan.render_options.duck_db, 12.0);
+        assert_eq!(plan.estimated_duration_secs, 15.0);
+        assert_eq!(plan.render_options.target_duration_secs, Some(15.0));
+
+        // Explicit request fields win over the brief.
+        req.title = Some("Explicit Title".into());
+        req.script = Some("Explicit narration line one. Explicit line two.".into());
+        req.music = MusicOptions { mode: "none".into(), ..Default::default() };
+        let plan = plan_agent_video(&req).unwrap();
+        assert_eq!(plan.title, "Explicit Title");
+        assert_eq!(plan.script_source, "explicit");
+        assert_eq!(plan.music_label, "none");
+    }
+
+    #[test]
+    fn generated_script_is_topic_specific_and_duration_fitted() {
+        // No brief, no notes: narration must name the topic, never
+        // leak template scene hints ("Hook in the first scene") or
+        // the generic intro word, and 15s means 15s.
+        let req = AgentVideoRequest::new(
+            "Make a 15 second vertical video ad for a Kabul bakery opening \
+             with bright music");
+        let plan = plan_agent_video(&req).unwrap();
+        assert!(plan.script.contains("Kabul bakery opening"), "{}", plan.script);
+        assert!(!plan.script.contains("Hook in the first scene"), "{}", plan.script);
+        assert!(plan.scenes.iter().all(|s| s.narration != "Promo"
+            && !s.narration.contains("Hook in the first scene")));
+        assert_eq!(plan.estimated_duration_secs, 15.0);
+        assert!(plan.music_label.contains("bright-pad"), "{}", plan.music_label);
+        assert!(!plan.title.is_empty() && plan.title != "Promo");
+    }
+
+    #[test]
+    fn run_honours_requested_15_seconds_live() {
+        if find_on_path("ffmpeg").is_none() {
+            return; // planning assertions above still cover the fit
+        }
+        let dir = std::env::temp_dir()
+            .join(format!("unified-agent-video-15s-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut req = AgentVideoRequest::new(
+            "Make a 15 second vertical video ad for a Kabul bakery opening");
+        req.brief = Some(VideoBriefInput {
+            title: Some("Kabul Bakery Opening".into()),
+            topic: Some("a kabul bakery opening".into()),
+            hook: Some("What makes a kabul bakery opening worth a closer look?".into()),
+            script_lines: vec![
+                "[0-3s hook] What makes a kabul bakery opening worth a closer look?".into(),
+                "[3-7s] Here is a kabul bakery opening up close - watch the details most people miss.".into(),
+                "[7-11s] The part that matters: how a kabul bakery opening actually works, step by step.".into(),
+                "[11-14s] One concrete example, shown on screen, so you can judge it yourself.".into(),
+                "[14-15s close] That is a kabul bakery opening. Follow for the next one, and tell us what to cover next.".into(),
+            ],
+            music_mood: Some("warm acoustic".into()),
+            music_tempo_bpm: Some(92),
+            music_direction: Some(
+                "generated/royalty-free warm acoustic bed, ducked -12 dB under narration".into()),
+            ..Default::default()
+        });
+        req.quality = Some(Quality::Draft);
+        req.posters = false;
+        req.output_name = Some("kabul-bakery-15s".into());
+        let report = run_agent_video(&req, &dir).unwrap();
+        assert!(report.ok, "qc failed: {:?}", report.qc.checks.iter()
+            .filter(|c| c.status == QcStatus::Fail).collect::<Vec<_>>());
+        assert!((report.duration_secs - 15.0).abs() <= 0.5,
+                "requested 15s, rendered {:.2}s", report.duration_secs);
+        assert_eq!(report.title, "Kabul Bakery Opening");
+        assert!(report.music_label.contains("bright-pad"), "{}", report.music_label);
+        assert!(report.verification.ok, "{:?}", report.verification.problems);
+        let srt = std::fs::read_to_string(&report.subtitle_srt).unwrap();
+        assert!(srt.contains("Kabul Bakery Opening"), "{srt}");
+        assert!(srt.contains("worth a closer look"), "{srt}");
+        assert!(!srt.lines().any(|l| l.trim() == "Promo" || l.trim() == "Get started"),
+                "{srt}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

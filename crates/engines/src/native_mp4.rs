@@ -84,27 +84,35 @@ struct BoxRef<'a> {
 }
 
 fn read_boxes<'a>(data: &'a [u8], start: usize, end: usize) -> EResult<Vec<BoxRef<'a>>> {
+    // `end` is the parent box end (or file end at top level); a
+    // child may never claim bytes past it.
+    let limit = end.min(data.len());
     let mut out = Vec::new();
     let mut pos = start;
-    while pos + 8 <= end.min(data.len()) {
+    while pos.checked_add(8).is_some_and(|h| h <= limit) {
         let size32 = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
         let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
         let (header, size) = if size32 == 1 {
-            if pos + 16 > data.len() {
+            if pos + 16 > limit {
                 return Err(err("mp4: truncated 64-bit box size"));
             }
-            (
-                16usize,
-                u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize,
-            )
+            let size64 = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap());
+            let size = usize::try_from(size64).map_err(|_| {
+                err(format!(
+                    "mp4: box {} at {pos} claims an unrepresentable size of {size64} bytes",
+                    String::from_utf8_lossy(&kind)
+                ))
+            })?;
+            (16usize, size)
         } else if size32 == 0 {
-            (8usize, end.min(data.len()) - pos)
+            (8usize, limit - pos)
         } else {
             (8usize, size32)
         };
-        if size < header || pos + size > data.len() {
+        let box_end = pos.checked_add(size).filter(|e| *e <= limit);
+        if size < header || box_end.is_none() {
             return Err(err(format!(
-                "mp4: box {} at {pos} claims {size} bytes past end of file",
+                "mp4: box {} at {pos} claims {size} bytes past end of its parent/file",
                 String::from_utf8_lossy(&kind)
             )));
         }
@@ -1051,5 +1059,31 @@ mod tests {
         assert_eq!(joined_demux.packets.len(), 6);
         assert!(joined_demux.probe.duration_s.unwrap() > 0.19);
         assert!(demux_mp4(b"junk junk junk junk").is_err());
+    }
+
+    #[test]
+    fn parse_mp4_rejects_malformed_box_sizes_without_panicking() {
+        let bx = |kind: &[u8; 4], payload: &[u8]| {
+            let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        };
+        let ftyp = bx(b"ftyp", b"isom\x00\x00\x02\x00isomiso2");
+        // 64-bit largesize so large the end offset would overflow.
+        let mut huge = ftyp.clone();
+        huge.extend_from_slice(&1u32.to_be_bytes());
+        huge.extend_from_slice(b"free");
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        huge.extend_from_slice(&[0u8; 16]);
+        assert!(parse_mp4(&huge).is_err(), "overflowing largesize must be an error");
+        // Child box claiming bytes past its parent (but inside the file).
+        let mut child = 100u32.to_be_bytes().to_vec();
+        child.extend_from_slice(b"mvhd");
+        child.extend_from_slice(&[0u8; 20]);
+        let mut nested = ftyp;
+        nested.extend_from_slice(&bx(b"moov", &child));
+        nested.extend_from_slice(&[0u8; 100]);
+        assert!(parse_mp4(&nested).is_err(), "child past parent must be an error");
     }
 }

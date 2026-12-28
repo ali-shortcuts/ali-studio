@@ -1390,8 +1390,11 @@ pub fn parse_mlt_xml(text: &str, fps: f64) -> EResult<ImportedTimeline> {
         let start = xml_attr(tag, "in")
             .and_then(|tc| parse_timecode(&tc, fps))
             .ok_or_else(|| err("input", "MLT import: entry lacks valid in timecode"))?;
+        // MLT out is the inclusive last frame; the clip's
+        // exclusive end is one frame past it.
         let end_s = xml_attr(tag, "out")
             .and_then(|tc| parse_timecode(&tc, fps))
+            .map(|out_s| out_s + 1.0 / fps)
             .ok_or_else(|| err("input", "MLT import: entry lacks valid out timecode"))?;
         clips.push(Clip::new(name, resource, start, end_s)?);
         rest = &block[end + 2..];

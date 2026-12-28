@@ -1,0 +1,11 @@
+[package]
+name = "agent-ext-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room native Rust agent ops/security: secret scanning, dependency inventory/SBOM subset, eval scoring, sandbox policy checking, trajectory replay. Defensive only."
+readme = "README.md"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

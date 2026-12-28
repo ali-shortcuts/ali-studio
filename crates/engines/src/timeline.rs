@@ -58,15 +58,38 @@ pub fn timeline_offsets(clips: &[Clip]) -> Vec<f64> {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
+    // XML 1.0 forbids most C0 controls outright (escaping cannot
+    // save them); replace them so the document stays parseable.
+    let cleaned: String = s
+        .chars()
+        .map(|c| if (c as u32) < 0x20 && c != '\t' { ' ' } else { c })
+        .collect();
+    cleaned
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
 
+/// Flatten a string onto one line: CR is a line boundary in EDL
+/// readers and in Python source, so a stray CR in a title/name
+/// must never start a new record or statement.
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if (c as u32) < 0x20 || c == '\u{7f}' { ' ' } else { c })
+        .collect()
+}
+
+/// Frame rate usable for frame-based interchange: below 1fps the
+/// rounded rate collapses to 0 (a `1/0s` FCPXML frameDuration,
+/// `fps = 0` in Blender), so fall back to 25 like other bad rates.
+fn frame_rate(fps: f64) -> f64 {
+    if fps >= 1.0 && fps.is_finite() { fps } else { 25.0 }
+}
+
 /// HH:MM:SS:FF timecode at `fps` (non-drop-frame).
 pub fn timecode(seconds: f64, fps: f64) -> String {
-    let fps = if fps > 0.0 && fps.is_finite() { fps } else { 25.0 };
+    let fps = frame_rate(fps);
     let total_frames = (seconds.max(0.0) * fps).round() as u64;
     let f = (total_frames as f64 % fps.round().max(1.0)) as u64;
     let total_s = total_frames as f64 / fps;
@@ -80,7 +103,7 @@ pub fn edl_cmx3600(title: &str, clips: &[Clip], fps: f64) -> EResult<String> {
         return Err(EngineError::input("EDL needs at least one clip"));
     }
     let offsets = timeline_offsets(clips);
-    let mut out = format!("TITLE: {}\nFCM: NON-DROP FRAME\n\n", title.replace('\n', " "));
+    let mut out = format!("TITLE: {}\nFCM: NON-DROP FRAME\n\n", one_line(title));
     for (i, clip) in clips.iter().enumerate() {
         let rec_in = offsets[i];
         let rec_out = rec_in + clip.duration_s();
@@ -91,8 +114,8 @@ pub fn edl_cmx3600(title: &str, clips: &[Clip], fps: f64) -> EResult<String> {
             timecode(clip.end_s, fps),
             timecode(rec_in, fps),
             timecode(rec_out, fps),
-            clip.name.replace('\n', " "),
-            clip.source.replace('\n', " "),
+            one_line(&clip.name),
+            one_line(&clip.source),
         ));
     }
     Ok(out)
@@ -101,7 +124,7 @@ pub fn edl_cmx3600(title: &str, clips: &[Clip], fps: f64) -> EResult<String> {
 /// OpenTimelineIO-shaped JSON (schema names/fields of the public
 /// OTIO format; authored here, not via the OTIO library).
 pub fn otio_json(title: &str, clips: &[Clip], fps: f64) -> Value {
-    let rate = if fps > 0.0 && fps.is_finite() { fps } else { 25.0 };
+    let rate = frame_rate(fps);
     let rt = |s: f64| json!({"OTIO_SCHEMA": "RationalTime.1",
         "rate": rate, "value": (s * rate).round()});
     json!({
@@ -133,10 +156,13 @@ pub fn mlt_xml(title: &str, clips: &[Clip], fps: f64) -> String {
             xml_escape(&c.name),
             timecode(c.end_s, fps)
         ));
+        // MLT in/out are inclusive frame positions: the last
+        // frame of a clip ending at end_s starts one frame earlier.
+        let out_s = (c.end_s - 1.0 / frame_rate(fps)).max(c.start_s);
         entries.push_str(&format!(
             "    <entry producer=\"clip{i}\" in=\"{}\" out=\"{}\"/>\n",
             timecode(c.start_s, fps),
-            timecode(c.end_s, fps)
+            timecode(out_s, fps)
         ));
     }
     format!(
@@ -147,7 +173,8 @@ pub fn mlt_xml(title: &str, clips: &[Clip], fps: f64) -> String {
 
 /// FCPXML 1.10-shaped document with one sequence/spine of clips.
 pub fn fcpxml(title: &str, clips: &[Clip], fps: f64, width: u32, height: u32) -> String {
-    let rate = if fps > 0.0 && fps.is_finite() { fps } else { 25.0 };
+    let rate = frame_rate(fps);
+    let (width, height) = (if width == 0 { 1920 } else { width }, if height == 0 { 1080 } else { height });
     let rat = |s: f64| format!("{}/{}s", (s * rate).round() as i64, rate.round() as i64);
     let offsets = timeline_offsets(clips);
     let mut assets = String::new();
@@ -194,11 +221,11 @@ pub fn obs_scene_json(title: &str, clips: &[Clip]) -> Value {
 /// any rendering) is Blender's, labelled engine-driven elsewhere.
 /// User strings are JSON-encoded, never interpolated raw.
 pub fn blender_vse_script(title: &str, clips: &[Clip], fps: f64) -> String {
-    let rate = if fps > 0.0 && fps.is_finite() { fps } else { 25.0 };
+    let rate = frame_rate(fps);
     let offsets = timeline_offsets(clips);
     let mut lines = vec![
         "import bpy, json".to_string(),
-        format!("# {} - generated strip layout; rendering stays Blender's", title.replace('\n', " ")),
+        format!("# {} - generated strip layout; rendering stays Blender's", one_line(title)),
         "scene = bpy.context.scene".to_string(),
         format!("scene.render.fps = {}", rate.round() as i64),
         "seq = scene.sequence_editor_create()".to_string(),
@@ -216,7 +243,7 @@ pub fn blender_vse_script(title: &str, clips: &[Clip], fps: f64) -> String {
         ));
         lines.push(format!(
             "strip.frame_final_duration = {}",
-            (c.duration_s() * rate).round() as i64
+            ((c.duration_s() * rate).round() as i64).max(1)
         ));
         let _ = i;
     }
@@ -227,6 +254,14 @@ pub fn blender_vse_script(title: &str, clips: &[Clip], fps: f64) -> String {
 
 /// Merge overlapping or touching [start, end] intervals, sorted.
 pub fn merge_intervals(mut intervals: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    // A reversed pair denotes the same span; normalise instead
+    // of silently dropping it (a dropped remove-interval in
+    // keep_intervals would keep footage meant to be cut).
+    for (a, b) in intervals.iter_mut() {
+        if b < a {
+            std::mem::swap(a, b);
+        }
+    }
     intervals.retain(|(s, e)| e > s && s.is_finite() && e.is_finite());
     intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut out: Vec<(f64, f64)> = Vec::new();
@@ -241,7 +276,7 @@ pub fn merge_intervals(mut intervals: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
 
 /// Complement of `remove` inside [0, duration]: the keep intervals.
 pub fn keep_intervals(duration_s: f64, remove: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
-    if !(duration_s > 0.0) {
+    if !(duration_s > 0.0) || !duration_s.is_finite() {
         return Vec::new();
     }
     let merged = merge_intervals(
@@ -293,7 +328,7 @@ pub fn silence_intervals(
     threshold_db: f64,
     min_silence_s: f64,
 ) -> Vec<(f64, f64)> {
-    if !(step_s > 0.0) {
+    if !(step_s > 0.0) || !step_s.is_finite() {
         return Vec::new();
     }
     let mut sorted: Vec<(f64, f64)> =
@@ -303,6 +338,12 @@ pub fn silence_intervals(
     let mut run_start: Option<f64> = None;
     let mut prev_t = 0.0;
     for (t, level) in &sorted {
+        // A gap wider than the sample step means the span between
+        // samples was never measured; it cannot extend a run.
+        if run_start.is_some() && *t - prev_t > step_s * 1.5 {
+            let start = run_start.take().unwrap();
+            runs.push((start, prev_t + step_s));
+        }
         if *level < threshold_db {
             if run_start.is_none() {
                 run_start = Some(*t);
@@ -336,6 +377,26 @@ pub fn loudness_gain_decision(
     true_peak_dbtp: f64,
     ceiling_dbtp: f64,
 ) -> LoudnessDecision {
+    if ![measured_lufs, target_lufs, true_peak_dbtp, ceiling_dbtp]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        // Never hand an engine a NaN/inf gain: apply nothing and
+        // say the target is not reached.
+        return LoudnessDecision {
+            wanted_gain_db: 0.0,
+            applied_gain_db: 0.0,
+            limited_by_peak: false,
+            predicted_peak_dbtp: if true_peak_dbtp.is_finite() {
+                true_peak_dbtp
+            } else if ceiling_dbtp.is_finite() {
+                ceiling_dbtp
+            } else {
+                0.0
+            },
+            reaches_target: false,
+        };
+    }
     let wanted = target_lufs - measured_lufs;
     let headroom = ceiling_dbtp - true_peak_dbtp;
     let applied = wanted.min(headroom);
@@ -371,7 +432,7 @@ impl Easing {
         }
     }
     pub fn apply(&self, t: f64) -> f64 {
-        let t = t.clamp(0.0, 1.0);
+        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
         match self {
             Easing::Linear => t,
             Easing::EaseIn => t * t,
@@ -388,7 +449,7 @@ impl Easing {
 /// easing inside the surrounding segment. Outside the track the
 /// end values hold.
 pub fn sample_keyframes(track: &[(f64, f64)], at_s: f64, easing: Easing) -> Option<f64> {
-    if track.is_empty() {
+    if track.is_empty() || !at_s.is_finite() {
         return None;
     }
     let mut pts: Vec<(f64, f64)> =
@@ -397,7 +458,7 @@ pub fn sample_keyframes(track: &[(f64, f64)], at_s: f64, easing: Easing) -> Opti
         return None;
     }
     pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    if at_s <= pts[0].0 {
+    if at_s < pts[0].0 {
         return Some(pts[0].1);
     }
     if at_s >= pts[pts.len() - 1].0 {
@@ -406,7 +467,10 @@ pub fn sample_keyframes(track: &[(f64, f64)], at_s: f64, easing: Easing) -> Opti
     for pair in pts.windows(2) {
         let (t0, v0) = pair[0];
         let (t1, v1) = pair[1];
-        if at_s >= t0 && at_s <= t1 && t1 > t0 {
+        // Half-open segment: at an exact keyframe instant the
+        // segment starting there wins, so Hold steps apply from
+        // their keyframe and a later duplicate time overrides.
+        if at_s >= t0 && at_s < t1 && t1 > t0 {
             let local = easing.apply((at_s - t0) / (t1 - t0));
             return Some(v0 + (v1 - v0) * local);
         }
@@ -431,8 +495,8 @@ pub fn exposure_sheet(drawings: usize, hold_frames: usize, fps: f64) -> Vec<Expo
     (0..drawings)
         .map(|i| ExposureRow {
             drawing: i + 1,
-            start_frame: i * hold + 1,
-            end_frame: (i + 1) * hold,
+            start_frame: i.saturating_mul(hold).saturating_add(1),
+            end_frame: i.saturating_add(1).saturating_mul(hold),
             start_s: i as f64 * hold as f64 / rate,
             duration_s: hold as f64 / rate,
         })
@@ -461,17 +525,24 @@ pub fn sprite_sheet(
             "sprite sheet needs frames, frame size and columns above zero",
         ));
     }
-    let cols = columns.min(frames as u32);
-    let rows = (frames as u32).div_ceil(cols);
-    let sheet_w = cols * frame_w + (cols + 1) * padding;
-    let sheet_h = rows * frame_h + (rows + 1) * padding;
+    // Checked wide math throughout: sheet dimensions past u32 are
+    // an input error, never a panic or a wrapped small sheet.
+    let frames_u32 = u32::try_from(frames)
+        .map_err(|_| EngineError::input("sprite sheet frame count past u32"))?;
+    let cols = u128::from(columns.min(frames_u32));
+    let rows = u128::from(frames_u32).div_ceil(cols);
+    let (fw, fh, pad) = (u128::from(frame_w), u128::from(frame_h), u128::from(padding));
+    let sheet_w = u32::try_from(cols * fw + (cols + 1) * pad)
+        .map_err(|_| EngineError::input("sprite sheet width past u32"))?;
+    let sheet_h = u32::try_from(rows * fh + (rows + 1) * pad)
+        .map_err(|_| EngineError::input("sprite sheet height past u32"))?;
     let cells = (0..frames)
         .map(|i| {
-            let (col, row) = ((i as u32) % cols, (i as u32) / cols);
+            let (col, row) = ((i as u128) % cols, (i as u128) / cols);
             SpriteCell {
                 index: i,
-                x: padding + col * (frame_w + padding),
-                y: padding + row * (frame_h + padding),
+                x: (pad + col * (fw + pad)) as u32,
+                y: (pad + row * (fh + pad)) as u32,
                 width: frame_w,
                 height: frame_h,
             }

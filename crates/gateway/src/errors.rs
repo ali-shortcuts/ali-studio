@@ -452,9 +452,13 @@ fn extract_fields(v: &Value) -> UpstreamFields {
                 }
                 if let Some(delay) = str_field(d, "retryDelay") {
                     // Google duration form: "30s" / "1.5s".
-                    let secs: f64 = delay.trim_end_matches('s').parse().unwrap_or(0.0);
-                    if secs > 0.0 {
-                        f.retry_delay_secs = Some((secs.ceil() as u64).max(1));
+                    // "0s" is a real instruction (retry now),
+                    // not a missing value; an unparseable delay
+                    // is ignored rather than fabricated as 0.
+                    if let Ok(secs) = delay.trim_end_matches('s').parse::<f64>() {
+                        if secs >= 0.0 && secs.is_finite() {
+                            f.retry_delay_secs = Some(secs.ceil() as u64);
+                        }
                     }
                 }
             }
@@ -715,7 +719,7 @@ impl GatewayError {
                 e.code = Some(c);
             }
         }
-        if let Some(secs) = retry_after_secs.filter(|s| *s > 0) {
+        if let Some(secs) = retry_after_secs {
             if matches!(e.kind, ErrorKind::RateLimited | ErrorKind::Overloaded
                         | ErrorKind::QuotaExceeded) {
                 e.retry_after_secs = Some(secs);
@@ -761,7 +765,7 @@ impl GatewayError {
                 }
             }
         };
-        if let Some(secs) = retry_after_secs.filter(|s| *s > 0) {
+        if let Some(secs) = retry_after_secs {
             if matches!(e.kind, ErrorKind::RateLimited | ErrorKind::Overloaded
                         | ErrorKind::QuotaExceeded) {
                 e.retry_after_secs = Some(secs);

@@ -58,6 +58,7 @@ fn webp_export_and_capture_refusals() {
         preset: "webp".into(),
         fit: "pad".into(),
         allow_long: false,
+        overwrite: true,
         timeout_secs: 60,
         ffmpeg_skill_dir: PathBuf::from("/nonexistent"),
     })
@@ -76,6 +77,7 @@ fn webp_export_and_capture_refusals() {
         preset: "webp".into(),
         fit: "pad".into(),
         allow_long: false,
+        overwrite: true,
         timeout_secs: 60,
         ffmpeg_skill_dir: PathBuf::from("/nonexistent"),
     });

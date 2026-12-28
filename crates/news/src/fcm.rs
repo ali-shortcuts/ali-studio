@@ -419,8 +419,15 @@ impl<T: FcmTransport> FcmDelivery<T> {
         token: Option<&AccessToken>,
         now_unix: i64,
     ) -> DeliveryOutcome {
-        let payload = fcm_message(topic, title, body, article_id);
-        let topic = payload["message"]["topic"].as_str().unwrap_or("breaking").to_string();
+        // An unknown topic is a permanent failure naming the topic,
+        // never a silent reroute to `breaking` (wave 21).
+        let Some(topic) = crate::api::normalize_push_topic(topic) else {
+            return DeliveryOutcome::Permanent {
+                topic: topic.trim().chars().take(64).collect(),
+                code: "INVALID_TOPIC".into(),
+            };
+        };
+        let payload = fcm_message(&topic, title, body, article_id);
         let Some(credentials) = &self.credentials else {
             return DeliveryOutcome::DryRun { topic };
         };
@@ -458,7 +465,12 @@ impl<T: FcmTransport> FcmDelivery<T> {
     ) -> Vec<DeliveryOutcome> {
         let mut seen: Vec<String> = Vec::new();
         for topic in topics {
-            let normalized = topic.trim().to_ascii_lowercase();
+            // Normalize aliases (tender -> tenders) before dedup so
+            // one story is never delivered twice to the same topic;
+            // invalid topics keep their raw form so deliver()
+            // reports them as INVALID_TOPIC instead of dropping.
+            let normalized = crate::api::normalize_push_topic(topic)
+                .unwrap_or_else(|| topic.trim().to_ascii_lowercase());
             if !normalized.is_empty() && !seen.contains(&normalized) {
                 seen.push(normalized);
             }

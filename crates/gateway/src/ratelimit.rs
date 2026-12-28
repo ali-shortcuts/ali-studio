@@ -449,18 +449,21 @@ struct Entity {
 impl Entity {
     fn bucket_mut(&mut self, now_ms: u64) -> &mut UsageTotals {
         let start = now_ms - now_ms % USAGE_BUCKET_MS;
-        if self.buckets.back().map(|(s, _)| *s) != Some(start) {
-            self.buckets.push_back((start, UsageTotals::default()));
+        // Injected clocks can go backwards (tests, wall-clock
+        // callers): reuse the existing bucket for this start and
+        // keep buckets sorted, instead of appending a duplicate
+        // out-of-order bucket that retention pruning never reaches.
+        self.last_seen_ms = self.last_seen_ms.max(now_ms);
+        self.buckets.retain(|(s, _)| {
+            *s == start || now_ms.saturating_sub(*s) <= USAGE_RETENTION_MS
+        });
+        if let Some(pos) = self.buckets.iter().position(|(s, _)| *s == start) {
+            return &mut self.buckets[pos].1;
         }
-        self.last_seen_ms = now_ms;
-        // Prune beyond retention (front is oldest; buckets are appended
-        // in non-decreasing time order for a monotonic clock).
-        while let Some((s, _)) = self.buckets.front() {
-            if now_ms.saturating_sub(*s) > USAGE_RETENTION_MS && self.buckets.len() > 1 {
-                self.buckets.pop_front();
-            } else { break; }
-        }
-        &mut self.buckets.back_mut().unwrap().1
+        let pos = self.buckets.iter().position(|(s, _)| *s > start)
+            .unwrap_or(self.buckets.len());
+        self.buckets.insert(pos, (start, UsageTotals::default()));
+        &mut self.buckets[pos].1
     }
     fn window_totals(&self, now_ms: u64, window_ms: u64) -> UsageTotals {
         let mut out = UsageTotals::default();
@@ -526,7 +529,7 @@ fn quota_warnings_for(
     ] {
         if limit == 0 { continue; }
         let percent = ((used as u128 * 100) / limit as u128).min(255) as u8;
-        if used >= limit || percent >= quota.warn_at_percent.min(100) {
+        if used >= limit || (used > 0 && percent >= quota.warn_at_percent.clamp(1, 100)) {
             out.push(QuotaWarning {
                 scope: scope.to_string(), dimension, used, limit,
                 percent, exceeded: used >= limit,
@@ -667,6 +670,10 @@ impl RateLimiter {
         &self, fp: Option<String>, provider_id: Option<String>,
         est_tokens: u64, now_ms: u64,
     ) -> Result<QuotaReservation, QuotaWarning> {
+        // Clamp like recorded usage: an unclamped estimate saturates
+        // the in-flight sum, and releasing one such reservation then
+        // subtracts the full estimate and wipes other live ones.
+        let est_tokens = est_tokens.min(MAX_TOKENS_PER_RECORD);
         let Some(quota) = self.quota else {
             return Ok(QuotaReservation {
                 id: 0,
@@ -783,11 +790,13 @@ impl RateLimiter {
         };
         let by_key = summarize(&st.keys);
         let by_provider = summarize(&st.providers);
-        // Grand totals from the provider side (each served request is
-        // recorded once per side; summing both would double-count).
-        // Key-only rejections still surface via by_key.
+        // Grand totals from the key side: every served/rejected/
+        // errored request is recorded there exactly once, while the
+        // provider side is optional for rejections/errors (provider
+        // not yet known), so provider-side totals silently dropped
+        // those. Summing both sides would double-count.
         let mut totals = UsageTotals::default();
-        for row in &by_provider { totals.add_totals(&row.totals); }
+        for row in &by_key { totals.add_totals(&row.totals); }
         let mut warnings = Vec::new();
         if let Some(quota) = self.quota {
             // Include in-flight reservations, matching admission and
@@ -841,7 +850,12 @@ impl RateLimiter {
     }
     /// Drop all accounting (tests / admin reset). Buckets untouched.
     pub fn reset_usage(&self) {
-        *self.usage.lock().unwrap() = UsageState::default();
+        let mut st = self.usage.lock().unwrap();
+        // Keep the reservation id counter monotonic across resets:
+        // restarting at 1 would let a stale pre-reset reservation
+        // release a new reservation that reused its id.
+        let next = st.next_reservation_id;
+        *st = UsageState { next_reservation_id: next, ..UsageState::default() };
     }
 }
 
@@ -1079,7 +1093,7 @@ mod tests {
         let sum = rl.usage_summary_at(2_000, 3_600_000);
         let json = serde_json::to_string(&sum).unwrap();
         assert!(!json.contains("secret-key-1"), "{json}");
-        assert_eq!(sum.totals.requests, 3); // provider side, no double count
+        assert_eq!(sum.totals.requests, 3); // key side, no double count
         assert_eq!(sum.by_key.len(), 2);
         assert_eq!(sum.by_provider[0].id, "p1"); // busiest first
         rl.reset_usage();
@@ -1192,4 +1206,51 @@ mod lane_b_tests {
         assert!(rl.check_key_at(Some("k"), 0).is_ok());
         assert!(rl.check_key_at(Some("k"), 60_000).is_err());
     }
+    #[test]
+    fn reset_does_not_let_stale_reservation_release_new_one() {
+        let rl = RateLimiter::disabled().with_quota(
+            Quota { max_requests: 1, max_tokens: 0, warn_at_percent: 80 }, 3_600_000);
+        let stale = rl.try_reserve_quota(Some("k"), None, 0, 0).unwrap();
+        rl.reset_usage();
+        let live = rl.try_reserve_quota(Some("k"), None, 0, 0).unwrap();
+        rl.release_quota_reservation(&stale); // must not free `live`
+        assert!(rl.try_reserve_quota(Some("k"), None, 0, 0).is_err());
+        rl.release_quota_reservation(&live);
+        assert!(rl.try_reserve_quota(Some("k"), None, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn huge_estimate_release_keeps_other_reservations() {
+        let rl = RateLimiter::disabled().with_quota(
+            Quota { max_requests: 0, max_tokens: MAX_TOKENS_PER_RECORD, warn_at_percent: 80 },
+            3_600_000);
+        let a = rl.try_reserve_quota(Some("k"), None, u64::MAX, 0).unwrap();
+        // Clamped estimate already fills the token quota.
+        assert!(rl.try_reserve_quota(Some("k"), None, 1, 0).is_err());
+        rl.release_quota_reservation(&a);
+        assert!(rl.try_reserve_quota(Some("k"), None, 1, 0).is_ok());
+    }
+
+    #[test]
+    fn summary_totals_include_providerless_rejections() {
+        let rl = RateLimiter::disabled();
+        rl.record_usage_at(Some("k"), "p", UsageRecord::new(10, 5), 0);
+        rl.record_rejection_at(Some("k"), None, 0);
+        rl.record_error_at(Some("k"), None, 0);
+        let sum = rl.usage_summary_at(0, 3_600_000);
+        assert_eq!((sum.totals.requests, sum.totals.rejected, sum.totals.errors), (1, 1, 1));
+        assert_eq!(sum.totals.total_tokens(), 15);
+    }
+
+    #[test]
+    fn out_of_order_records_share_one_bucket_per_minute() {
+        let rl = RateLimiter::disabled();
+        rl.record_usage_at(Some("k"), "p", UsageRecord::new(1, 0), 120_000);
+        rl.record_usage_at(Some("k"), "p", UsageRecord::new(2, 0), 0);
+        rl.record_usage_at(Some("k"), "p", UsageRecord::new(4, 0), 120_000);
+        let sum = rl.usage_summary_at(120_000, 60_000);
+        assert_eq!(sum.totals.prompt_tokens, 5); // only the 120s minute
+        assert_eq!(rl.usage_summary_at(120_000, 3_600_000).totals.prompt_tokens, 7);
+    }
+
 }

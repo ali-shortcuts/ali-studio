@@ -10,13 +10,17 @@ struct TestSection {
     id: &'static str,
     tool: &'static str,
     fail_start: bool,
+    fail_init: Option<Arc<Mutex<bool>>>,
+    fail_stop: Option<Arc<Mutex<bool>>>,
+    extra_tools: Vec<&'static str>,
+    capabilities: Vec<&'static str>,
     guard: LifecycleGuard,
     log: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestSection {
     fn new(id: &'static str, tool: &'static str, log: Arc<Mutex<Vec<String>>>) -> Self {
-        Self { id, tool, fail_start: false, guard: LifecycleGuard::new(), log }
+        Self { id, tool, fail_start: false, fail_init: None, fail_stop: None, extra_tools: Vec::new(), capabilities: Vec::new(), guard: LifecycleGuard::new(), log }
     }
 }
 
@@ -25,7 +29,12 @@ impl Lifecycle for TestSection {
         self.guard.state()
     }
     fn init(&mut self, _c: &InitConfig) -> BridgeResult<()> {
-        self.guard.init()
+        self.guard.init()?;
+        if self.fail_init.as_ref().is_some_and(|f| *f.lock().unwrap()) {
+            return Err(BridgeError::new("TEST_INIT_FAILED", "boom"));
+        }
+        self.log.lock().unwrap().push(format!("init:{}", self.id));
+        Ok(())
     }
     fn start(&mut self) -> BridgeResult<()> {
         self.guard.start()?;
@@ -36,6 +45,9 @@ impl Lifecycle for TestSection {
         Ok(())
     }
     fn stop(&mut self) -> BridgeResult<()> {
+        if self.fail_stop.as_ref().is_some_and(|f| *f.lock().unwrap()) {
+            return Err(BridgeError::new("TEST_STOP_FAILED", "boom"));
+        }
         self.guard.stop()?;
         self.log.lock().unwrap().push(format!("stop:{}", self.id));
         Ok(())
@@ -48,17 +60,17 @@ impl SectionProvider for TestSection {
             id: self.id.into(),
             name: self.id.into(),
             description: String::new(),
-            capabilities: Default::default(),
+            capabilities: self.capabilities.iter().map(|c| Capability(c.to_string())).collect(),
         }
     }
     fn tools(&self) -> Vec<ToolDescriptor> {
-        vec![ToolDescriptor {
-            name: self.tool.into(),
+        std::iter::once(self.tool).chain(self.extra_tools.iter().copied()).map(|name| ToolDescriptor {
+            name: name.into(),
             section: self.id.into(),
             description: "test tool".into(),
             input_schema: json!({"type": "object", "properties": {}}),
             side_effecting: false,
-        }]
+        }).collect()
     }
     fn call_tool(&mut self, call: &ToolCall, _ctx: &mut dyn CallContext) -> BridgeResult<ToolResult> {
         Ok(ToolResult::ok(json!({"tool": call.name, "section": self.id})))
@@ -93,7 +105,7 @@ fn lifecycle_routing_and_reverse_stop() {
     host.stop().unwrap();
     assert_eq!(
         log.lock().unwrap().as_slice(),
-        ["start:media", "start:news", "stop:news", "stop:media"]
+        ["init:media", "init:news", "start:media", "start:news", "stop:news", "stop:media"]
     );
 }
 
@@ -120,8 +132,13 @@ fn failed_start_rolls_back_started_sections() {
     host.register(Box::new(bad)).unwrap();
     host.init(&InitConfig::default()).unwrap();
     assert!(host.start().is_err());
-    assert_eq!(host.state(), LifecycleState::Failed);
-    assert_eq!(log.lock().unwrap().as_slice(), ["start:media", "stop:media"]);
+    assert_eq!(host.state(), LifecycleState::Stopped);
+    assert_eq!(log.lock().unwrap().as_slice(),
+               ["init:media", "init:news", "start:media", "stop:news", "stop:media"]);
+    // Rolled back cleanly: the host can be initialised again instead
+    // of being a dead Failed husk with sections left Running.
+    host.init(&InitConfig::default()).unwrap();
+    host.stop().unwrap();
 }
 
 #[test]
@@ -175,4 +192,66 @@ fn mcp_dispatch_round_trip() {
     .unwrap();
     assert!(dispatch(&mut host, &req, &mut ctx).is_none());
     host.stop().unwrap();
+}
+
+#[test]
+fn duplicate_tool_within_one_section_and_invalid_descriptor_rejected() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut host = KernelHost::new();
+    let mut dup = TestSection::new("media", "media.probe", log.clone());
+    dup.extra_tools = vec!["media.probe"];
+    assert!(host.register(Box::new(dup)).is_err(), "intra-section duplicate tool accepted");
+
+    let mut host = KernelHost::new();
+    let empty = TestSection::new("media", "", log.clone());
+    assert!(host.register(Box::new(empty)).is_err(), "empty tool name accepted");
+
+    let mut host = KernelHost::new();
+    let mut bad_cap = TestSection::new("media", "media.probe", log);
+    bad_cap.capabilities = vec!["Not A Capability!"];
+    assert!(host.register(Box::new(bad_cap)).is_err(), "invalid capability accepted");
+}
+
+#[test]
+fn failed_init_rolls_back_and_host_can_retry() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let fail = Arc::new(Mutex::new(true));
+    let mut host = KernelHost::new();
+    host.register(Box::new(TestSection::new("media", "media.probe", log.clone()))).unwrap();
+    let mut bad = TestSection::new("news", "news.fetch", log.clone());
+    bad.fail_init = Some(fail.clone());
+    host.register(Box::new(bad)).unwrap();
+    assert!(host.init(&InitConfig::default()).is_err());
+    assert_eq!(host.state(), LifecycleState::Stopped);
+    assert_eq!(log.lock().unwrap().as_slice(), ["init:media", "stop:news", "stop:media"]);
+    *fail.lock().unwrap() = false;
+    host.init(&InitConfig::default()).unwrap();
+    host.start().unwrap();
+    host.stop().unwrap();
+}
+
+#[test]
+fn failed_stop_is_not_reported_stopped_and_can_retry() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let fail = Arc::new(Mutex::new(true));
+    let mut host = KernelHost::new();
+    let mut sec = TestSection::new("media", "media.probe", log);
+    sec.fail_stop = Some(fail.clone());
+    host.register(Box::new(sec)).unwrap();
+    host.init(&InitConfig::default()).unwrap();
+    host.start().unwrap();
+    assert!(host.stop().is_err());
+    assert_eq!(host.state(), LifecycleState::Failed, "host claimed Stopped while section still running");
+    assert_eq!(host.health().status, HealthStatus::Unhealthy);
+    // Re-init must stay blocked until the section really stops.
+    assert!(host.init(&InitConfig::default()).is_err());
+    *fail.lock().unwrap() = false;
+    host.stop().unwrap();
+    assert_eq!(host.state(), LifecycleState::Stopped);
+}
+
+#[test]
+fn health_of_empty_unstarted_host_is_not_healthy() {
+    let host = KernelHost::new();
+    assert_eq!(host.health().status, HealthStatus::Degraded);
 }

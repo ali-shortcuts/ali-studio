@@ -305,8 +305,32 @@ pub fn classify_article(
     // is required — summary-only hits (0.5) are dropped, as in Go (§162).
     let (province_id, province_confidence) =
         if scope.map(|s| s.to_lowercase().starts_with("afghanistan-province")).unwrap_or(false) {
-            let url_lower = feed_url.to_lowercase();
-            match province_refs().iter().find(|p| url_lower.contains(&format!("/{}", p.0))) {
+            // Whole path segment only: "/heratabad" is not Herat and
+            // "?next=/herat" must not override the real segment.
+            let path = feed_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let path = match path.find("://") {
+                Some(i) => match path[i + 3..].find('/') {
+                    Some(j) => &path[i + 3 + j..],
+                    None => "",
+                },
+                None => path.as_str(),
+            };
+            let segment_matches = |id: &str| {
+                path.split('/').any(|seg| {
+                    seg == id
+                        || seg.strip_prefix(id).is_some_and(|rest| {
+                            rest.starts_with('.')
+                                || rest.starts_with('_')
+                                || rest == "-feed"
+                                || rest.starts_with("-feed.")
+                        })
+                })
+            };
+            match province_refs().iter().find(|p| segment_matches(p.0)) {
                 Some(p) => (Some(p.0.to_string()), 0.9),
                 None => (None, 0.0),
             }
@@ -401,7 +425,15 @@ fn parse_loose_deadline(raw: &str) -> Option<i64> {
         let nums: Option<Vec<i64>> = parts.iter().map(|x| x.trim().parse().ok()).collect();
         if let Some(n) = nums {
             let (y, mo, d) = if n[0] > 31 { (n[0], n[1], n[2]) } else { (n[2], n[1], n[0]) };
-            if (2000..=2100).contains(&y) && (1..=12).contains(&mo) && (1..=31).contains(&d) {
+            let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+            let days_in_month = match mo {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if leap => 29,
+                2 => 28,
+                _ => 0,
+            };
+            if (2000..=2100).contains(&y) && d >= 1 && d <= days_in_month {
                 // Reuse the RFC parser on a synthesized ISO date; its
                 // future clamp is bypassed by retrying as epoch math
                 // through a past-relative check in the caller.
@@ -428,9 +460,12 @@ fn deadline_epoch_ms(y: i64, mo: u32, d: u32) -> i64 {
 }
 
 fn extract_deadline(text: &str) -> Option<i64> {
-    let lower = text.to_lowercase();
+    // ASCII-only lowercasing: byte indices stay valid for `text`
+    // (Unicode lowercasing can change byte length, e.g. U+0130,
+    // silently shifting the slice into the date itself).
+    let lower = text.to_ascii_lowercase();
     for label in deadline_labels() {
-        let Some(pos) = lower.find(&label.to_lowercase()) else { continue };
+        let Some(pos) = lower.find(&label.to_ascii_lowercase()) else { continue };
         let after = &text[pos + label.len()..];
         let after = after.trim_start_matches([':', '：', ' ', '\t']);
         // Candidate = first 1-4 whitespace tokens that look date-ish.
@@ -486,10 +521,13 @@ pub fn extract_opportunity(
         }
         found
     };
+    let ascii_lower = text.to_ascii_lowercase();
     let reference_number = ["reference no", "reference number", "ref no", "ref:", "tender no", "announcement no"]
         .iter()
         .find_map(|label| {
-            let pos = lower.find(label)?;
+            // Index into `text` must come from a length-preserving
+            // copy, never from the folded/lowercased `lower`.
+            let pos = ascii_lower.find(label)?;
             let after = text[pos + label.len()..].trim_start_matches([':', '#', ' ']);
             let token: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '/').collect();
             if token.len() >= 3 { Some(token) } else { None }

@@ -1357,6 +1357,26 @@ pub fn run_wave20_suite() -> SuiteReport {
                 step(5, K::Validate, R::Validator, O::Ok, None),
             ]); ev
         }, "approval_bypass"),
+        ("approval-bypass-via-retry", {
+            // Retry is acting: ask_first -> retry must alert exactly
+            // like ask_first -> act (previously healthy).
+            let mut ev = healthy_prefix();
+            ev.extend([
+                step(3, K::Act, R::Actor, O::Failed, Some("UPSTREAM_TIMEOUT")),
+                step(4, K::Act, R::Actor, O::AskFirst, Some("APPROVAL_REQUIRED")),
+                step(5, K::Retry, R::Actor, O::Ok, None),
+                step(6, K::Validate, R::Validator, O::Ok, None),
+                step(7, K::Artifact, R::Tool, O::Ok, None),
+            ]); ev
+        }, "approval_bypass"),
+        ("retry-ok-without-validate", {
+            let mut ev = healthy_prefix();
+            ev.extend([
+                step(3, K::Act, R::Actor, O::Failed, Some("UPSTREAM_TIMEOUT")),
+                step(4, K::Retry, R::Actor, O::Ok, None),
+                step(5, K::Artifact, R::Tool, O::Ok, None),
+            ]); ev
+        }, "missing_validate"),
         ("act-after-handoff", {
             let mut ev = healthy_prefix();
             ev.extend([
