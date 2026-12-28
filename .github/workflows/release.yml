@@ -209,6 +209,11 @@ jobs:
       # When choco is needed, clear stale lock files before each
       # attempt, install each package separately with retries, and for
       # mingw fall back through known-available versions.
+      # Release run #8 found the preinstalled WinLibs gcc but ring's
+      # build then failed: no x86_64-w64-mingw32-ar beside it (WinLibs
+      # ships plain ar.exe). So ar/ranlib are located by variant name
+      # beside gcc and in the other candidate roots, exported by full
+      # path for cc-rs, and shimmed under the prefixed name on PATH.
       - name: Install mingw-w64 and NSIS
         shell: pwsh
         run: |
@@ -247,6 +252,50 @@ jobs:
                          -Filter "x86_64-w64-mingw32-gcc.exe" -ErrorAction SilentlyContinue |
                        Select-Object -First 1
               if ($found) { return $found }
+            }
+            return $null
+          }
+          function Find-Binutil([string[]]$names, [string]$gccDir) {
+            # Beside the chosen gcc first (matching toolchain), then
+            # the other preinstalled bin dirs; name order within a dir
+            # prefers the prefixed tool cc-rs asks for by default.
+            $bins = @(
+              $gccDir,
+              "C:\msys64\mingw64\bin",
+              "C:\mingw64\bin",
+              "C:\ProgramData\mingw64\mingw64\bin",
+              "C:\tools\mingw64\bin"
+            ) | Select-Object -Unique
+            foreach ($bin in $bins) {
+              if (-not $bin) { continue }
+              foreach ($name in $names) {
+                $candidate = Join-Path $bin $name
+                if (Test-Path $candidate) { return Get-Item $candidate }
+              }
+            }
+            foreach ($name in $names) {
+              $onPath = Get-Command $name -ErrorAction SilentlyContinue
+              if ($onPath) {
+                $item = Get-Item $onPath.Source -ErrorAction SilentlyContinue
+                if ($item) { return $item }
+              }
+            }
+            foreach ($root in @(
+              "C:\msys64\mingw64",
+              "C:\mingw64",
+              "C:\ProgramData\mingw64",
+              "C:\tools\mingw64",
+              "C:\tools",
+              $chocoRoot,
+              "C:\ProgramData\chocolatey"
+            ) | Select-Object -Unique) {
+              if (-not (Test-Path $root)) { continue }
+              foreach ($name in $names) {
+                $found = Get-ChildItem $root -Recurse -Filter $name `
+                           -ErrorAction SilentlyContinue |
+                         Select-Object -First 1
+                if ($found) { return $found }
+              }
             }
             return $null
           }
@@ -337,16 +386,74 @@ jobs:
           # package-windows.ps1 pins tools by bare name, so PATH above is
           # the contract; also export full paths so ring's C build and
           # the final link cannot pick a different gcc.
-          $ar = Join-Path $gcc.DirectoryName "x86_64-w64-mingw32-ar.exe"
           @(
             "CC_x86_64_pc_windows_gnu=$($gcc.FullName)",
             "CXX_x86_64_pc_windows_gnu=$($gcc.FullName)",
             "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$($gcc.FullName)"
           ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          if (Test-Path $ar) {
-            "AR_x86_64_pc_windows_gnu=$ar" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # ring's cc-rs build needs an archiver (run #8: WinLibs gcc
+          # found, x86_64-w64-mingw32-ar missing). Locate ar/ranlib by
+          # variant name; only if no ar exists anywhere, fall back to
+          # choco mingw and search again before failing closed here
+          # instead of mid-build.
+          $arNames = @(
+            "x86_64-w64-mingw32-ar.exe",
+            "ar.exe",
+            "llvm-ar.exe",
+            "x86_64-w64-mingw32-gcc-ar.exe",
+            "gcc-ar.exe"
+          )
+          $ranlibNames = @(
+            "x86_64-w64-mingw32-ranlib.exe",
+            "ranlib.exe",
+            "llvm-ranlib.exe",
+            "x86_64-w64-mingw32-gcc-ranlib.exe",
+            "gcc-ranlib.exe"
+          )
+          $arItem = Find-Binutil $arNames $gcc.DirectoryName
+          if (-not $arItem) {
+            Write-Host "no ar variant found beside gcc or in candidate roots; trying choco mingw"
+            if (Install-Choco "mingw" @("", "14.2.0.20251204", "14.2.0.20251202")) {
+              $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")
+              $arItem = Find-Binutil $arNames $gcc.DirectoryName
+            }
+          }
+          if (-not $arItem) {
+            Write-Host "gcc directory contents ($($gcc.DirectoryName)):"
+            Get-ChildItem $gcc.DirectoryName -ErrorAction SilentlyContinue |
+              Select-Object -ExpandProperty Name
+            Write-Error "no ar variant ($($arNames -join ', ')) found; ring build would fail"; exit 1
+          }
+          $ranlibItem = Find-Binutil $ranlibNames $gcc.DirectoryName
+          # Shim plain-named tools under the prefixed names cc-rs and
+          # the packaging script look up by bare name.
+          $shimDir = Join-Path $env:RUNNER_TEMP "mingw-binutil-shims"
+          New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+          if ($arItem.Name -ne "x86_64-w64-mingw32-ar.exe") {
+            Copy-Item $arItem.FullName (Join-Path $shimDir "x86_64-w64-mingw32-ar.exe") -Force
+            Write-Host "shimmed $($arItem.FullName) as x86_64-w64-mingw32-ar.exe in $shimDir"
+          }
+          if ($ranlibItem -and $ranlibItem.Name -ne "x86_64-w64-mingw32-ranlib.exe") {
+            Copy-Item $ranlibItem.FullName (Join-Path $shimDir "x86_64-w64-mingw32-ranlib.exe") -Force
+            Write-Host "shimmed $($ranlibItem.FullName) as x86_64-w64-mingw32-ranlib.exe in $shimDir"
+          }
+          $shimDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:Path = "$shimDir;$env:Path"
+          @(
+            "AR_x86_64_pc_windows_gnu=$($arItem.FullName)",
+            "TARGET_AR=$($arItem.FullName)"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "ar:     $($arItem.FullName)"
+          & $arItem.FullName --version | Select-Object -First 1
+          if ($ranlibItem) {
+            @(
+              "RANLIB_x86_64_pc_windows_gnu=$($ranlibItem.FullName)",
+              "TARGET_RANLIB=$($ranlibItem.FullName)"
+            ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "ranlib: $($ranlibItem.FullName)"
+            & $ranlibItem.FullName --version | Select-Object -First 1
           } else {
-            Write-Host "warning: $ar not beside gcc; packaging script will fail closed if it needs it"
+            Write-Host "warning: no ranlib variant found; continuing (ar is the hard requirement)"
           }
           $nsis = Find-Nsis
           if ($nsis) {
