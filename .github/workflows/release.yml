@@ -198,14 +198,33 @@ jobs:
           shared-key: windows-release
 
       # package-windows.ps1 requires x86_64-w64-mingw32-gcc and makensis on
-      # PATH. Chocolatey versions are deliberately unpinned here (pinning a
-      # version that does not exist would break the first run); pin them
-      # after the first green run records what actually worked.
+      # PATH. Chocolatey versions are deliberately unpinned: an exact pin
+      # broke Release run #5 when choco could not find mingw
+      # 14.2.0.20251203 (only ...20251202 and ...20251204 existed).
+      # Install each package separately with retries, and for mingw fall
+      # back through known-available versions before giving up.
       - name: Install mingw-w64 and NSIS
         shell: pwsh
         run: |
-          choco install mingw nsis -y --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Install-Choco([string]$pkg, [string[]]$versions) {
+            foreach ($v in $versions) {
+              for ($try = 1; $try -le 2; $try++) {
+                if ($v) { choco install $pkg --version $v -y --no-progress }
+                else    { choco install $pkg -y --no-progress }
+                if ($LASTEXITCODE -eq 0) { return $true }
+                Write-Host "choco install $pkg $v failed (try $try, exit $LASTEXITCODE); retrying/falling back"
+                Start-Sleep -Seconds 10
+              }
+            }
+            return $false
+          }
+          # Unpinned first; known-available pins only as fallback.
+          if (-not (Install-Choco "mingw" @("", "14.2.0.20251204", "14.2.0.20251202"))) {
+            Write-Error "mingw install failed (unpinned and fallback pins)"; exit 1
+          }
+          if (-not (Install-Choco "nsis" @(""))) {
+            Write-Error "nsis install failed"; exit 1
+          }
           # Refresh PATH from the registry (choco updates it, this shell
           # does not see it), then search all of Chocolatey: the mingw
           # package layout varies by version (lib\mingw\tools\... etc).
