@@ -46,7 +46,7 @@ done
 # --- A: fresh prefix, full run, complete uninstall -----------------------
 PREFIX="$WORK/prefix"
 APP_DIR="$PREFIX/share/unified"
-"$PKG_DIR/install.sh" --prefix="$PREFIX" > "$WORK/install.log"
+sh "$PKG_DIR/install.sh" --prefix="$PREFIX" > "$WORK/install.log"
 [ -x "$PREFIX/bin/unified" ] || fail "binary not installed"
 [ -f "$APP_DIR/webchat/index.html" ] || fail "webchat not installed"
 grep -q "\"data_dir\": \"$APP_DIR/data\"" "$APP_DIR/config/unified.json" \
@@ -96,7 +96,7 @@ printf 'set\n'    > "$APP_DIR/config/settings.json"
 [ -f "$APP_DIR/data/bugs.jsonl" ] || printf '{}\n' > "$APP_DIR/data/bugs.jsonl"
 echo "  seeded logs/cache/profile/settings/monitor inside owned tree"
 
-"$APP_DIR/uninstall.sh" --yes > "$WORK/uninstall.log"
+sh "$APP_DIR/uninstall.sh" --yes > "$WORK/uninstall.log"
 [ ! -e "$PREFIX" ] || fail "prefix remains after uninstall: $(find "$PREFIX" | head)"
 echo "PASS A: doctor+gateway+MCP from installed location; uninstall left zero residue"
 
@@ -105,7 +105,7 @@ PREFIX2="$WORK/shared"
 mkdir -p "$PREFIX2/bin" "$PREFIX2/share/other"
 printf 'foreign\n' > "$PREFIX2/bin/other-tool"
 printf 'foreign\n' > "$PREFIX2/share/other/file.txt"
-"$PKG_DIR/install.sh" --prefix="$PREFIX2" > /dev/null
+sh "$PKG_DIR/install.sh" --prefix="$PREFIX2" > /dev/null
 UNIFIED_HOME="$PREFIX2/share/unified/data" \
     "$PREFIX2/share/unified/uninstall.sh" --yes > /dev/null
 [ -f "$PREFIX2/bin/other-tool" ] && [ -f "$PREFIX2/share/other/file.txt" ] \
@@ -116,7 +116,7 @@ echo "PASS B: foreign files/dirs preserved, unified fully removed"
 
 # --- C: probe without UNIFIED_HOME (known crates/ gap, warn only) --------
 PREFIX3="$WORK/probe-prefix"; CWD3="$WORK/probe-cwd"; mkdir -p "$CWD3"
-"$PKG_DIR/install.sh" --prefix="$PREFIX3" > /dev/null
+sh "$PKG_DIR/install.sh" --prefix="$PREFIX3" > /dev/null
 (cd "$CWD3" && env -u UNIFIED_HOME "$PREFIX3/bin/unified" doctor --json \
     --config="$PREFIX3/share/unified/config/unified.json" > /dev/null 2>&1) || true
 if [ -e "$CWD3/.unified" ]; then
