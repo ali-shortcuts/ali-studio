@@ -226,20 +226,61 @@ jobs:
             Write-Error "nsis install failed"; exit 1
           }
           # Refresh PATH from the registry (choco updates it, this shell
-          # does not see it), then search all of Chocolatey: the mingw
-          # package layout varies by version (lib\mingw\tools\... etc).
+          # does not see it). Then locate gcc: the Chocolatey mingw
+          # package does NOT put the toolchain under the chocolatey lib
+          # folder (Release run #6: lib had mingw+nsis but no gcc.exe
+          # anywhere under C:\ProgramData\chocolatey) — it installs to
+          # C:\ProgramData\mingw64\mingw64\bin (older layouts used
+          # C:\tools\mingw64). So: PATH lookup first, then recursive
+          # search of every known candidate root.
           $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")
           $chocoRoot = if ($env:ChocolateyInstall) { $env:ChocolateyInstall } else { "C:\ProgramData\chocolatey" }
-          $gcc = Get-ChildItem $chocoRoot -Recurse `
-                   -Filter "x86_64-w64-mingw32-gcc.exe" -ErrorAction SilentlyContinue |
-                 Select-Object -First 1
+          $gcc = $null
+          $onPath = Get-Command "x86_64-w64-mingw32-gcc.exe" -ErrorAction SilentlyContinue
+          if ($onPath) { $gcc = Get-Item $onPath.Source -ErrorAction SilentlyContinue }
+          $roots = @(
+            "C:\ProgramData\mingw64",
+            "C:\tools\mingw64",
+            "C:\tools",
+            $chocoRoot,
+            "C:\ProgramData\chocolatey"
+          ) | Select-Object -Unique
           if (-not $gcc) {
-            Write-Host "gcc not found under $chocoRoot; top-level listing:"
-            Get-ChildItem $chocoRoot -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+            foreach ($root in $roots) {
+              if (-not (Test-Path $root)) { continue }
+              $gcc = Get-ChildItem $root -Recurse `
+                       -Filter "x86_64-w64-mingw32-gcc.exe" -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+              if ($gcc) { break }
+            }
+          }
+          if (-not $gcc) {
+            Write-Host "gcc not found on PATH or under any candidate root; listings:"
+            foreach ($root in $roots) {
+              Write-Host "== $root (exists: $(Test-Path $root))"
+              if (Test-Path $root) {
+                Get-ChildItem $root -ErrorAction SilentlyContinue |
+                  Select-Object -ExpandProperty FullName
+              }
+            }
             Get-ChildItem "$chocoRoot\lib" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
             Write-Error "x86_64-w64-mingw32-gcc.exe not found after choco install mingw"; exit 1
           }
           $gcc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          # package-windows.ps1 pins tools by bare name, so PATH above is
+          # the contract; also export full paths so ring's C build and
+          # the final link cannot pick a different gcc.
+          $ar = Join-Path $gcc.DirectoryName "x86_64-w64-mingw32-ar.exe"
+          @(
+            "CC_x86_64_pc_windows_gnu=$($gcc.FullName)",
+            "CXX_x86_64_pc_windows_gnu=$($gcc.FullName)",
+            "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$($gcc.FullName)"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (Test-Path $ar) {
+            "AR_x86_64_pc_windows_gnu=$ar" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            Write-Host "warning: $ar not beside gcc; packaging script will fail closed if it needs it"
+          }
           $nsis = Get-ChildItem "C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS" `
                     -Filter "makensis.exe" -ErrorAction SilentlyContinue |
                   Select-Object -First 1
