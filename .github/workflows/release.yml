@@ -198,17 +198,106 @@ jobs:
           shared-key: windows-release
 
       # package-windows.ps1 requires x86_64-w64-mingw32-gcc and makensis on
-      # PATH. Chocolatey versions are deliberately unpinned: an exact pin
+      # PATH. GitHub windows runners preinstall MSYS2 mingw64
+      # (C:\msys64\mingw64\bin) and often NSIS, so look for existing
+      # tools FIRST and skip Chocolatey entirely when found: Release
+      # run #7 died in `choco install mingw` on a stale NuGet lock file
+      # (access denied) before ever reaching the locate step.
+      # Chocolatey versions are deliberately unpinned: an exact pin
       # broke Release run #5 when choco could not find mingw
       # 14.2.0.20251203 (only ...20251202 and ...20251204 existed).
-      # Install each package separately with retries, and for mingw fall
-      # back through known-available versions before giving up.
+      # When choco is needed, clear stale lock files before each
+      # attempt, install each package separately with retries, and for
+      # mingw fall back through known-available versions.
       - name: Install mingw-w64 and NSIS
         shell: pwsh
         run: |
+          $chocoRoot = if ($env:ChocolateyInstall) { $env:ChocolateyInstall } else { "C:\ProgramData\chocolatey" }
+          function Find-Gcc {
+            $onPath = Get-Command "x86_64-w64-mingw32-gcc.exe" -ErrorAction SilentlyContinue
+            if ($onPath) {
+              $item = Get-Item $onPath.Source -ErrorAction SilentlyContinue
+              if ($item) { return $item }
+            }
+            # Runner-preinstalled locations, direct file check first.
+            foreach ($bin in @(
+              "C:\msys64\mingw64\bin",
+              "C:\mingw64\bin",
+              "C:\ProgramData\mingw64\mingw64\bin",
+              "C:\tools\mingw64\bin"
+            )) {
+              $candidate = Join-Path $bin "x86_64-w64-mingw32-gcc.exe"
+              if (Test-Path $candidate) { return Get-Item $candidate }
+            }
+            # The Chocolatey mingw package does NOT put the toolchain
+            # under the chocolatey lib folder (Release run #6) — it
+            # installs to C:\ProgramData\mingw64\mingw64\bin (older
+            # layouts C:\tools\mingw64). Recursive search last.
+            foreach ($root in @(
+              "C:\msys64\mingw64",
+              "C:\mingw64",
+              "C:\ProgramData\mingw64",
+              "C:\tools\mingw64",
+              "C:\tools",
+              $chocoRoot,
+              "C:\ProgramData\chocolatey"
+            ) | Select-Object -Unique) {
+              if (-not (Test-Path $root)) { continue }
+              $found = Get-ChildItem $root -Recurse `
+                         -Filter "x86_64-w64-mingw32-gcc.exe" -ErrorAction SilentlyContinue |
+                       Select-Object -First 1
+              if ($found) { return $found }
+            }
+            return $null
+          }
+          function Find-Nsis {
+            $onPath = Get-Command "makensis.exe" -ErrorAction SilentlyContinue
+            if ($onPath) {
+              $item = Get-Item $onPath.Source -ErrorAction SilentlyContinue
+              if ($item) { return $item }
+            }
+            foreach ($dir in @(
+              "C:\Program Files (x86)\NSIS",
+              "C:\Program Files\NSIS"
+            )) {
+              $candidate = Join-Path $dir "makensis.exe"
+              if (Test-Path $candidate) { return Get-Item $candidate }
+            }
+            if (Test-Path "$chocoRoot\lib") {
+              return Get-ChildItem "$chocoRoot\lib" -Recurse `
+                       -Filter "makensis.exe" -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+            }
+            return $null
+          }
+          function Clear-ChocoLocks {
+            # Stale NuGet/choco lock files (incl. hash-named *.lock in
+            # lib) make choco fail with access denied (run #7).
+            $patterns = @(
+              "$chocoRoot\lib\*.lock",
+              "$chocoRoot\.chocolatey\*.lock",
+              "$env:TEMP\chocolatey\*.lock"
+            )
+            foreach ($pattern in $patterns) {
+              Get-ChildItem $pattern -Force -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                  Write-Host "removing stale choco lock: $($_.FullName)"
+                  Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+            if (Test-Path "$chocoRoot\lib") {
+              Get-ChildItem "$chocoRoot\lib" -Recurse -Filter "*.lock" -Force `
+                  -ErrorAction SilentlyContinue |
+                ForEach-Object {
+                  Write-Host "removing stale choco lock: $($_.FullName)"
+                  Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+          }
           function Install-Choco([string]$pkg, [string[]]$versions) {
             foreach ($v in $versions) {
               for ($try = 1; $try -le 2; $try++) {
+                Clear-ChocoLocks
                 if ($v) { choco install $pkg --version $v -y --no-progress }
                 else    { choco install $pkg -y --no-progress }
                 if ($LASTEXITCODE -eq 0) { return $true }
@@ -218,45 +307,23 @@ jobs:
             }
             return $false
           }
-          # Unpinned first; known-available pins only as fallback.
-          if (-not (Install-Choco "mingw" @("", "14.2.0.20251204", "14.2.0.20251202"))) {
-            Write-Error "mingw install failed (unpinned and fallback pins)"; exit 1
-          }
-          if (-not (Install-Choco "nsis" @(""))) {
-            Write-Error "nsis install failed"; exit 1
-          }
-          # Refresh PATH from the registry (choco updates it, this shell
-          # does not see it). Then locate gcc: the Chocolatey mingw
-          # package does NOT put the toolchain under the chocolatey lib
-          # folder (Release run #6: lib had mingw+nsis but no gcc.exe
-          # anywhere under C:\ProgramData\chocolatey) — it installs to
-          # C:\ProgramData\mingw64\mingw64\bin (older layouts used
-          # C:\tools\mingw64). So: PATH lookup first, then recursive
-          # search of every known candidate root.
-          $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")
-          $chocoRoot = if ($env:ChocolateyInstall) { $env:ChocolateyInstall } else { "C:\ProgramData\chocolatey" }
-          $gcc = $null
-          $onPath = Get-Command "x86_64-w64-mingw32-gcc.exe" -ErrorAction SilentlyContinue
-          if ($onPath) { $gcc = Get-Item $onPath.Source -ErrorAction SilentlyContinue }
-          $roots = @(
-            "C:\ProgramData\mingw64",
-            "C:\tools\mingw64",
-            "C:\tools",
-            $chocoRoot,
-            "C:\ProgramData\chocolatey"
-          ) | Select-Object -Unique
-          if (-not $gcc) {
-            foreach ($root in $roots) {
-              if (-not (Test-Path $root)) { continue }
-              $gcc = Get-ChildItem $root -Recurse `
-                       -Filter "x86_64-w64-mingw32-gcc.exe" -ErrorAction SilentlyContinue |
-                     Select-Object -First 1
-              if ($gcc) { break }
+          # Existing tools first: skip Chocolatey entirely when present.
+          $gcc = Find-Gcc
+          if ($gcc) {
+            Write-Host "using preinstalled mingw: $($gcc.FullName)"
+          } else {
+            # Unpinned first; known-available pins only as fallback.
+            if (-not (Install-Choco "mingw" @("", "14.2.0.20251204", "14.2.0.20251202"))) {
+              Write-Error "mingw install failed (unpinned and fallback pins)"; exit 1
             }
+            # Refresh PATH from the registry (choco updates it, this
+            # shell does not see it), then locate again.
+            $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")
+            $gcc = Find-Gcc
           }
           if (-not $gcc) {
             Write-Host "gcc not found on PATH or under any candidate root; listings:"
-            foreach ($root in $roots) {
+            foreach ($root in @("C:\msys64\mingw64","C:\mingw64","C:\ProgramData\mingw64","C:\tools",$chocoRoot) | Select-Object -Unique) {
               Write-Host "== $root (exists: $(Test-Path $root))"
               if (Test-Path $root) {
                 Get-ChildItem $root -ErrorAction SilentlyContinue |
@@ -264,7 +331,7 @@ jobs:
               }
             }
             Get-ChildItem "$chocoRoot\lib" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
-            Write-Error "x86_64-w64-mingw32-gcc.exe not found after choco install mingw"; exit 1
+            Write-Error "x86_64-w64-mingw32-gcc.exe not found (preinstalled search and choco install mingw)"; exit 1
           }
           $gcc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           # package-windows.ps1 pins tools by bare name, so PATH above is
@@ -281,10 +348,17 @@ jobs:
           } else {
             Write-Host "warning: $ar not beside gcc; packaging script will fail closed if it needs it"
           }
-          $nsis = Get-ChildItem "C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS" `
-                    -Filter "makensis.exe" -ErrorAction SilentlyContinue |
-                  Select-Object -First 1
-          if (-not $nsis) { Write-Error "makensis.exe not found after choco install nsis"; exit 1 }
+          $nsis = Find-Nsis
+          if ($nsis) {
+            Write-Host "using preinstalled NSIS: $($nsis.FullName)"
+          } else {
+            if (-not (Install-Choco "nsis" @(""))) {
+              Write-Error "nsis install failed"; exit 1
+            }
+            $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")
+            $nsis = Find-Nsis
+          }
+          if (-not $nsis) { Write-Error "makensis.exe not found (preinstalled search and choco install nsis)"; exit 1 }
           $nsis.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           Write-Host "mingw: $($gcc.FullName)"
           Write-Host "nsis:  $($nsis.FullName)"
@@ -292,8 +366,10 @@ jobs:
           # proven-green run instead of guessed.
           & $gcc.FullName --version | Select-Object -First 1
           & $nsis.FullName /VERSION
+          Clear-ChocoLocks
           choco list --local-only --exact mingw
           choco list --local-only --exact nsis
+          exit 0
 
       - name: Build Windows binary and NSIS setup (repo script)
         shell: pwsh
