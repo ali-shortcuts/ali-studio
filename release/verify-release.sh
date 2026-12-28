@@ -192,7 +192,7 @@ fi
 
 # --- 3. checksums --------------------------------------------------------------
 if [ -f "$DIST_DIR/SHA256SUMS.txt" ]; then
-    if "$SCRIPT_DIR/make-checksums.sh" --check "$DIST_DIR" > "${TMPDIR:-/tmp}/.verify-sums.$$" 2>&1; then
+    if sh "$SCRIPT_DIR/make-checksums.sh" --check "$DIST_DIR" > "${TMPDIR:-/tmp}/.verify-sums.$$" 2>&1; then
         pass "SHA256SUMS.txt verifies and covers exactly the artifacts present"
     else
         fail "SHA256SUMS.txt verification failed:"

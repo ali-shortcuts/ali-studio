@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| **v0.1** (in preparation, not yet published) | ✅ Security fixes land here |
+| **v0.1** (published 2026-12-28, Latest) | ✅ Security fixes land here |
 
 Only **v0.1** exists. Version numbers in this project are always exactly
 two numbers. There are no older supported releases.
@@ -15,8 +15,7 @@ Please report vulnerabilities **privately** — do not open a public issue
 for a security problem.
 
 - Preferred: use GitHub's private vulnerability reporting
-  (**Security → Report a vulnerability**) on this repository once it is
-  published.
+  (**Security → Report a vulnerability**) on this repository.
 - Include: the affected section/crate, steps to reproduce, impact, and
   any proof of concept. Redact all real tokens, cookies, and API keys;
   use synthetic values.
@@ -52,7 +51,7 @@ for a security problem.
 
 ## Known limitations (stated honestly)
 
-- **v0.1 is not yet published**, and the Windows setup is **unsigned**
+- **v0.1 is published** (2026-12-28); the Windows setup is **unsigned**
   (SmartScreen may warn) and not yet proven on real Windows.
 - Real Chrome attach, real Telegram, and login-gated website chat are
   **unproven**; those paths fail closed until proven.

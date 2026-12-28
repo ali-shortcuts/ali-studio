@@ -17,7 +17,7 @@ EVIDENCE="$SCRIPT_DIR/EVIDENCE.txt"
 TEST_PORT=18787
 
 if [ ! -f "$TARBALL" ]; then
-    "$SCRIPT_DIR/package-linux.sh"
+    sh "$SCRIPT_DIR/package-linux.sh"
 fi
 
 # Work under target/, not /tmp: several copies of a tens-of-MB binary are
@@ -54,7 +54,7 @@ run_test() {
 
     echo "=== Scenario A: fresh prefix, complete uninstall leaves nothing ==="
     echo "\$ ./install.sh --prefix=<temp-prefix>"
-    "$PKG_DIR/install.sh" --prefix="$PREFIX"
+    sh "$PKG_DIR/install.sh" --prefix="$PREFIX"
     echo ""
     echo "installed tree:"
     (cd "$PREFIX" && find . | sort | sed 's/^/  /')
@@ -141,7 +141,7 @@ PY
     echo ""
 
     echo "\$ <prefix>/share/unified/uninstall.sh --yes   (prefix derived from script location)"
-    "$APP_DIR/uninstall.sh" --yes
+    sh "$APP_DIR/uninstall.sh" --yes
     echo ""
     if [ -e "$PREFIX" ]; then
         echo "FAIL: prefix still exists after uninstall:"
@@ -156,7 +156,7 @@ PY
     mkdir -p "$PREFIX2/bin" "$PREFIX2/share/other"
     printf 'foreign tool\n' > "$PREFIX2/bin/other-tool"
     printf 'foreign data\n' > "$PREFIX2/share/other/file.txt"
-    "$PKG_DIR/install.sh" --prefix="$PREFIX2" > "$WORK/install-b.log"
+    sh "$PKG_DIR/install.sh" --prefix="$PREFIX2" > "$WORK/install-b.log"
     sed 's/^/  /' "$WORK/install-b.log"
     UNIFIED_HOME="$PREFIX2/share/unified/data" "$PREFIX2/bin/unified" doctor --json --config="$PREFIX2/share/unified/config/unified.json" > /dev/null || true
     echo "doctor from shared prefix: OK"

@@ -1,9 +1,9 @@
 # Contributing to unified
 
-Thank you for helping with **unified v0.1**. This project is still in
-preparation and has not been published yet, so please read the rules
-below before opening a change — several of them are enforced by tests
-and gates, not just by convention.
+Thank you for helping with **unified v0.1** (final release published
+2026-12-28). Please read the rules below before opening a change —
+several of them are enforced by tests and gates, not just by
+convention.
 
 ## Ground rules
 

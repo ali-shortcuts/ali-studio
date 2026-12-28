@@ -1,9 +1,9 @@
 # unified v0.1 — User Guide (English)
 
-> **Provisional name.** `unified` is a working name only; no public name or
-> release has been decided. This guide describes only what **v0.1** actually
-> does today, including what is **not** proven yet. The shipped product
-> is English only (enforced by `scripts/english-gate.py`).
+> **Final v0.1 published 2026-12-28** (Latest, empty release body).
+> `unified` is a working name. This guide describes only what **v0.1**
+> actually does, including what is **not** proven yet. The shipped
+> product is English only (enforced by `scripts/english-gate.py`).
 
 **Contents:** [1. Install](#1-install) · [2. First run](#2-first-run) ·
 [3. Connect a website (one browser, one tab)](#3-connect-a-website--one-browser-one-tab) ·
@@ -44,15 +44,14 @@ to overwrite it.
 
 ### Windows — real setup built, not yet proven on real Windows ⚠️
 
-The real NSIS setup exists: `dist/windows/unified-v0.1-windows-x86_64-setup.exe`
+The real NSIS setup is the release asset `unified-v0.1-windows-x86_64-setup.exe` (19,831,937 B)
 (per-user install to `%LOCALAPPDATA%\unified`, no admin, Windows 10+ 64-bit;
 Start-menu shortcuts and an "uninstall program" entry; uninstall removes the
 binary, config, data/logs/tokens, shortcuts, and its own registry keys).
-SHA256: `4571d24184cad570560e59b7a8262032698d65bca79c247254237f7d2ea862f4` (also in `dist/windows/SHA256SUMS.txt`).
+SHA256: `deaf649a3119a389d810afa822c76d42380268bcdbf8e245e5c45a5ae3e68656` (also in the release `SHA256SUMS.txt`).
 **Honest state:** it has **not** been installed or run on real Windows yet,
 it is **unsigned** (SmartScreen may warn — only run it if the hash matches),
-and its media crate was built at opt-level=0 (slower; to be rebuilt on a
-high-RAM machine before a final release).
+and parts were built at opt-level=0 (slower) in the low-memory build.
 
 **Owner test steps:** 1) verify the hash with `Get-FileHash` in PowerShell;
 2) run the setup, keep the default folder and the "run doctor" tick;

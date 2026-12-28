@@ -1,3 +1,11 @@
+> **Final status (2026-12-28):** v0.1 published — PR #5 merged
+> (`6da1b71`), main CI 5/5 green, release replaced with empty body,
+> Latest. Wave-21 live Linux proof and bug-hunt cycles 1-53 included;
+> 5,037 tests green at freeze. The wave-20 tables below are the
+> historical traceability record. Deletion verdict remains **NO**:
+> real Windows/Chrome, signed-in sites, real Telegram, real provider
+> key, and phone notification are still unproven.
+
 # Traceability index — wave 20 (integration lane)
 
 One page over the per-section matrices. Completion rule (Ali,

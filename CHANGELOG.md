@@ -6,12 +6,16 @@ Version numbers are always exactly **two numbers** (for example
 **v0.1**) on every user-visible surface — program, installer, docs, and
 this changelog. Three-number forms are never used.
 
-## v0.1 — 2026-12-26
+## v0.1 — 2026-12-28
 
-First public version. Final snapshot includes the wave-21 live Linux
-proof, four native agent tool crates (code, web, data, ops), and the
-complete bug-hunt fix series through cycle 53 plus the remaining-items
-sweep. Workspace tests: **5,037 passing, 0 failures, 14 ignored**.
+Final published version (merge `6da1b71`, PR #5, main CI 5/5 green;
+release body empty, Latest). Includes the wave-21 live Linux proof,
+four native agent tool crates (code, web, data, ops), the complete
+bug-hunt fix series through cycle 53 (stopped there by owner order),
+the remaining-items sweep, and Windows/packaging CI-fix rounds.
+Workspace tests at freeze: **5,037 passing, 0 failures, 14 ignored**.
+Release assets: Linux 24,568,831 B, Windows setup 19,831,937 B
+(unsigned), SBOM 79,863 B (129 components), SHA256SUMS 296 B.
 Real Windows, signed-in websites, real Telegram, and a real provider
 key remain unproven; the original tools must not be deleted yet.
 
@@ -54,9 +58,9 @@ key remain unproven; the original tools must not be deleted yet.
   skills, and monitor screens served by the binary itself.
 - 📦 **Packaging** — Linux tarball with install/uninstall scripts and a
   Windows per-user setup; uninstall removes everything the tool created.
-- ✅ **4,437 workspace tests passing, 0 failures, 14 ignored** at the
-  wave 19 snapshot (15 packages, sequential `-j1`), plus an
-  English-only gate over shipped surfaces.
+- ✅ **5,037 workspace tests passing, 0 failures, 14 ignored** at the
+  final freeze (19 packages), plus an English-only gate over shipped
+  surfaces and 5/5 green CI on Linux and Windows.
 - 📡 **Scanner suite** — clean-room discovery/TCP/UDP/service/HTTP/
   TLS/DNS/subdomain/template suite with an IANA registry (144 assigned
   IP protocols, 425 services) and one JSON schema; raw protocols are
@@ -65,8 +69,11 @@ key remain unproven; the original tools must not be deleted yet.
   over the agent core, and typed option registries per section
   (registry-only options are labelled, never claimed as working).
 - 🔌 **Kernel bridge** — versioned Living Kernel contract crate
-  (traits, manifests, lifecycle, MCP types); not yet wired into the
-  shipped binary.
+  (traits, manifests, lifecycle, MCP types); embeddable API, parent
+  integration still pending.
+- 🧰 **MCP** — 67 tools served by the binary.
+- 🎬 **Media** — 179/179 real-output paths, 64/64 filter equivalents
+  (labelled).
 
 ### Known limitations in v0.1
 
