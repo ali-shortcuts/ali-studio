@@ -575,6 +575,23 @@ fn main() {
     // Die quietly on SIGPIPE (`unified doctor --json | head`) instead
     // of panicking in println! on a broken pipe.
     unified_core::reset_sigpipe_to_default();
+    // Run the whole dispatch on a thread with an explicit large
+    // stack: several catalogue/doctor builders (e.g. the 179-tool
+    // media catalogue literal) have debug-build stack frames that
+    // overflow the Windows main-thread stack (~1 MB) while Linux
+    // (8 MB) hides it. Windows CI overflowed `media-tools --json`
+    // and doctor's media check this way.
+    let worker = std::thread::Builder::new()
+        .name("unified-main".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(real_main)
+        .expect("spawn unified main worker");
+    if let Err(e) = worker.join() {
+        std::panic::resume_unwind(e);
+    }
+}
+
+fn real_main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help").to_string();
     // Help is read-only and lazy, for EVERY command/subcommand: it
@@ -4641,7 +4658,15 @@ where
     F: FnOnce() -> T + Send + 'static,
 {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || { let _ = tx.send(f()); });
+    // Explicit large stack: doctor probes build the media catalogue,
+    // whose debug frame overflows default Windows thread stacks.
+    let spawned = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || { let _ = tx.send(f()); });
+    if spawned.is_err() {
+        // Channel sender was moved into the failed spawn; report via
+        // a disconnected receiver instead of panicking doctor.
+    }
     rx
 }
 
